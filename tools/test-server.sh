@@ -28,6 +28,29 @@ oliviadb_wait() { # url, curl options...
   done
 }
 
+# Trust the test server's certificate in every client of the build, beside the system's roots
+# (which the build's own downloads need: Maven Central, PyPI, npm, GitHub): a bundle of the
+# system's roots and the certificate for OpenSSL, Python and curl, Node's extra certificate,
+# and the JDK's own trust store with the certificate added for the JVM.
+oliviadb_trust() {
+  _b="$OLIVIADB_TEST_DIR/trust.pem"
+  : > "$_b"
+  for _f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+    if [ -s "$_f" ]; then cat "$_f" >> "$_b"; break; fi
+  done
+  cat "$1" >> "$_b"
+  export SSL_CERT_FILE="$_b" REQUESTS_CA_BUNDLE="$_b" NODE_EXTRA_CA_CERTS="$1"
+  if command -v keytool >/dev/null 2>&1; then
+    _jh=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.home = //p')
+    if [ -n "$_jh" ] && [ -f "$_jh/lib/security/cacerts" ]; then
+      cp "$_jh/lib/security/cacerts" "$OLIVIADB_TEST_DIR/trust.jks"
+      chmod u+w "$OLIVIADB_TEST_DIR/trust.jks"
+    fi
+    keytool -importcert -noprompt -alias oliviadb -file "$1" -keystore "$OLIVIADB_TEST_DIR/trust.jks" -storepass changeit >/dev/null
+    export JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=$OLIVIADB_TEST_DIR/trust.jks -Djavax.net.ssl.trustStorePassword=changeit"
+  fi
+}
+
 if [ -n "${OLIVIADB_SERVER_URL:-}" ]; then
   : "${OLIVIADB_API_KEY:?OLIVIADB_API_KEY must be set with OLIVIADB_SERVER_URL}"
   : "${OLIVIADB_ADMIN_KEY:=$OLIVIADB_API_KEY}"
@@ -44,9 +67,7 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
   OLIVIADB_TEST_CONTAINER=$(docker run -d --rm -p "127.0.0.1:$_port:8443" -e OLIVIADB_API_KEY=contract-key -e OLIVIADB_DEMO_CUSTOMERS=10 -e OLIVIADB_DEMO_DAYS=2 \
     -v "$OLIVIADB_TEST_DIR/tls:/data/tls" "$OLIVIADB_IMAGE")
   export OLIVIADB_SERVER_URL="https://localhost:$_port"
-  export SSL_CERT_FILE="$OLIVIADB_TEST_DIR/tls/server.pem" NODE_EXTRA_CA_CERTS="$OLIVIADB_TEST_DIR/tls/server.pem"
-  keytool -importcert -noprompt -alias oliviadb -file "$OLIVIADB_TEST_DIR/tls/server.pem" -keystore "$OLIVIADB_TEST_DIR/trust.jks" -storepass changeit >/dev/null 2>&1
-  export JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=$OLIVIADB_TEST_DIR/trust.jks -Djavax.net.ssl.trustStorePassword=changeit"
+  oliviadb_trust "$OLIVIADB_TEST_DIR/tls/server.pem"
   trap '_rc=$?; docker rm -f "$OLIVIADB_TEST_CONTAINER" >/dev/null 2>&1; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
   oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_TEST_DIR/tls/server.pem" || { docker logs "$OLIVIADB_TEST_CONTAINER" >&2; exit 1; }
 else
@@ -82,9 +103,7 @@ JSON
   # The wrong certificate's key: the ALPN test serves TLS with it in process.
   export OLIVIADB_WRONG_KEY_FILE="$OLIVIADB_TEST_DIR/wrong.key"
   # The HTTP clients trust the certificate (the JVM's trust store, Node's and OpenSSL's variables).
-  export SSL_CERT_FILE="$OLIVIADB_CA_FILE" REQUESTS_CA_BUNDLE="$OLIVIADB_CA_FILE" NODE_EXTRA_CA_CERTS="$OLIVIADB_CA_FILE"
-  keytool -importcert -noprompt -alias oliviadb -file "$OLIVIADB_CA_FILE" -keystore "$OLIVIADB_TEST_DIR/trust.jks" -storepass changeit >/dev/null 2>&1
-  export JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=$OLIVIADB_TEST_DIR/trust.jks -Djavax.net.ssl.trustStorePassword=changeit"
+  oliviadb_trust "$OLIVIADB_CA_FILE"
   oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_CA_FILE" || { cat "$OLIVIADB_TEST_DIR/server.log" >&2; exit 1; }
 fi
 echo "test-server: $OLIVIADB_SERVER_URL" >&2
