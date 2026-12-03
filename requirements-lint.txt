@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# The linters check.sh and CI run (one virtual environment, .venvs/lint).
+ruff==0.17.6
+mypy==2.4.1

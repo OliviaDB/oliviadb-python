@@ -1,0 +1,11 @@
+__pycache__/
+*.egg-info/
+.venvs/
+build/
+dist/
+.mypy_cache/
+.ruff_cache/
+# The library and its licence files the oliviadb-dli wheels carry (tools/dli_wheels.py, check.sh)
+oliviadb-dli/src/oliviadb_dli/lib/
+oliviadb-dli/LICENSE-native.md
+oliviadb-dli/THIRD_PARTY-native.md

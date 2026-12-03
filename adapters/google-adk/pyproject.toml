@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oliviadb-google-adk"
+version = "0.1.0"
+description = "Google Agent Development Kit session and memory services backed by OliviaDB"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+# Built and tested against google-adk 2.15.1.
+dependencies = ["oliviadb>=0.1.0", "google-adk>=2.15,<3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

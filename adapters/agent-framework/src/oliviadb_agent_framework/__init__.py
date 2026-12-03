@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Microsoft Agent Framework providers on OliviaDB (interfaces of agent-framework-core 1.26.0):
+
+* `OliviaDBHistoryProvider` (`HistoryProvider`): a session's conversation in OliviaDB agent state,
+  so sessions survive the process and can be resumed by id anywhere;
+* `OliviaDBMemoryProvider` (`ContextProvider`): long-term memory: before a run, what OliviaDB
+  recalls for the input is added to the instructions; after it, the exchange is
+  remembered as an episode.
+
+    agent = Agent(client, "You are helpful.",
+                  context_providers=[OliviaDBHistoryProvider(oliviadb), OliviaDBMemoryProvider(oliviadb)])
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from collections.abc import Sequence
+from typing import Any
+
+from agent_framework import AgentSession, ContextProvider, HistoryProvider, Message, SessionContext
+from oliviadb import OliviaDbClient
+
+__all__ = ["OliviaDBHistoryProvider", "OliviaDBMemoryProvider"]
+
+
+class OliviaDBHistoryProvider(HistoryProvider):
+    DEFAULT_SOURCE_ID = "oliviadb_history"
+
+    def __init__(
+        self,
+        client: OliviaDbClient,
+        source_id: str | None = None,
+        *,
+        root: Sequence[str] = ("agent-framework", "history"),
+        **kw: Any,
+    ):
+        super().__init__(source_id or self.DEFAULT_SOURCE_ID, **kw)
+        self.c = client
+        self.root = list(root)
+
+    def _ns(self, session_id: str | None) -> list[str]:
+        return [*self.root, session_id or "-"]
+
+    async def get_messages(
+        self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
+    ) -> list[Message]:
+        def go():
+            out, after = [], None
+            while True:
+                page = self.c.state_list(self._ns(session_id), after=after, limit=500)
+                out.extend(Message.from_dict(i["value"]) for i in page)
+                if len(page) < 500:
+                    return out
+                after = page[-1]["key"]
+
+        return await asyncio.to_thread(go)
+
+    async def save_messages(
+        self, session_id: str | None, messages: Sequence[Message], *, state: dict[str, Any] | None = None, **kwargs: Any
+    ) -> None:
+        def go():
+            for m in messages:
+                self.c.state_append(self._ns(session_id), m.to_dict())
+
+        await asyncio.to_thread(go)
+
+
+class OliviaDBMemoryProvider(ContextProvider):
+    DEFAULT_SOURCE_ID = "oliviadb_memory"
+
+    def __init__(
+        self, client: OliviaDbClient, source_id: str | None = None, *, thread: str | None = None, budget: int = 400
+    ):
+        super().__init__(source_id or self.DEFAULT_SOURCE_ID)
+        self.c = client
+        self.thread = thread
+        self.budget = budget
+
+    async def before_run(
+        self, *, agent: Any, session: AgentSession, context: SessionContext, state: dict[str, Any]
+    ) -> None:
+        query = " ".join(m.text for m in context.input_messages if m.text)
+        if not query:
+            return
+        r = await asyncio.to_thread(self.c.recall, query, self.budget, self.thread or session.session_id)
+        if r.get("text"):
+            context.extend_instructions(self.source_id, "What you remember (cite refs like [m1]):\n" + r["text"])
+
+    async def after_run(
+        self, *, agent: Any, session: AgentSession, context: SessionContext, state: dict[str, Any]
+    ) -> None:
+        msgs = list(context.input_messages) + (list(context.response.messages) if context.response else [])
+        text = "\n".join(f"{m.role}: {m.text}" for m in msgs if m.text)
+        if not text:
+            return
+        thread = self.thread or session.session_id or "agent-framework"
+        step = hashlib.sha256((thread + text).encode()).hexdigest()[:32]
+        await asyncio.to_thread(self.c.remember, thread, text, step)

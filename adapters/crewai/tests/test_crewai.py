@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Against a real oliviadb-server (OLIVIADB_SERVER_URL, OLIVIADB_API_KEY): the StorageBackend protocol's
+operations (as crewai 1.15's LanceDB backend defines them: scope prefixes, categories,
+metadata filters, min_score, newest first) and CrewAI's Memory over OliviaDB across objects."""
+
+import os
+import sys
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
+URL = os.environ.get("OLIVIADB_SERVER_URL")
+
+
+def client():
+    from oliviadb import OliviaDbClient
+
+    return OliviaDbClient(URL, api_key=os.environ["OLIVIADB_API_KEY"])
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class Backend(unittest.TestCase):
+    def setUp(self):
+        from oliviadb_crewai import OliviaDBStorage
+
+        self.s = OliviaDBStorage(client(), root=("crewai-test", uuid.uuid4().hex))
+
+    def rec(self, i, content, scope, cats=(), meta=None, age_days=0):
+        from crew_memory import embed
+        from crewai.memory.types import MemoryRecord
+
+        t = datetime.now(timezone.utc) - timedelta(days=age_days)
+        return MemoryRecord(
+            id=f"r{i}",
+            content=content,
+            scope=scope,
+            categories=list(cats),
+            metadata=meta or {},
+            importance=0.5,
+            created_at=t,
+            last_accessed=t,
+            embedding=embed([content])[0],
+        )
+
+    def test_protocol_and_operations(self):
+        from crew_memory import embed
+        from crewai.memory.storage.backend import StorageBackend
+
+        self.assertIsInstance(self.s, StorageBackend)
+        self.s.save(
+            [
+                self.rec(1, "Acme pays invoices in EUR", "/customers/acme", ["billing"], {"tier": "gold"}, 3),
+                self.rec(2, "Acme's office is in Berlin", "/customers/acme", ["contact"], age_days=1),
+                self.rec(3, "Globex pays invoices in USD", "/customers/globex", ["billing"]),
+                self.rec(4, "Deploy on Fridays is forbidden", "/engineering", ["policy"]),
+            ]
+        )
+        q = embed(["which currency does Acme pay invoices in"])[0]
+        hits = self.s.search(q, scope_prefix="/customers/acme", limit=5)
+        self.assertEqual(hits[0][0].id, "r1")
+        self.assertTrue(all(r.scope.startswith("/customers/acme") for r, _ in hits))
+        self.assertEqual([r.id for r, _ in self.s.search(q, categories=["billing"], limit=5)], ["r1", "r3"])
+        self.assertEqual([r.id for r, _ in self.s.search(q, metadata_filter={"tier": "gold"})], ["r1"])
+        self.assertEqual(self.s.search(q, min_score=1.01), [])
+        self.assertEqual(self.s.get_record("r2").content, "Acme's office is in Berlin")
+        self.assertIsNone(self.s.get_record("nope"))
+        self.assertEqual([r.id for r in self.s.list_records("/customers")], ["r3", "r2", "r1"])  # newest first
+        self.assertEqual(self.s.list_scopes("/"), ["/customers", "/engineering"])
+        self.assertEqual(self.s.list_scopes("/customers"), ["/customers/acme", "/customers/globex"])
+        info = self.s.get_scope_info("/customers")
+        self.assertEqual(
+            (info.record_count, info.categories, info.child_scopes),
+            (3, ["billing", "contact"], ["/customers/acme", "/customers/globex"]),
+        )
+        self.assertEqual(self.s.list_categories(), {"billing": 2, "contact": 1, "policy": 1})
+        self.assertEqual(self.s.count("/customers"), 3)
+        r = self.s.get_record("r2")
+        r.content = "Acme's office moved to Munich"
+        self.s.update(r)
+        self.assertEqual(self.s.get_record("r2").content, "Acme's office moved to Munich")
+        self.assertEqual(self.s.delete(older_than=datetime.now(timezone.utc) - timedelta(days=2)), 1)  # r1
+        self.assertEqual(self.s.delete(record_ids=["r3"]), 1)
+        self.s.reset("/customers")
+        self.assertEqual(self.s.count(), 1)
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class CrewMemory(unittest.TestCase):
+    def test_memory_over_oliviadb(self):
+        from crew_memory import memory
+
+        root = ("crewai-ex", uuid.uuid4().hex)
+        m = memory(client(), root)
+        m.remember(
+            "The customer Acme prefers invoices in EUR.",
+            scope="/customers/acme",
+            categories=["billing"],
+            importance=0.8,
+        )
+        m.remember("The build server is named Hopper.", scope="/engineering", categories=["infra"], importance=0.4)
+        m2 = memory(client(), root)  # another process of the crew
+        hits = m2.recall("which currency for Acme invoices", depth="shallow", limit=1)
+        self.assertEqual(hits[0].record.content, "The customer Acme prefers invoices in EUR.")
+        self.assertEqual(m2.forget(scope="/engineering"), 1)
+        self.assertEqual([h.record.scope for h in m2.recall("build server", depth="shallow")], ["/customers/acme"])
+
+
+if __name__ == "__main__":
+    unittest.main()

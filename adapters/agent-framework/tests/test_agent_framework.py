@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Against a real oliviadb-server (OLIVIADB_SERVER_URL, OLIVIADB_API_KEY): history kept per session and
+reloaded by a new agent object, and long-term memory recalled into a later run."""
+
+import asyncio
+import os
+import sys
+import unittest
+import uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
+URL = os.environ.get("OLIVIADB_SERVER_URL")
+
+
+def client():
+    from oliviadb import OliviaDbClient
+
+    return OliviaDbClient(URL, api_key=os.environ["OLIVIADB_API_KEY"])
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class Providers(unittest.TestCase):
+    def test_history_provider_round_trip(self):
+        from agent_framework import Message
+        from oliviadb_agent_framework import OliviaDBHistoryProvider
+
+        p = OliviaDBHistoryProvider(client(), root=("maf-test", uuid.uuid4().hex))
+
+        async def go():
+            await p.save_messages("s1", [Message("user", ["hi"]), Message("assistant", ["hello"])])
+            await p.save_messages("s1", [Message("user", ["bye"])])
+            return await p.get_messages("s1"), await p.get_messages("s2")
+
+        a, b = asyncio.run(go())
+        self.assertEqual([(m.role, m.text) for m in a], [("user", "hi"), ("assistant", "hello"), ("user", "bye")])
+        self.assertEqual(b, [])
+
+    def test_agent_history_and_memory(self):
+        from helpdesk import agent
+
+        root = ("maf-ex", uuid.uuid4().hex)
+        thread = "t-" + uuid.uuid4().hex
+
+        async def go():
+            a = agent(client(), root, thread)
+            s = a.create_session(session_id="ticket-1")
+            r1 = (await a.run("My printer model is LX-200.", session=s)).text
+            # A new agent object (a restarted process) resumes the session by id.
+            a2 = agent(client(), root, thread)
+            r2 = (await a2.run("Which printer do I have?", session=a2.create_session(session_id="ticket-1"))).text
+            return r1, r2
+
+        r1, r2 = asyncio.run(go())
+        self.assertTrue(r1.startswith("1 messages"), r1)
+        self.assertTrue(r2.startswith("3 messages"), r2)  # the earlier exchange came from OliviaDB
+        self.assertIn("LX-200", r2)  # and long-term memory recalled it into the instructions
+
+
+if __name__ == "__main__":
+    unittest.main()

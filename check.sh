@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Everything this repository checks: lint and format (ruff), types (mypy: --strict on the
+# client, the adapters in their own environments), the client's tests and every framework
+# adapter's tests, against a live OliviaDB server (tools/test-server.sh: OLIVIADB_SERVER_URL,
+# OLIVIADB_IMAGE or OLIVIADB_CORE, default a server built from the core at
+# ../oliviadb); the DL/I binding oliviadb-dli as a wheel carrying liboliviadb_dli (tools/dli-lib.sh:
+# OLIVIADB_DLI_LIB, OLIVIADB_CORE or the core's GitHub Release), installed in its own environment.
+set -eu
+cd "$(dirname "$0")"
+step() { printf '\n== %s\n' "$*"; }
+VENVS=${OLIVIADB_VENVS:-.venvs}
+step lint
+if [ ! -x "$VENVS/lint/bin/ruff" ] || ! cmp -s requirements-lint.txt "$VENVS/lint/requirements-lint.txt"; then
+  python3 -m venv "$VENVS/lint"
+  "$VENVS/lint/bin/python" -m pip install -q --disable-pip-version-check -r requirements-lint.txt
+  cp requirements-lint.txt "$VENVS/lint/requirements-lint.txt"
+fi
+"$VENVS/lint/bin/ruff" check .
+"$VENVS/lint/bin/ruff" format --check .
+"$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py
+step "live server"
+. tools/test-server.sh
+step oliviadb-client
+(cd oliviadb-client && python3 -m unittest discover -s tests -v)
+step oliviadb-dli
+. tools/dli-lib.sh
+_wheels=$(mktemp -d)
+# Building and installing reach PyPI: without the test server's CA as the only trusted one.
+env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE python3 tools/dli_wheels.py --local "$OLIVIADB_DLI_LIB" "$_wheels"
+python3 -m venv "$VENVS/dli"
+env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE "$VENVS/dli/bin/python" -m pip install -q --disable-pip-version-check --force-reinstall "$_wheels"/*.whl
+rm -rf "$_wheels"
+# The installed wheel's copy of the library (OLIVIADB_DLI_LIB unset), required to run.
+_py=$(cd "$VENVS/dli/bin" && pwd)/python
+(cd oliviadb-dli/tests && env -u OLIVIADB_DLI_LIB OLIVIADB_REQUIRE_DLI=1 OLIVIADB_REQUIRE_BUNDLED=1 \
+  "$_py" -m unittest -v test_basic)
+step adapters
+python3 adapters/run_tests.py --venvs "$VENVS"
+step "adapter types"
+for d in adapters/*/src; do
+  a=$(basename "$(dirname "$d")")
+  "$VENVS/lint/bin/mypy" --python-executable "$VENVS/$a/bin/python" "$d"
+done
+echo
+echo "check.sh: all checks passed"

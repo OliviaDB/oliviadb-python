@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /oliviadb-client
+      - /adapters/*
+    schedule:
+      interval: weekly
+    # New releases wait a week before an update is proposed (supply-chain safety).
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # New releases wait a week before an update is proposed (supply-chain safety).
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

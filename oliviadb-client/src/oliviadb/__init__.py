@@ -1,0 +1,426 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Client for OliviaDB's network API (spec/oliviadb-api.openapi.json): agent memory and layer-1
+reads over HTTPS. Standard library only.
+
+    from oliviadb import OliviaDbClient
+    oliviadb = OliviaDbClient("https://oliviadb.example:8443", token="...")       # OAuth access token
+    oliviadb = OliviaDbClient("http://127.0.0.1:8080", api_key="dev-key")    # development key
+    oliviadb.remember(thread="t1", text="Ann works at Acme.", step_id="s1",
+                 facts=[{"entity": "Ann", "attr": "employer", "value": "Acme"}])
+    pack = oliviadb.recall("Where does Ann work?", budget=500)
+    print(pack["text"])
+
+Request arguments and results are those of the MCP tools of the same name; errors are
+raised as OliviaDbError (an RFC 9457 problem document), retried when the server says they are
+retryable. Transaction times, fact ids and cursors above 2**53 - 1 arrive as decimal
+strings (for clients whose numbers are doubles); ``int(x)`` gives the exact value, and
+arguments take either form.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Iterator
+from typing import Any, Literal, cast, overload
+
+__all__ = ["Event", "OliviaDbClient", "OliviaDbError"]
+__version__ = "0.1.0"
+
+
+class OliviaDbError(Exception):
+    """A problem document returned by the server."""
+
+    def __init__(self, status: int, problem: dict[str, Any]):
+        self.status = status
+        self.problem = problem
+        self.type = problem.get("type", "")
+        self.detail = problem.get("detail", "")
+        self.retryable = bool(problem.get("retryable", False))
+        super().__init__(f"{status} {self.type}: {self.detail}")
+
+
+class Event:
+    """One change seen by a watch (server-sent event)."""
+
+    def __init__(self, id: str, data: dict[str, Any]):
+        self.id = id
+        self.data = data
+
+    def __repr__(self) -> str:
+        return f"Event(id={self.id!r}, data={self.data!r})"
+
+
+def _clean(d: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def _object(raw: bytes) -> dict[str, Any]:
+    """A response body: a JSON object (every answer of the API is one), {} when empty."""
+    if not raw:
+        return {}
+    v = json.loads(raw)
+    if not isinstance(v, dict):
+        raise ValueError(f"the server answered with JSON that is not an object: {raw[:80]!r}")
+    return v
+
+
+class OliviaDbClient:
+    def __init__(
+        self,
+        base_url: str | list[str],
+        *,
+        token: str | None = None,
+        api_key: str | None = None,
+        ca_file: str | None = None,
+        timeout: float = 30.0,
+        retries: int = 3,
+        traceparent: str | None = None,
+    ):
+        """``base_url``: the server, or the nodes of a high-availability pair (all of them):
+        a refused connection or a retryable 503 moves the client to the node the answer
+        names as primary (``oliviadb-primary``), else to the next one."""
+        if (token is None) == (api_key is None):
+            raise ValueError("give either token or api_key")
+        urls = [base_url] if isinstance(base_url, str) else list(base_url)
+        if not urls:
+            raise ValueError("no base URL")
+        self.bases = [u.rstrip("/") for u in urls]
+        self.cur = 0
+        self.auth = f"Bearer {token}" if token is not None else f"Token {api_key}"
+        self.timeout = timeout
+        self.retries = retries
+        self.traceparent = traceparent
+        self.ctx = ssl.create_default_context(cafile=ca_file) if ca_file else None
+
+    # ---- transport ---------------------------------------------------------------
+
+    @overload
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        stream: Literal[False] = False,
+    ) -> tuple[int, dict[str, Any]]: ...
+
+    @overload
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        *,
+        stream: Literal[True],
+    ) -> http.client.HTTPResponse: ...
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        stream: bool = False,
+    ) -> tuple[int, dict[str, Any]] | http.client.HTTPResponse:
+        data = json.dumps(body).encode() if body is not None else None
+        h = {"Authorization": self.auth, "Accept": "application/json"}
+        if data is not None:
+            h["Content-Type"] = "application/json"
+        if self.traceparent:
+            h["traceparent"] = self.traceparent
+        h.update(headers or {})
+        attempt = 0
+        # With several nodes every one gets its turn before the retries run out.
+        budget = self.retries * len(self.bases)
+        while True:
+            req = urllib.request.Request(self.bases[self.cur] + path, data=data, method=method, headers=h)
+            try:
+                resp = cast(
+                    http.client.HTTPResponse,
+                    urllib.request.urlopen(req, timeout=None if stream else self.timeout, context=self.ctx),
+                )
+                if stream:
+                    return resp
+                with resp:
+                    return resp.status, _object(resp.read())
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                e.close()
+                try:
+                    problem = _object(raw)
+                except ValueError:
+                    problem = {"type": "about:blank", "detail": raw.decode(errors="replace"), "retryable": False}
+                err = OliviaDbError(e.code, problem)
+                if err.retryable and attempt < budget:
+                    attempt += 1
+                    self._next(e.headers.get("oliviadb-primary"))
+                    # A move to another node is tried at once; the same node after its Retry-After.
+                    if len(self.bases) == 1 or attempt % len(self.bases) == 0:
+                        time.sleep(float(e.headers.get("Retry-After", "1") or 1) * max(1, attempt // len(self.bases)))
+                    continue
+                raise err from None
+            except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+                # A node that is down: the next one (only when there is another).
+                if isinstance(e, urllib.error.HTTPError) or len(self.bases) == 1 or attempt >= budget:
+                    raise
+                attempt += 1
+                self._next(None)
+                if attempt % len(self.bases) == 0:
+                    time.sleep(0.2 * attempt)
+
+    def _next(self, primary: str | None) -> None:
+        if primary and primary.rstrip("/") in self.bases:
+            self.cur = self.bases.index(primary.rstrip("/"))
+        else:
+            self.cur = (self.cur + 1) % len(self.bases)
+
+    def _post(self, path: str, body: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
+        return self._request("POST", path, _clean(body), headers)[1]
+
+    # ---- memory ------------------------------------------------------------------
+
+    def remember(
+        self,
+        thread: str,
+        text: str,
+        step_id: str | None = None,
+        entities: list[str] | None = None,
+        facts: list[dict[str, Any]] | None = None,
+        durability: str | None = None,
+        visibility: str | None = None,
+    ) -> dict[str, Any]:
+        """Write an episode and its facts; idempotent per step_id."""
+        return self._post(
+            "/v1/memory/remember",
+            {
+                "step_id": step_id,
+                "thread": thread,
+                "text": text,
+                "entities": entities,
+                "facts": facts,
+                "durability": durability,
+                "visibility": visibility,
+            },
+        )
+
+    def recall(
+        self,
+        query: str,
+        budget: int = 1000,
+        thread: str | None = None,
+        valid_at: int | str | None = None,
+        known_at: int | str | None = None,
+        min_ts: int | str | None = None,
+        already: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Context for a query within a token budget: {"text", "pack", "items", "tokens", ...}."""
+        return self._post(
+            "/v1/memory/recall",
+            {
+                "query": query,
+                "budget": budget,
+                "thread": thread,
+                "valid_at": valid_at,
+                "known_at": known_at,
+                "min_ts": min_ts,
+                "already": already,
+            },
+        )
+
+    def expand(self, pack: str, ref: str) -> dict[str, Any]:
+        return self._post("/v1/memory/expand", {"pack": pack, "ref": ref})
+
+    def feedback(
+        self, pack: str, used_refs: list[str] | None = None, answer: str | None = None, outcome: str | None = None
+    ) -> dict[str, Any]:
+        return self._post(
+            "/v1/memory/feedback", {"pack": pack, "used_refs": used_refs, "answer": answer, "outcome": outcome}
+        )
+
+    def assert_fact(
+        self, entity: str, attr: str, value: str, evidence: str | None = None, expected_version: int | str | None = None
+    ) -> dict[str, Any]:
+        return self._post(
+            "/v1/memory/facts",
+            {
+                "entity": entity,
+                "attr": attr,
+                "value": value,
+                "evidence": evidence,
+                "expected_version": expected_version,
+            },
+        )
+
+    def retract(self, fact_id: int | str, reason: str | None = None) -> dict[str, Any]:
+        return self._post("/v1/memory/facts/retract", {"fact_id": fact_id, "reason": reason})
+
+    def consolidate(self, cool_after_days: int | None = None) -> dict[str, Any]:
+        return self._post("/v1/memory/consolidate", {"cool_after_days": cool_after_days})
+
+    def export_subject(self, entity: str) -> dict[str, Any]:
+        return self._post("/v1/admin/subjects/export", {"entity": entity})
+
+    def erase_subject(self, entity: str, request_state: str | None = None) -> dict[str, Any]:
+        """First call: {"input_required": {...confirmation URL...}, "request_state": ...};
+        after the confirmation, call again with request_state."""
+        return self._post("/v1/admin/subjects/erase", {"entity": entity, "request_state": request_state})
+
+    # ---- paths and layer 1 -----------------------------------------------------------
+
+    def path(self, p: str) -> dict[str, Any]:
+        """A path of the path language (ENTITY=Ann, CUSTDB/CUST=C001?as_of=...)."""
+        return self._request("GET", "/v1/path?" + urllib.parse.urlencode({"p": p}))[1]
+
+    def catalog(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/data/catalog")[1]
+
+    def data_recall(self, query: str, budget: int = 1000, collection: str | None = None) -> dict[str, Any]:
+        return self._post("/v1/data/recall", {"query": query, "budget": budget, "collection": collection})
+
+    # ---- agent state (namespaced documents) ------------------------------------------
+
+    def state_put(
+        self,
+        namespace: list[str],
+        key: str,
+        value: Any,
+        ttl_ms: int | None = None,
+        expected_version: int | None = None,
+        index: Any = None,
+        vector: list[float] | None = None,
+        visibility: str | None = None,
+    ) -> dict[str, Any]:
+        """Write a document; returns {"version"}. expected_version=0: only if absent."""
+        return self._post(
+            "/v1/state/put",
+            {
+                "namespace": list(namespace),
+                "key": key,
+                "value": value,
+                "ttl_ms": ttl_ms,
+                "expected_version": expected_version,
+                "index": index,
+                "vector": vector,
+                "visibility": visibility,
+            },
+        )
+
+    def state_update(
+        self,
+        namespace: list[str],
+        key: str,
+        ops: list[dict[str, Any]],
+        create: bool = True,
+        visibility: str | None = None,
+    ) -> dict[str, Any]:
+        """Change one document atomically (an optimistic transaction on the server).
+
+        ops: {"op": "inc", "path": "/n", "by": 1}, {"op": "set", "path": .., "value": ..},
+        {"op": "remove", "path": ..}, {"op": "merge", "value": {..}}. Returns {"value", "version",
+        "attempts", "pessimistic"}."""
+        return self._post(
+            "/v1/state/update",
+            {"namespace": list(namespace), "key": key, "ops": ops, "create": create, "visibility": visibility},
+        )
+
+    def state_append(self, namespace: list[str], value: Any, ttl_ms: int | None = None) -> dict[str, Any]:
+        """Add a document under a fresh increasing key; returns {"key", "version"}."""
+        return self._post("/v1/state/append", {"namespace": list(namespace), "value": value, "ttl_ms": ttl_ms})
+
+    def state_get(self, namespace: list[str], key: str) -> dict[str, Any] | None:
+        try:
+            return self._post("/v1/state/get", {"namespace": list(namespace), "key": key})
+        except OliviaDbError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def state_delete(self, namespace: list[str], key: str | None = None, prefix: bool = False) -> int:
+        r = self._post("/v1/state/delete", {"namespace": list(namespace), "key": key, "prefix": prefix or None})
+        return int(r["deleted"])
+
+    def state_list(
+        self, namespace: list[str], after: str | None = None, limit: int = 100, reverse: bool = False
+    ) -> list[dict[str, Any]]:
+        return cast(
+            "list[dict[str, Any]]",
+            self._post(
+                "/v1/state/list",
+                {"namespace": list(namespace), "after": after, "limit": limit, "reverse": reverse or None},
+            )["items"],
+        )
+
+    def state_namespaces(
+        self,
+        prefix: list[str] | None = None,
+        suffix: list[str] | None = None,
+        max_depth: int | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[list[str]]:
+        r = self._post(
+            "/v1/state/namespaces",
+            {"prefix": prefix, "suffix": suffix, "max_depth": max_depth, "limit": limit, "offset": offset},
+        )
+        return cast("list[list[str]]", r["namespaces"])
+
+    def state_search(
+        self,
+        namespace_prefix: list[str],
+        query: str | None = None,
+        vector: list[float] | None = None,
+        filter: dict[str, Any] | None = None,
+        limit: int = 10,
+        offset: int = 0,
+        semantic: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        """semantic=True ranks a text query by the server embedder's cosine only."""
+        r = self._post(
+            "/v1/state/search",
+            {
+                "namespace_prefix": list(namespace_prefix),
+                "query": query,
+                "vector": vector,
+                "filter": filter,
+                "limit": limit,
+                "offset": offset,
+                "semantic": semantic,
+            },
+        )
+        return cast("list[dict[str, Any]]", r["items"])
+
+    # ---- watches -----------------------------------------------------------------
+
+    def watch(self, entities: list[str] | None = None, paths: list[str] | None = None) -> str:
+        """Create a watch on memory entities or layer-1 paths; returns its id."""
+        return str(self._post("/v1/watches", {"entities": entities, "paths": paths})["id"])
+
+    def watch_read(self, watch_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/watches/{urllib.parse.quote(watch_id)}")[1]
+
+    def events(self, watch_id: str, last_event_id: str | None = None) -> Iterator[Event]:
+        """Server-sent events of a watch, as they come (blocking iterator)."""
+        h = {"Accept": "text/event-stream"}
+        if last_event_id is not None:
+            h["Last-Event-ID"] = last_event_id
+        resp = self._request("GET", f"/v1/watches/{urllib.parse.quote(watch_id)}/events", headers=h, stream=True)
+        with resp:
+            eid: str | None = None
+            data: list[str] = []
+            for raw in resp:
+                line = raw.decode().rstrip("\r\n")
+                if not line:
+                    if data:
+                        yield Event(eid or "", json.loads("\n".join(data)))
+                    eid, data = None, []
+                elif line.startswith("id:"):
+                    eid = line[3:].strip()
+                elif line.startswith("data:"):
+                    data.append(line[5:].strip())

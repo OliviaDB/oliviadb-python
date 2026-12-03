@@ -1,0 +1,1148 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Client of OliviaDB's native protocol (``native-protocol.md`` of the specification repository).
+
+One long-lived connection (TCP, TLS or a Unix socket) carries many requests at once, from
+several threads. Reads are answered as rows: each node's stored key component and value
+bytes, described by type descriptors the connection receives once; a field is decoded only
+when it is read (``node.str(f)``, ``node.int(f)``, ``node.decimal(f)``, ...). Writes are
+acknowledged with the HTTP API's JSON answer; agent memory and state stay on HTTP
+(``OliviaDbClient``)::
+
+    db = NativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliviadb-ca.pem")
+    rows = db.get("Customer/C1", {"tree": "true"})
+    for n in rows.nodes():
+        f = n.desc.field("amount")
+        if f:
+            print(n.desc.type_name, n.decimal(f))
+    db.close()
+
+``Rows.to_json`` gives a result as the HTTP API's JSON answer (for debugging and the contract
+tests, which compare the two). Failures raise ``OliviaDbError`` (an error frame: the HTTP
+status and problem document), ``NativeProtocolError`` or ``OSError``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import json
+import queue
+import socket
+import ssl
+import struct
+import threading
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from typing import Any
+
+from . import OliviaDbError
+
+_HEADER = 10
+_MORE = 0x02
+_HELLO, _READY, _AUTH, _AUTH_OK = 0x01, 0x02, 0x03, 0x04
+_REQUEST, _DESCRIBE, _ROWS, _JSON, _ERROR, _CHANGE, _END, _UNDESCRIBE = (
+    0x10,
+    0x11,
+    0x12,
+    0x13,
+    0x14,
+    0x15,
+    0x16,
+    0x17,
+)
+_CANCEL = 0x20
+
+
+# The builtins, for annotations inside Node (whose str and int methods shadow them).
+_Str = str
+_Int = int
+
+
+class NativeProtocolError(Exception):
+    """A frame the server sent that this client cannot read (a protocol error)."""
+
+
+def _text(b: bytes) -> str:
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        raise NativeProtocolError("a string that is not UTF-8") from None
+
+
+# ---- body fields (spec section 2: big-endian integers, LEB128 varints) ----
+
+
+class _Rd:
+    def __init__(self, b: bytes, p: int = 0) -> None:
+        self.b = b
+        self.p = p
+
+    def take(self, n: int) -> bytes:
+        if n < 0 or self.p + n > len(self.b):
+            raise NativeProtocolError("a frame shorter than its fields")
+        s = self.b[self.p : self.p + n]
+        self.p += n
+        return s
+
+    def u8(self) -> int:
+        return self.take(1)[0]
+
+    def u16(self) -> int:
+        return int.from_bytes(self.take(2), "big")
+
+    def u32(self) -> int:
+        return int.from_bytes(self.take(4), "big")
+
+    def u64(self) -> int:
+        return int.from_bytes(self.take(8), "big")
+
+    def varint(self) -> int:
+        v = 0
+        for i in range(10):
+            x = self.u8()
+            v |= (x & 0x7F) << (7 * i)
+            if x & 0x80 == 0:
+                return v
+        raise NativeProtocolError("a varint longer than 10 bytes")
+
+    def lp(self) -> bytes:
+        return self.take(self.varint())
+
+    def str(self) -> str:
+        return _text(self.lp())
+
+    def done(self) -> bool:
+        return self.p == len(self.b)
+
+
+def _varint(v: int) -> bytes:
+    out = bytearray()
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+
+def _lp(b: bytes) -> bytes:
+    return _varint(len(b)) + b
+
+
+def _frame(op: int, stream: int, body: bytes) -> bytes:
+    return struct.pack(">IBBI", _HEADER - 4 + len(body), op, 0, stream) + body
+
+
+# ---- types ----
+
+
+@dataclass(frozen=True)
+class Type:
+    """A logical type of a field or key part (``schema.md`` 4.1): ``kind`` is one of string,
+    bytes, int, decimal, date, timestamp, bool, float64, enum, text, ref."""
+
+    kind: str
+    length: int = 0
+    signed: bool = True
+    scale: int = 0
+    members: tuple[tuple[str, str], ...] = ()
+
+
+def parse_type(t: str) -> Type:
+    bad = NativeProtocolError(f"type {t}")
+    try:
+        if t.startswith("string("):
+            return Type("string")
+        if t.startswith("bytes(") and t.endswith(")"):
+            return Type("bytes", length=int(t[6:-1]))
+        if t.startswith("decimal(") and t.endswith(")"):
+            parts = t[8:-1].split(",")
+            return Type("decimal", scale=int(parts[1].strip()) if len(parts) > 1 else 0)
+    except ValueError:
+        raise bad from None
+    if t.startswith("int"):
+        return Type("int", signed=True)
+    if t.startswith("uint"):
+        return Type("int", signed=False)
+    if t in ("date", "timestamp", "bool", "float64", "text"):
+        return Type(t)
+    try:
+        v = json.loads(t)
+    except ValueError:
+        raise bad from None
+    if isinstance(v, dict) and isinstance(v.get("enum"), list):
+        members = tuple((str(m.get("name", "")), str(m.get("value", ""))) for m in v["enum"] if isinstance(m, dict))
+        return Type("enum", members=members)
+    if isinstance(v, dict) and "ref" in v:
+        return Type("ref")
+    raise bad
+
+
+@dataclass(frozen=True)
+class Field:
+    """A field of a descriptor: where it lies in a node's data and whether the caller sees it."""
+
+    number: int
+    name: str
+    type: Type
+    #: In the tail (``offset`` is then the index among the tail fields).
+    tail: bool
+    offset: int
+    length: int
+    scale: int
+    #: 0 hidden, 1 shown, 2 masked (spec section 5).
+    shown: int
+    #: A variant case's discriminator and values, when the field belongs to one.
+    case: tuple[int, tuple[str, ...]] | None = None
+
+
+@dataclass(frozen=True)
+class KeyPart:
+    name: str
+    type: Type
+    descending: bool
+
+
+@dataclass
+class Desc:
+    """A type descriptor (spec section 5)."""
+
+    layout: str
+    type_path: str
+    bucket: int
+    ordinal: bool
+    key: list[KeyPart]
+    fixed: int
+    fields: list[Field]
+    defaults: list[tuple[Field, bytes]]
+    children: dict[int, str]
+    #: The fixed string(n) fields outside variant cases, by offset (spec section 6.3).
+    strs: list[tuple[int, int]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.strs = sorted(
+            (f.offset, f.length) for f in self.fields if f.case is None and not f.tail and f.type.kind == "string"
+        )
+
+    @property
+    def type_name(self) -> str:
+        """The node type's name (the last segment of its type path)."""
+        return self.type_path.rsplit("/", 1)[-1]
+
+    @property
+    def aggregate(self) -> str:
+        """The aggregate's name."""
+        return self.type_path.split("/", 1)[0]
+
+    def field(self, name: str) -> Field | None:
+        """A field by name, to read it from nodes of this descriptor."""
+        return next((f for f in self.fields if f.name == name), None)
+
+
+def _read_field(r: _Rd) -> Field:
+    return Field(
+        number=r.varint(),
+        name=r.str(),
+        type=parse_type(r.str()),
+        tail=r.u8() == 1,
+        offset=r.varint(),
+        length=r.varint(),
+        scale=r.u8(),
+        shown=r.u8(),
+    )
+
+
+def _describe(body: bytes) -> tuple[int, Desc]:
+    r = _Rd(body)
+    id_ = r.varint()
+    layout = "sha256:" + r.take(32).hex()
+    r.str()
+    type_path = r.str()
+    r.u16()
+    bucket, ordinal = r.u8(), r.u8() == 1
+    key = []
+    for _ in range(r.varint()):
+        name = r.str()
+        t = parse_type(r.str())
+        desc = r.u8() == 1
+        coll = r.str()
+        if coll not in ("", "binary"):
+            raise NativeProtocolError(f"key collation {coll}: this client reads binary collations only")
+        key.append(KeyPart(name, t, desc))
+    fixed = r.varint()
+    fields = [_read_field(r) for _ in range(r.varint())]
+    for _ in range(r.varint()):
+        d = r.varint()
+        vals = tuple(r.str() for _ in range(r.varint()))
+        fields.extend(replace(_read_field(r), case=(d, vals)) for _ in range(r.varint()))
+    defaults = []
+    for _ in range(r.varint()):
+        f = _read_field(r)
+        defaults.append((f, r.lp()))
+    children = {}
+    for _ in range(r.varint()):
+        c = r.u16()
+        children[c] = r.str()
+    return id_, Desc(layout, type_path, bucket, ordinal, key, fixed, fields, defaults, children)
+
+
+# ---- values ----
+
+
+def _be_int(b: bytes, signed: bool) -> int:
+    return int.from_bytes(b, "big", signed=signed)
+
+
+def _packed(b: bytes) -> int | None:
+    v = 0
+    for i, x in enumerate(b):
+        hi, lo = x >> 4, x & 15
+        if hi > 9:
+            return None
+        v = v * 10 + hi
+        if i + 1 < len(b):
+            if lo > 9:
+                return None
+            v = v * 10 + lo
+        else:
+            if lo in (0xC, 0xF, 0xA, 0xE):
+                return v
+            if lo in (0xD, 0xB):
+                return -v
+            return None
+    return None
+
+
+def decimal_text(unscaled: int, scale: int) -> str:
+    """A decimal's text with ``scale`` digits after the point."""
+    digits = str(abs(unscaled))
+    if scale == 0:
+        body = digits
+    else:
+        d = digits.rjust(scale + 1, "0")
+        body = f"{d[:-scale]}.{d[-scale:]}"
+    return f"-{body}" if unscaled < 0 else body
+
+
+_EPOCH = datetime.date(1970, 1, 1)
+
+
+def date_text(days: int) -> str:
+    """``YYYY-MM-DD`` of days since 1970-01-01."""
+    d = _EPOCH + datetime.timedelta(days=days)
+    return f"{d.year:04}-{d.month:02}-{d.day:02}"
+
+
+def timestamp_text(us: int) -> str:
+    """``YYYY-MM-DDTHH:MM:SS.ffffffZ`` of microseconds since the epoch."""
+    days, rem = divmod(us, 86_400_000_000)
+    return (
+        f"{date_text(days)}T{rem // 3_600_000_000:02}:{rem // 60_000_000 % 60:02}:"
+        f"{rem // 1_000_000 % 60:02}.{rem % 1_000_000:06}Z"
+    )
+
+
+def _int_json(v: int) -> int | str:
+    return v if abs(v) < (1 << 53) else str(v)
+
+
+def _float_json(x: float) -> float | None:
+    return x if x == x and x not in (float("inf"), float("-inf")) else None
+
+
+# ---- nodes ----
+
+
+KeyValue = int | float | bool | bytes | str
+
+
+class Node:
+    """One node of a result, read from the frame it came in."""
+
+    def __init__(
+        self,
+        desc: Desc,
+        depth: int,
+        key: bytes,
+        data: bytes,
+        trim: list[tuple[int, int, int, int]],
+        masks: list[tuple[int, str]],
+        lists: list[str] | None,
+        hit: str | None,
+        parent: str | None,
+        score: float | None,
+    ) -> None:
+        self.desc = desc
+        self.depth = depth
+        #: The node's own key component, as stored (``path-keys.md``).
+        self.key = key
+        self._data = data
+        self._trim = trim
+        self._masks = masks
+        #: The granted child listings (a tree read), by type name.
+        self.lists = lists
+        #: LOOKUP: the indexed node's path.
+        self.hit = hit
+        #: SEARCH: the parent path and the score.
+        self.parent = parent
+        self.score = score
+
+    def _span(self, off: int, n: int) -> bytes | None:
+        d = self._data
+        if not self._trim:
+            return d[off : off + n] if off + n <= len(d) else None
+        for lo, ln, wo, k in self._trim:
+            if lo == off and ln == n:
+                return d[wo : wo + k]
+        at = self._wire_at(off)
+        return d[at : at + n] if at is not None and at + n <= len(d) else None
+
+    def _wire_at(self, off: int) -> int | None:
+        at = off
+        for lo, n, wo, k in self._trim:
+            if lo + n <= off:
+                at = off - (lo + n) + wo + k
+            elif lo < off:
+                return None
+        return at
+
+    def _tails(self) -> list[bytes]:
+        out: list[bytes] = []
+        p = self._wire_at(self.desc.fixed)
+        if p is None:
+            return out
+        d = self._data
+        while p < len(d):
+            n = 0
+            for i in range(10):
+                if p >= len(d):
+                    break
+                x = d[p]
+                p += 1
+                n |= (x & 0x7F) << (7 * i)
+                if x & 0x80 == 0:
+                    break
+            out.append(d[p : p + n])
+            p += n
+        return out
+
+    def _present(self, f: Field) -> bool:
+        if f.case is None:
+            return True
+        disc, vals = f.case
+        x = next((y for y in self.desc.fields if y.number == disc), None)
+        b = self._span(x.offset, x.length) if x else None
+        if b is None:
+            return False
+        try:
+            return b.decode("utf-8").rstrip(" ") in vals
+        except UnicodeDecodeError:
+            return False
+
+    def _bytes_of(self, f: Field) -> bytes | None:
+        if f.shown != 1 or not self._present(f):
+            return None
+        if f.tail:
+            t = self._tails()
+            return t[f.offset] if f.offset < len(t) else None
+        return self._span(f.offset, f.length)
+
+    def str(self, f: Field) -> str | None:
+        """A string, text, enum member or reference field (fixed strings without their padding);
+        a masked field's masked text. None: hidden, or not in this node's variant case."""
+        if f.shown == 2:
+            return next((t for n, t in self._masks if n == f.number), None)
+        b = self._bytes_of(f)
+        if b is None:
+            return None
+        try:
+            s = b.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return s if f.tail else s.rstrip(" ")
+
+    def int(self, f: Field) -> int | None:
+        """An integer field."""
+        if f.type.kind != "int":
+            return None
+        b = self._bytes_of(f)
+        return None if b is None else _be_int(b, f.type.signed)
+
+    def decimal(self, f: Field) -> Decimal | None:
+        """A decimal field."""
+        if f.type.kind != "decimal":
+            return None
+        b = self._bytes_of(f)
+        v = None if b is None else _packed(b)
+        return None if v is None else Decimal(v).scaleb(-f.type.scale)
+
+    def timestamp(self, f: Field) -> _Int | None:
+        """A timestamp field: microseconds since 1970-01-01T00:00:00Z."""
+        if f.type.kind != "timestamp":
+            return None
+        b = self._bytes_of(f)
+        return None if b is None else _be_int(b, True)
+
+    def date(self, f: Field) -> _Int | None:
+        """A date field: days since 1970-01-01."""
+        if f.type.kind != "date":
+            return None
+        b = self._bytes_of(f)
+        return None if b is None else _be_int(b, True)
+
+    def json(self, f: Field) -> Any:
+        """A field's value as the HTTP API's JSON shows it (None: not shown)."""
+        if f.shown == 2:
+            return self.str(f)
+        b = self._bytes_of(f)
+        if b is None:
+            return None
+        k = f.type.kind
+        if k in ("string", "text", "ref"):
+            return self.str(f)
+        if k == "bytes":
+            return b.hex()
+        if k == "int":
+            return _int_json(_be_int(b, f.type.signed))
+        if k == "decimal":
+            v = _packed(b)
+            return None if v is None else decimal_text(v, f.type.scale)
+        if k == "date":
+            return date_text(_be_int(b, True))
+        if k == "timestamp":
+            return timestamp_text(_be_int(b, True))
+        if k == "bool":
+            return b[:1] == b"\x01"
+        if k == "float64":
+            return _float_json(struct.unpack(">d", b)[0]) if len(b) == 8 else None
+        if k == "enum":
+            try:
+                s = b.decode("utf-8").rstrip(" ")
+            except UnicodeDecodeError:
+                return None
+            return next((n for n, v in f.type.members if v == s), s)
+        return None
+
+    def key_parts(self) -> list[KeyValue]:
+        """The node's key parts, decoded from its component (``path-keys.md``, format 2)."""
+        p = [2 + self.desc.bucket]
+        return [_key_part(self.key, p, k.type, k.descending) for k in self.desc.key]
+
+    def ordinal(self) -> _Str | None:
+        """The ordinal of a twin, as hexadecimal (``~`` in paths)."""
+        if not self.desc.ordinal:
+            return None
+        p = [2 + self.desc.bucket]
+        for k in self.desc.key:
+            _key_part(self.key, p, k.type, k.descending)
+        return self.key[p[0] : max(p[0], len(self.key) - 1)].hex()
+
+    def segment(self) -> _Str:
+        """The node's level as a path segment (``key,key~ordinal``, percent-encoded)."""
+        parts = self.key_parts()
+        s = ",".join(_pct(_key_text(k.type, v)) for k, v in zip(self.desc.key, parts, strict=True))
+        o = self.ordinal()
+        return s if o is None else f"{s}~{o}"
+
+    def _key_json(self) -> dict[_Str, Any]:
+        m: dict[str, Any] = {
+            k.name: _key_value_json(k.type, v) for k, v in zip(self.desc.key, self.key_parts(), strict=True)
+        }
+        o = self.ordinal()
+        if o is not None:
+            m["~"] = o
+        return m
+
+    def to_json(self, parent: _Str, defaults: bool = True) -> dict[_Str, Any]:
+        """The node as the HTTP API's JSON shows it, under ``parent`` ("" for a root)."""
+        fields: dict[str, Any] = {}
+        for f in self.desc.fields:
+            v = self.json(f)
+            # A float64 that is not finite shows as null; any other None is a field not shown.
+            if v is not None or (f.type.kind == "float64" and f.shown == 1 and self._bytes_of(f) is not None):
+                fields[f.name] = v
+        if defaults:
+            for f, b in self.desc.defaults:
+                if f.shown == 1:
+                    if f.tail:
+                        fields[f.name] = ""
+                    else:
+                        n = Node(self.desc, 0, b"", b, [], [], None, None, None, None)
+                        fields[f.name] = n.json(replace(f, offset=0))
+                elif f.shown == 2:
+                    fields[f.name] = b.decode("utf-8", "replace")
+        seg = self.segment()
+        path = f"{self.desc.aggregate}/{seg}" if parent == "" else f"{parent}/{self.desc.type_name}/{seg}"
+        return {
+            "fields": fields,
+            "key": self._key_json(),
+            "layout": self.desc.layout,
+            "path": path,
+            "type": self.desc.type_name,
+        }
+
+
+def _pct(s: str) -> str:
+    out = []
+    for c in s.encode("utf-8"):
+        ch = chr(c)
+        if ch.isascii() and (ch.isalnum() or ch in "-._:"):
+            out.append(ch)
+        else:
+            out.append(f"%{c:02X}")
+    return "".join(out)
+
+
+def _key_value_json(t: Type, v: KeyValue) -> Any:
+    if t.kind == "enum" and isinstance(v, str):
+        return next((n for n, x in t.members if x == v), v)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int):
+        if t.kind == "decimal":
+            return decimal_text(v, t.scale)
+        if t.kind == "date":
+            return date_text(v)
+        if t.kind == "timestamp":
+            return timestamp_text(v)
+        return _int_json(v)
+    if isinstance(v, float):
+        return _float_json(v)
+    if isinstance(v, bytes):
+        return v.hex()
+    return v
+
+
+def _key_text(t: Type, v: KeyValue) -> str:
+    j = _key_value_json(t, v)
+    return j if isinstance(j, str) else json.dumps(j)
+
+
+def _key_part(b: bytes, p: list[int], t: Type, desc: bool) -> KeyValue:
+    """One key part from a component (``path-keys.md``, format 2, "Part encodings")."""
+
+    def by(i: int) -> int:
+        if i >= len(b):
+            raise NativeProtocolError("a key part shorter than its encoding")
+        return (~b[i] & 0xFF) if desc else b[i]
+
+    k = t.kind
+    if k in ("int", "decimal", "date", "timestamp"):
+        h = by(p[0])
+        n = h - 0x80 if h >= 0x80 else 0x80 - h
+        m = 0
+        for i in range(n):
+            x = by(p[0] + 1 + i)
+            m = (m << 8) | (x if h >= 0x80 else ~x & 0xFF)
+        p[0] += 1 + n
+        return m if h >= 0x80 else -m
+    if k == "float64":
+        kk = int.from_bytes(bytes(by(p[0] + i) for i in range(8)), "big")
+        p[0] += 8
+        bits = kk & ~(1 << 63) if kk >> 63 == 1 else ~kk & ((1 << 64) - 1)
+        return float(struct.unpack(">d", bits.to_bytes(8, "big"))[0])
+    if k == "bool":
+        x = by(p[0])
+        p[0] += 1
+        return x != 0
+    if k == "bytes":
+        v = bytes(by(p[0] + i) for i in range(t.length))
+        p[0] += t.length
+        return v
+    if k in ("string", "text", "enum"):
+        # Escaped (0x00 as 0x00 0xFF), ended by 0x00 0x01.
+        out = bytearray()
+        while True:
+            x = by(p[0])
+            if x == 0:
+                y = by(p[0] + 1)
+                p[0] += 2
+                if y == 0x01:
+                    break
+                out.append(0)
+            else:
+                out.append(x)
+                p[0] += 1
+        return _text(bytes(out))
+    raise NativeProtocolError("a reference as a key part")
+
+
+@dataclass
+class PathEntry:
+    """A LOOKUP entry for a record whose root the caller's profile does not show."""
+
+    path: str
+    hit_path: str
+
+
+def _entry(r: _Rd, descs: Mapping[int, Desc]) -> Node | PathEntry:
+    id_ = r.varint()
+    if id_ == 0:
+        return PathEntry(r.str(), r.str())
+    desc = descs.get(id_)
+    if desc is None:
+        raise NativeProtocolError(f"descriptor {id_} not held (protocol error P10)")
+    depth = r.varint()
+    key = r.lp()
+    data = r.lp()
+    trim = trimmed(desc, data)
+    nf = r.u8()
+    lists = [desc.children.get(r.u16(), "") for _ in range(r.varint())] if nf & 1 else None
+    masks = []
+    if nf & 2:
+        for _ in range(r.varint()):
+            n = r.varint()
+            masks.append((n, r.str()))
+    parent = r.str() if nf & 4 else None
+    score = struct.unpack(">f", r.take(4))[0] if nf & 8 else None
+    hit = r.str() if nf & 16 else None
+    return Node(desc, depth, key, data, trim, masks, lists, hit, parent, score)
+
+
+def trimmed(desc: Desc, data: bytes) -> list[tuple[int, int, int, int]]:
+    """Where a value's trimmed fixed strings are (spec section 6.3): for each, its layout offset
+    and n, and the offset and length of its bytes in the value."""
+
+    def bad(m: str) -> NativeProtocolError:
+        return NativeProtocolError(f"{m} (protocol error P13)")
+
+    out = []
+    p = end = 0
+    for off, n in desc.strs:
+        p += off - end
+        k = 0
+        for i in range(11):
+            if i == 10:
+                raise bad("a varint longer than 10 bytes")
+            if p >= len(data):
+                raise bad("a value that ends before a fixed string")
+            x = data[p]
+            p += 1
+            k |= (x & 0x7F) << (7 * i)
+            if x & 0x80 == 0:
+                break
+        if k > n:
+            raise bad("a trimmed length above the field's")
+        if p + k > len(data):
+            raise bad("a value that ends inside a fixed string")
+        out.append((off, n, p, k))
+        p += k
+        end = off + n
+    if len(data) < p + max(0, desc.fixed - end):
+        raise bad("a value that ends inside the fixed area")
+    return out
+
+
+# ---- results ----
+
+
+def _head(b: bytes) -> tuple[int, int | None, str | None, str | None, tuple[int, bool] | None, int | None]:
+    r = _Rd(b)
+    f = r.u8()
+    version = r.u64() if f & 1 else None
+    nxt = r.str() if f & 2 else None
+    base = r.str() if f & 4 else None
+    applied = (r.u64(), r.u8() == 1) if f & 8 else None
+    tokens = r.u64() if f & 16 else None
+    return r.p, version, nxt, base, applied, tokens
+
+
+@dataclass
+class Rows:
+    """A read's answer: its frames as received, nodes read from them on demand."""
+
+    frames: list[tuple[bytes, Mapping[int, Desc]]] = field(default_factory=list)
+    version: int | None = None
+    #: A listing page's ``after`` for the next page.
+    next: str | None = None
+    #: The path of the depth-0 nodes' parent.
+    base: str = ""
+    applied_through: tuple[int, bool] | None = None
+    tokens: int | None = None
+
+    def entries(self) -> Iterator[Node | PathEntry]:
+        """Every entry (node, or LOOKUP's path-only entry) in order."""
+        for b, descs in self.frames:
+            r = _Rd(b, _head(b)[0])
+            while not r.done():
+                yield _entry(r, descs)
+
+    def nodes(self) -> list[Node]:
+        """The nodes, in order (pre-order for a tree)."""
+        return [e for e in self.entries() if isinstance(e, Node)]
+
+    def to_json(self, listing: bool) -> dict[str, Any]:
+        """The answer as the HTTP API's JSON for a GET of a node (``listing`` false) or a listing."""
+        paths: list[str] = []
+        stack: list[tuple[dict[str, Any], str]] = []
+        tops: list[dict[str, Any]] = []
+
+        def attach() -> None:
+            done, tn = stack.pop()
+            if not stack:
+                tops.append(done)
+                return
+            stack[-1][0].setdefault("children", {}).setdefault(tn, []).append(done)
+
+        for n in self.nodes():
+            parent = (n.parent if n.parent is not None else self.base) if n.depth == 0 else paths[n.depth - 1]
+            v = n.to_json(parent, True)
+            del paths[n.depth :]
+            paths.append(v["path"])
+            while len(stack) > n.depth:
+                attach()
+            if n.lists:
+                v["children"] = {t: [] for t in n.lists}
+            stack.append((v, n.desc.type_name))
+        while stack:
+            attach()
+        version = None if self.version is None else _int_json(self.version)
+        if listing:
+            return {"next": self.next, "nodes": tops, "version": version}
+        if not tops:
+            raise NativeProtocolError("a node read without its node")
+        v = tops.pop()
+        v["version"] = version
+        return v
+
+
+# ---- the connection ----
+
+
+def _problem(body: bytes) -> OliviaDbError:
+    r = _Rd(body)
+    st = r.u16()
+    try:
+        p = json.loads(r.lp())
+    except ValueError as e:
+        raise NativeProtocolError(str(e)) from None
+    s = p.get("status") if isinstance(p, dict) else None
+    return OliviaDbError(s if isinstance(s, int) and s != 0 else st, p if isinstance(p, dict) else {})
+
+
+_Received = tuple[int, int, bytes, Mapping[int, Desc]] | str
+
+
+_ALPN = "oliviadb/1"
+
+
+class NativeClient:
+    """A native-protocol connection. Requests from several threads share it, each on its own
+    stream; answers arrive on their stream in any order."""
+
+    def __init__(self, sock: socket.socket, scheme: str, credential: str) -> None:
+        self._sock = sock
+        self._wlock = threading.Lock()
+        self._slock = threading.Lock()
+        self._streams: dict[int, queue.Queue[_Received]] = {}
+        self._next = 3
+        self._closed: str | None = None
+        self._rfile = sock.makefile("rb")
+        # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.1.0")
+        auth = _lp(scheme.encode()) + _lp(credential.encode())
+        try:
+            sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
+            for want in (_READY, _AUTH_OK):
+                f = self._read_frame()
+                if f is None:
+                    raise OSError("closed during the handshake")
+                o, _, body = f
+                if o == _ERROR:
+                    raise _problem(body[4:])
+                if o != want:
+                    raise NativeProtocolError(f"opcode {o:#04x} in the handshake")
+        except BaseException:
+            # A failed handshake leaves no open socket behind.
+            self._rfile.close()
+            sock.close()
+            raise
+        threading.Thread(target=self._reader, name="oliviadb-native-reader", daemon=True).start()
+
+    @classmethod
+    def connect_tcp(cls, host: str, port: int, scheme: str, credential: str) -> NativeClient:
+        """Connects over plain TCP (the server serves plain text on loopback only, unless
+        configured otherwise) and authenticates with ``scheme`` (``token`` or ``bearer``) and
+        the credential the HTTP ``Authorization`` header would carry."""
+        s = socket.create_connection((host, port))
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return cls(s, scheme, credential)
+
+    @classmethod
+    def connect_tls(
+        cls,
+        host: str,
+        port: int,
+        scheme: str,
+        credential: str,
+        context: ssl.SSLContext | None = None,
+        *,
+        ca_file: str | None = None,
+        server_name: str | None = None,
+    ) -> NativeClient:
+        """Connects over TLS (spec ``native-protocol.md`` section 1): TLS from the first byte,
+        ALPN ``oliviadb/1`` offered and required, the certificate chain verified against the
+        platform's roots (``ssl.create_default_context()``) or ``ca_file``, and the server name
+        (``server_name``, else ``host``) verified against the certificate. A ``context`` of your
+        own is used as given, with ALPN set on it. A failed handshake raises ``ConnectionError``
+        naming it."""
+        ctx = context or ssl.create_default_context(cafile=ca_file)
+        ctx.set_alpn_protocols([_ALPN])
+        name = server_name or host
+        raw = socket.create_connection((host, port))
+        try:
+            s = ctx.wrap_socket(raw, server_hostname=name)
+        except (ssl.SSLError, ssl.CertificateError) as e:
+            raw.close()
+            raise ConnectionError(f"{host}:{port}: TLS handshake: {e}") from e
+        got = s.selected_alpn_protocol()
+        if got != _ALPN:
+            s.close()
+            raise ConnectionError(f"{host}:{port}: the server selected ALPN {got or 'none'}, not {_ALPN}")
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return cls(s, scheme, credential)
+
+    @classmethod
+    def connect_unix(cls, path: str, scheme: str, credential: str) -> NativeClient:
+        """Connects over a Unix socket."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(path)
+        return cls(s, scheme, credential)
+
+    def _read_frame(self) -> tuple[int, int, bytes] | None:
+        h = self._rfile.read(4)
+        if not h:
+            return None
+        if len(h) < 4:
+            raise OSError("the connection ended inside a frame")
+        n = int.from_bytes(h, "big")
+        if n < 6:
+            raise NativeProtocolError("a frame shorter than its header")
+        f = self._rfile.read(n)
+        if len(f) < n:
+            raise OSError("the connection ended inside a frame")
+        return f[0], f[1], f[2:]
+
+    def _reader(self) -> None:
+        """Frames to their streams, descriptors kept in arrival order."""
+        descs: Mapping[int, Desc] = {}
+        try:
+            while True:
+                f = self._read_frame()
+                if f is None:
+                    why = "the server closed the connection"
+                    break
+                o, flags, rest = f
+                stream, body = int.from_bytes(rest[:4], "big"), rest[4:]
+                if o == _DESCRIBE:
+                    i, d = _describe(body)
+                    descs = {**descs, i: d}
+                elif o == _UNDESCRIBE:
+                    i = _Rd(body).varint()
+                    descs = {k: v for k, v in descs.items() if k != i}
+                else:
+                    with self._slock:
+                        q = self._streams.get(stream)
+                    if q is not None:
+                        q.put((o, flags, body, descs))
+        except (OSError, NativeProtocolError, ValueError) as e:
+            why = str(e)
+        with self._slock:
+            self._closed = why
+            qs = list(self._streams.values())
+        for q in qs:
+            q.put(why)
+
+    def _send(
+        self, route: int, path: str, params: Mapping[str, str], body: bytes
+    ) -> tuple[int, queue.Queue[_Received]]:
+        q: queue.Queue[_Received] = queue.Queue()
+        with self._slock:
+            s = self._next
+            self._next += 2
+            self._streams[s] = q
+            closed = self._closed
+        if closed is not None:
+            q.put(closed)
+            return s, q
+        b = bytes([route]) + _lp(path.encode()) + _varint(len(params))
+        for k in sorted(params):
+            b += _lp(k.encode()) + _lp(params[k].encode())
+        b += _lp(body)
+        with self._wlock:
+            self._sock.sendall(_frame(_REQUEST, s, b))
+        return s, q
+
+    def _done(self, s: int) -> None:
+        with self._slock:
+            self._streams.pop(s, None)
+
+    def _rows(self, route: int, path: str, params: Mapping[str, str], body: bytes) -> Rows:
+        s, q = self._send(route, path, params, body)
+        try:
+            rows = Rows()
+            while True:
+                r = q.get()
+                if isinstance(r, str):
+                    raise OSError(r)
+                o, flags, b, d = r
+                if o == _ROWS:
+                    _, v, n, base, a, t = _head(b)
+                    if base is not None:
+                        rows.base = base
+                    rows.frames.append((b, d))
+                    if flags & _MORE == 0:
+                        rows.version, rows.next, rows.applied_through, rows.tokens = v, n, a, t
+                        return rows
+                elif o == _ERROR:
+                    raise _problem(b)
+                else:
+                    raise NativeProtocolError(f"opcode {o:#04x} in a result")
+        finally:
+            self._done(s)
+
+    def get(self, path: str, params: Mapping[str, str] | None = None) -> Rows:
+        """``GET /v1/aggregates/{path}`` (a node, ``tree=true`` with ``each``, or a listing page)."""
+        return self._rows(0x01, path, params or {}, b"")
+
+    def lookup(self, index: str, params: Mapping[str, str] | None = None) -> Rows:
+        """``GET /v1/lookup/{index}``."""
+        return self._rows(0x02, index, params or {}, b"")
+
+    def search(self, aggregate: str, body: Mapping[str, Any]) -> Rows:
+        """``POST /v1/search/{aggregate}`` with the HTTP body."""
+        return self._rows(0x03, aggregate, {}, json.dumps(body).encode())
+
+    def _json(self, route: int, path: str, params: Mapping[str, str], body: Any) -> tuple[int, Any]:
+        s, q = self._send(route, path, params, json.dumps(body).encode())
+        try:
+            r = q.get()
+            if isinstance(r, str):
+                raise OSError(r)
+            o, _, b, _ = r
+            if o == _JSON:
+                d = _Rd(b)
+                st = d.u16()
+                return st, json.loads(d.lp())
+            if o == _ERROR:
+                raise _problem(b)
+            raise NativeProtocolError(f"opcode {o:#04x} for a write")
+        finally:
+            self._done(s)
+
+    def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """``POST /v1/txn``: the HTTP route's status and answer."""
+        return self._json(0x04, "", {}, body)
+
+    def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """``POST``, ``PATCH`` or ``DELETE /v1/aggregates/{path}``: the status and JSON answer."""
+        return self._json(0x05, path, {"method": method}, body)
+
+    def changes(self, paths: list[str], start: str) -> Changes:
+        """The change stream of native aggregates under ``paths``, from a position (``start``,
+        ``now`` or a record's), until the returned ``Changes`` is closed."""
+        s, q = self._send(0x06, "", {"path": " ".join(paths), "from": start}, b"")
+        return Changes(self, s, q)
+
+    def _cancel(self, stream: int) -> None:
+        if self._closed is None:
+            try:
+                with self._wlock:
+                    self._sock.sendall(_frame(_CANCEL, 0, stream.to_bytes(4, "big")))
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        self._sock.close()
+
+    def __enter__(self) -> NativeClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class Change:
+    """One change record."""
+
+    def __init__(self, body: bytes, descs: Mapping[int, Desc]) -> None:
+        self._body = body
+        self._descs = descs
+
+    def to_json(self) -> dict[str, Any]:
+        """The record as the HTTP change stream's JSON object."""
+        r = _Rd(self._body)
+        cflags = r.u8()
+        position = r.str()
+        version = r.u64()
+        op = {1: "insert", 2: "replace", 3: "delete"}.get(r.u8())
+        if op is None:
+            raise NativeProtocolError("change op")
+        id_ = r.take(16).hex()
+        parent = r.str()
+        sides = []
+        for bit in (1, 2):
+            if cflags & bit:
+                e = _entry(r, self._descs)
+                if not isinstance(e, Node):
+                    raise NativeProtocolError("an entry in a change")
+                sides.append((bit, e.to_json(parent, False), e.desc))
+        if not sides:
+            raise NativeProtocolError("a change without a node")
+        _, last, d = sides[-1]
+        rec: dict[str, Any] = {
+            "key": id_,
+            "position": position,
+            "collection": d.aggregate,
+            "path": last["path"],
+            "type": d.type_name,
+            "node_key": last["key"],
+            "op": op,
+            "version": _int_json(version),
+            "layout": last["layout"],
+        }
+        for bit, v, _ in sides:
+            rec["before" if bit == 1 else "after"] = v["fields"]
+        return rec
+
+
+class Changes:
+    """A change stream (``CHANGES``): its records as they come."""
+
+    def __init__(self, conn: NativeClient, stream: int, q: queue.Queue[_Received]) -> None:
+        self._conn = conn
+        self._stream = stream
+        self._q = q
+        self._ended = False
+
+    def __iter__(self) -> Iterator[Change]:
+        return self
+
+    def __next__(self) -> Change:
+        if self._ended:
+            raise StopIteration
+        r = self._q.get()
+        if isinstance(r, str):
+            self._ended = True
+            raise OSError(r)
+        o, _, b, d = r
+        if o == _CHANGE:
+            return Change(b, d)
+        self._ended = True
+        if o == _END:
+            raise StopIteration
+        if o == _ERROR:
+            raise _problem(b)
+        raise NativeProtocolError(f"opcode {o:#04x} in a change stream")
+
+    def close(self) -> None:
+        self._conn._cancel(self._stream)
+        self._conn._done(self._stream)
+
+    def __enter__(self) -> Changes:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

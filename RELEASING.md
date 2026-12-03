@@ -1,0 +1,44 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Releasing OliviaDB for Python
+
+A release is a tag `vX.Y.Z` on `main`, the same version as the core release it goes with.
+
+1. `./check.sh` green on `main` against the core release it goes with (`OLIVIADB_CORE`).
+2. Set the version to X.Y.Z (`version` in `oliviadb-client/pyproject.toml`, `oliviadb-dli/pyproject.toml` and each `adapters/*/pyproject.toml`) and move the `[Unreleased]` section of `CHANGELOG.md`
+   to `[X.Y.Z] - YYYY-MM-DD`: the release notes are taken from it. Commit (`git commit -s`).
+3. `git tag -s vX.Y.Z -m "OliviaDB for Python X.Y.Z"` and `git push origin vX.Y.Z`.
+4. The core's release of the same version must exist first: the wheels of `oliviadb-dli`
+   (Linux x86_64 and aarch64, macOS arm64 and x86_64) carry its `liboliviadb_dli`, which
+   `tools/dli_wheels.py X.Y.Z dist` takes from that GitHub Release (checked against its
+   `SHA256SUMS`); the release job stops unless there are four.
+5. The tag runs `.github/workflows/release.yml`: every sdist and wheel, `SHA256SUMS` and an SPDX SBOM on a GitHub Release; then on PyPI by trusted publishing (no token) when the repository variable `OLIVIADB_PYPI_PUBLISH` is `true`: each project of the `pypi` job's list whose `publish` is true, from its own environment.
+6. Check the GitHub Release (archives, `SHA256SUMS`, SBOM) and the registry.
+
+## PyPI
+
+PyPI ties a trusted publisher to the repository, the workflow and the environment, refuses a
+second pending publisher with the same three, and holds at most three pending publishers at
+once. So each project is published from its own environment, listed in the `pypi` job of
+`.github/workflows/release.yml`:
+
+| Project | Environment | 0.1.0 |
+|---|---|---|
+| `oliviadb` (the client) | `pypi` | published |
+| `oliviadb-agent-framework` | `pypi-agent-framework` | published |
+| `oliviadb-dli` (the DL/I binding) | `pypi-dli` | published |
+| `oliviadb-crewai` | `pypi-crewai` | GitHub Release only |
+| `oliviadb-google-adk` | `pypi-google-adk` | GitHub Release only |
+| `oliviadb-langgraph` | `pypi-langgraph` | GitHub Release only |
+| `oliviadb-llamaindex` | `pypi-llamaindex` | GitHub Release only |
+| `oliviadb-openai-agents` | `pypi-openai-agents` | GitHub Release only |
+
+The first three have pending publishers (owner `OliviaDB`, repository `oliviadb-python`,
+workflow `release.yml`, their environment): the first upload creates each project, so no
+manual bootstrap is needed. Before the tag v0.1.0: create the environments `pypi`,
+`pypi-agent-framework` and `pypi-dli` on the repository and set
+`OLIVIADB_PYPI_PUBLISH=true`.
+
+For each of the other five (the table's "GitHub Release only"), once the first projects exist (and so free pending
+publisher slots): register its pending publisher with its environment, create the
+environment on the repository, and set its `publish` to true in the job's list; the next
+release publishes it.

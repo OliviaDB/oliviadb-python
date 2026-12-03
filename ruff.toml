@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# ruff: lint and format of every Python file of the repository (check.sh and CI run
+# `ruff check` and `ruff format --check`).
+line-length = 120
+target-version = "py310"
+extend-exclude = [".venvs"]
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF", "SIM", "C4", "PIE"]

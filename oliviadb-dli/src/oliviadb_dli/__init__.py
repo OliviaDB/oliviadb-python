@@ -1,0 +1,505 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DL/I calls from Python on OliviaDB's DL/I library (``liboliviadb_dli``, C ABI 13 or later).
+
+Open a store, import DBDGEN and PSBGEN source, schedule a program on a PSB and make its calls
+with I/O areas and segment search arguments, as an IMS program does through its PCBs::
+
+    from oliviadb_dli import Library, Runtime, Ssa
+
+    lib = Library.load()
+    with lib.open("store") as sys:
+        sys.load_library("dli")                      # PARTDB.dbd, PARTPSB.psb
+        prog = sys.schedule("PARTPSB", Runtime.ASCII_BE)
+        io = bytearray(prog.io_size(1))
+        status = prog.call(1, "GU", io, [Ssa("PART").qual("PARTNO", "=", b"P001").build()])
+        prog.terminate()                             # commit; abort() backs out
+
+The library is loaded from the file ``OLIVIADB_DLI_LIB`` names, else from the copy the wheel
+carries (``oliviadb_dli/lib/``), else through the system's library search path. The Python code
+is Apache-2.0; the library is AGPL-3.0-only or OliviaDB's commercial licence, so a wheel that
+carries it is ``Apache-2.0 AND (AGPL-3.0-only OR LicenseRef-OliviaDB-Commercial)``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import ctypes.util
+import enum
+import os
+import pathlib
+import sys
+from collections.abc import Sequence
+from typing import Any, ClassVar
+
+__all__ = [
+    "MIN_ABI_VERSION",
+    "AbendError",
+    "ArgumentError",
+    "DliError",
+    "Library",
+    "LibraryError",
+    "LoadError",
+    "LockWaitError",
+    "Pcb",
+    "Program",
+    "Runtime",
+    "Ssa",
+    "Status",
+    "System",
+    "library_file_name",
+]
+
+#: The lowest C ABI version this package works with: 13, OliviaDB 0.1.0.
+MIN_ABI_VERSION = 13
+
+
+class DliError(Exception):
+    """An error of this package."""
+
+
+class LoadError(DliError):
+    """The library could not be loaded, or is older than MIN_ABI_VERSION."""
+
+
+class LibraryError(DliError):
+    """A call of the library failed (its oliviadb_last_error text; a DL/I call's -1)."""
+
+
+class AbendError(DliError):
+    """The DL/I call ended the program abnormally (-2); ``code`` is the abend code (U0778, U0777).
+    The unit of work was backed out; end the program with Program.abort."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(f"the program ended abnormally: {code}")
+        self.code = code
+
+
+class LockWaitError(DliError):
+    """The call needs a lock another program holds (-3); nothing was done, call again later."""
+
+
+class ArgumentError(DliError):
+    """An argument this package cannot pass."""
+
+
+class Runtime(enum.IntEnum):
+    """How the program's storage represents characters and binary numbers."""
+
+    EBCDIC = 0  #: EBCDIC (code page 037), big-endian binary
+    ASCII_BE = 1  #: ASCII, big-endian binary
+    ASCII_LE = 2  #: ASCII, little-endian binary
+
+
+class Status:
+    """A DL/I status code: two blanks on success, else two characters (GE, GB, II, ...)."""
+
+    __slots__ = ("code",)
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+
+    @classmethod
+    def _of(cls, rc: int) -> Status:
+        return cls("  " if rc == 0 else chr((rc >> 8) & 0xFF) + chr(rc & 0xFF))
+
+    @property
+    def blank(self) -> bool:
+        return self.code == "  "
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Status):
+            return self.code == other.code
+        if isinstance(other, str):
+            return self.code == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.code)
+
+    def __str__(self) -> str:
+        return self.code
+
+    def __repr__(self) -> str:
+        return f"Status({self.code!r})"
+
+
+class _Arg(ctypes.Structure):
+    _fields_ = [("ptr", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+def library_file_name() -> str:
+    """The library's file name on this platform."""
+    if sys.platform == "darwin":
+        return "liboliviadb_dli.dylib"
+    if sys.platform == "win32":
+        return "oliviadb_dli.dll"
+    return "liboliviadb_dli.so"
+
+
+_P = ctypes.c_void_p
+_SIGS: dict[str, tuple[Any, list[Any]]] = {
+    "oliviadb_abi_version": (ctypes.c_int, []),
+    "oliviadb_last_error": (ctypes.c_char_p, []),
+    "oliviadb_open": (_P, [ctypes.c_char_p, ctypes.c_int]),
+    "oliviadb_close": (None, [_P]),
+    "oliviadb_define": (ctypes.c_int, [_P, ctypes.c_char_p, ctypes.c_size_t]),
+    "oliviadb_load_library": (ctypes.c_int, [_P, ctypes.c_char_p]),
+    "oliviadb_map_database": (ctypes.c_int, [_P, ctypes.c_char_p, ctypes.c_char_p]),
+    "oliviadb_set_dd": (ctypes.c_int, [_P, ctypes.c_char_p, ctypes.c_char_p]),
+    "oliviadb_schedule": (_P, [_P, ctypes.c_char_p, ctypes.c_int]),
+    "oliviadb_pcb_count": (ctypes.c_int, [_P]),
+    "oliviadb_pcb_address": (_P, [_P, ctypes.c_int]),
+    "oliviadb_mask_len": (ctypes.c_size_t, [_P, ctypes.c_int]),
+    "oliviadb_io_size": (ctypes.c_size_t, [_P, ctypes.c_int]),
+    "oliviadb_call": (
+        ctypes.c_int,
+        [_P, ctypes.c_int, ctypes.c_char_p, _P, ctypes.c_size_t, ctypes.POINTER(_Arg), ctypes.c_int],
+    ),
+    "oliviadb_abend_code": (ctypes.c_char_p, [_P]),
+    "oliviadb_sync": (ctypes.c_int, [_P]),
+    "oliviadb_backout": (ctypes.c_int, [_P]),
+    "oliviadb_terminate": (ctypes.c_int, [_P]),
+    "oliviadb_abort": (None, [_P]),
+}
+
+
+def _path(p: str | os.PathLike[str]) -> bytes:
+    s = os.fspath(p)
+    if "\0" in s:
+        raise ArgumentError(f"{s!r} contains a NUL character")
+    return s.encode()
+
+
+def _name(s: str) -> bytes:
+    if "\0" in s:
+        raise ArgumentError(f"{s!r} contains a NUL character")
+    return s.encode()
+
+
+class Library:
+    """The loaded liboliviadb_dli."""
+
+    def __init__(self, path: str) -> None:
+        try:
+            self._dll = ctypes.CDLL(path)
+        except OSError as e:
+            raise LoadError(f"{path}: {e}") from e
+        for name, (res, args) in _SIGS.items():
+            try:
+                f = getattr(self._dll, name)
+            except AttributeError as e:
+                raise LoadError(f"{path}: no {name}") from e
+            f.restype = res
+            f.argtypes = args
+        self.path = path
+        v = self.abi_version()
+        if v < MIN_ABI_VERSION:
+            raise LoadError(f"{path} has C ABI version {v}; this package needs {MIN_ABI_VERSION} or later")
+
+    @classmethod
+    def load(cls) -> Library:
+        """From OLIVIADB_DLI_LIB, else the wheel's copy, else the system's library search path."""
+        env = os.environ.get("OLIVIADB_DLI_LIB")
+        if env:
+            return cls(env)
+        bundled = pathlib.Path(__file__).parent / "lib" / library_file_name()
+        if bundled.is_file():
+            return cls(str(bundled))
+        found = ctypes.util.find_library("oliviadb_dli")
+        if not found:
+            raise LoadError(
+                f"no {library_file_name()}: this installation carries none for {sys.platform}; "
+                "set OLIVIADB_DLI_LIB to the file"
+            )
+        return cls(found)
+
+    def abi_version(self) -> int:
+        return int(self._dll.oliviadb_abi_version())
+
+    def _error(self, what: str) -> LibraryError:
+        m = self._dll.oliviadb_last_error()
+        text = m.decode(errors="replace") if m else ""
+        return LibraryError(f"{what}: {text}" if text else what)
+
+    def open(self, directory: str | os.PathLike[str], sync: bool = True) -> System:
+        """Open (or create) the databases stored in a directory; sync: commits are durable on return."""
+        h = self._dll.oliviadb_open(_path(directory), int(sync))
+        if not h:
+            raise self._error("open")
+        return System(self, h)
+
+
+class System:
+    """The databases of one store directory with their DBD and PSB definitions."""
+
+    def __init__(self, lib: Library, handle: int) -> None:
+        self._lib = lib
+        self._h: int | None = handle
+
+    def _handle(self) -> int:
+        if self._h is None:
+            raise ArgumentError("the system is closed")
+        return self._h
+
+    def _check(self, rc: int, what: str) -> None:
+        if rc != 0:
+            raise self._lib._error(what)
+
+    def define(self, source: str) -> None:
+        """Import DBDGEN or PSBGEN source text."""
+        b = source.encode("latin-1")
+        self._check(self._lib._dll.oliviadb_define(self._handle(), b, len(b)), "define")
+
+    def load_library(self, directory: str | os.PathLike[str]) -> None:
+        """Import every *.dbd and *.psb file of a directory."""
+        self._check(self._lib._dll.oliviadb_load_library(self._handle(), _path(directory)), "load library")
+
+    def map_database(self, dbd: str, path: str | os.PathLike[str]) -> None:
+        """Keep database dbd (and its secondary indexes) in the store at path, before its first use."""
+        self._check(self._lib._dll.oliviadb_map_database(self._handle(), _name(dbd), _path(path)), "map database")
+
+    def set_dd(self, dd: str, dataset: str | os.PathLike[str] | None) -> None:
+        """The data set of a GSAM or HSAM DD for programs scheduled afterwards; None: a dummy."""
+        ds = None if dataset is None else _path(dataset)
+        self._check(self._lib._dll.oliviadb_set_dd(self._handle(), _name(dd), ds), "set DD")
+
+    def schedule(self, psb: str, runtime: Runtime) -> Program:
+        """Schedule a program with PSB psb; end it with terminate (commit) or abort (backout)."""
+        h = self._lib._dll.oliviadb_schedule(self._handle(), _name(psb), int(runtime))
+        if not h:
+            raise self._lib._error(f"schedule {psb}")
+        return Program(self, h, Runtime(runtime))
+
+    def close(self) -> None:
+        if self._h is not None:
+            self._lib._dll.oliviadb_close(self._h)
+            self._h = None
+
+    def __enter__(self) -> System:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class Pcb:
+    """A copy of a PCB mask as the last call left it. Offsets: IMS 15.5 Application Programming,
+    "Specifying the I/O PCB mask", Table 34 (page 208), and "Specifying the DB PCB mask",
+    Table 35 (page 212). Character fields are in the program's character set."""
+
+    def __init__(self, data: bytes, io: bool, big_endian: bool) -> None:
+        self.bytes = data
+        self.is_io_pcb = io
+        self._order: Any = "big" if big_endian else "little"
+
+    @property
+    def status(self) -> bytes:
+        """Status code, bytes 11-12 of both masks (note 3)."""
+        return self.bytes[10:12]
+
+    def _db(self) -> bytes:
+        if self.is_io_pcb:
+            raise ArgumentError("the I/O PCB has no database fields")
+        return self.bytes
+
+    @property
+    def dbd_name(self) -> bytes:
+        return self._db()[0:8]
+
+    @property
+    def level(self) -> bytes:
+        return self._db()[8:10]
+
+    @property
+    def processing_options(self) -> bytes:
+        return self._db()[12:16]
+
+    @property
+    def segment_name(self) -> bytes:
+        return self._db()[20:28]
+
+    @property
+    def key_feedback_len(self) -> int:
+        return int.from_bytes(self._db()[28:32], self._order)
+
+    @property
+    def sensitive_segments(self) -> int:
+        return int.from_bytes(self._db()[32:36], self._order)
+
+    @property
+    def key_feedback(self) -> bytes:
+        n = min(self.key_feedback_len, max(len(self.bytes) - 36, 0))
+        return self._db()[36 : 36 + n]
+
+
+class Program:
+    """A scheduled program: its PCBs, its DL/I calls, its unit of work. One thread at a time."""
+
+    def __init__(self, system: System, handle: int, runtime: Runtime) -> None:
+        self._system = system
+        self._dll = system._lib._dll
+        self._h: int | None = handle
+        self.runtime = runtime
+
+    def _handle(self) -> int:
+        if self._h is None:
+            raise ArgumentError("the program has ended")
+        return self._h
+
+    def pcb_count(self) -> int:
+        """The I/O PCB (0) and the PSB's PCBs (1..)."""
+        return max(int(self._dll.oliviadb_pcb_count(self._handle())), 0)
+
+    def io_size(self, pcb: int) -> int:
+        """Bytes of the I/O area the library may read or write for calls on PCB pcb."""
+        return int(self._dll.oliviadb_io_size(self._handle(), pcb))
+
+    def pcb(self, pcb: int) -> Pcb:
+        """A copy of PCB pcb's mask."""
+        self._pcb_index(pcb)
+        n = int(self._dll.oliviadb_mask_len(self._h, pcb))
+        addr = self._dll.oliviadb_pcb_address(self._h, pcb)
+        if not addr:
+            raise self._system._lib._error("PCB address")
+        return Pcb(ctypes.string_at(addr, n), pcb == 0, self.runtime != Runtime.ASCII_LE)
+
+    def _pcb_index(self, pcb: int) -> None:
+        n = self.pcb_count()
+        if not 0 <= pcb < n:
+            raise ArgumentError(f"PCB {pcb}: the program has {n} PCBs")
+
+    def call(self, pcb: int, func: str, io: bytearray, ssas: Sequence[bytes] = ()) -> Status:
+        """A database call on PCB pcb: function (GU, GN, ISRT, ...; padded to 4), the I/O area
+        (written in place) and the SSAs. Names and function codes are ASCII: an EBCDIC program
+        uses call_bytes."""
+        if self.runtime == Runtime.EBCDIC:
+            raise ArgumentError("the function code of an EBCDIC program is EBCDIC bytes: use call_bytes")
+        if not (1 <= len(func) <= 4) or not func.isascii() or not func.isprintable() or " " in func:
+            raise ArgumentError(f"function code {func!r}: 1 to 4 ASCII characters")
+        return self.call_bytes(pcb, func.ljust(4).encode(), [io, *(bytearray(s) for s in ssas)])
+
+    def call_bytes(self, pcb: int, func: bytes, args: Sequence[bytearray]) -> Status:
+        """A call with the function code as the program's 4 bytes and every argument after the
+        PCB: database calls the I/O area then the SSAs; system service calls on the I/O PCB (0)
+        their argument areas. The library writes into the areas it returns data in."""
+        self._pcb_index(pcb)
+        if len(func) != 4:
+            raise ArgumentError("the function code is 4 bytes")
+        bufs = [
+            (ctypes.c_char * max(len(a), 1)).from_buffer(a) if len(a) else ctypes.create_string_buffer(1) for a in args
+        ]
+        arr = (_Arg * max(len(args), 1))()
+        for i, (a, b) in enumerate(zip(args, bufs, strict=True)):
+            arr[i].ptr = ctypes.addressof(b)
+            arr[i].len = len(a)
+        rc = int(self._dll.oliviadb_call(self._h, pcb, func, None, 0, arr, len(args)))
+        if rc == -1:
+            raise self._system._lib._error("call")
+        if rc == -2:
+            raise AbendError(self.abend_code())
+        if rc == -3:
+            raise LockWaitError("the call waits for a lock another program holds")
+        return Status._of(rc)
+
+    def abend_code(self) -> str:
+        c = self._dll.oliviadb_abend_code(self._handle())
+        return c.decode(errors="replace") if c else ""
+
+    def sync(self) -> None:
+        """Sync point for a program that goes on: commit, release locks, positions reset."""
+        if self._dll.oliviadb_sync(self._handle()) != 0:
+            raise self._system._lib._error("sync")
+
+    def backout(self) -> None:
+        """Back out the updates since the last sync point and go on."""
+        if self._dll.oliviadb_backout(self._handle()) != 0:
+            raise self._system._lib._error("backout")
+
+    def terminate(self) -> None:
+        """End the program normally: its updates are committed."""
+        h = self._handle()
+        self._h = None
+        if self._dll.oliviadb_terminate(h) != 0:
+            raise self._system._lib._error("terminate")
+
+    def abort(self) -> None:
+        """End the program abnormally: its uncommitted updates are discarded."""
+        if self._h is not None:
+            h, self._h = self._h, None
+            self._dll.oliviadb_abort(h)
+
+    def __del__(self) -> None:
+        # A program that was not ended backs out, as an abnormal end does (at interpreter
+        # shutdown the library may be gone already).
+        with contextlib.suppress(Exception):
+            self.abort()
+
+
+class Ssa:
+    """A segment search argument, by IMS 15.5 Application Programming, "SSA coding rules"
+    (page 222): the segment name in 8 bytes; byte 9 a blank when nothing follows, ``*`` before
+    command codes (the last followed by a blank or the qualification's left parenthesis); a
+    qualification in parentheses of statements (field name in 8 bytes, a 2-byte relational
+    operator of Table 38, the value as long as the field) joined by ``*`` (dependent AND),
+    ``+`` (OR) or ``#`` (independent AND). Names are ASCII; values are the program's bytes."""
+
+    _OPS: ClassVar[dict[str, bytes]] = {
+        "=": b" =",
+        ">": b" >",
+        "<": b" <",
+        "¬=": b"\xac=",
+        "=¬": b"=\xac",
+        **{o: o.encode() for o in (">=", "=>", "<=", "=<", "EQ", "GE", "LE", "GT", "LT", "NE")},
+    }
+
+    def __init__(self, segment: str) -> None:
+        self._segment = segment
+        self._codes = ""
+        self._quals: list[tuple[bytes, str, str, bytes]] = []
+
+    def command_codes(self, codes: str) -> Ssa:
+        self._codes += codes
+        return self
+
+    def qual(self, field: str, op: str, value: bytes) -> Ssa:
+        return self._push(b"", field, op, value)
+
+    def and_(self, field: str, op: str, value: bytes) -> Ssa:
+        return self._push(b"*", field, op, value)
+
+    def or_(self, field: str, op: str, value: bytes) -> Ssa:
+        return self._push(b"+", field, op, value)
+
+    def independent_and(self, field: str, op: str, value: bytes) -> Ssa:
+        return self._push(b"#", field, op, value)
+
+    def _push(self, join: bytes, field: str, op: str, value: bytes) -> Ssa:
+        self._quals.append((join, field, op, bytes(value)))
+        return self
+
+    @staticmethod
+    def _name8(name: str, what: str) -> bytes:
+        ok = 1 <= len(name) <= 8 and all(c.isascii() and (c.isalnum() or c in "@#$") for c in name)
+        if not ok:
+            raise ArgumentError(f"{what} {name!r}: 1 to 8 letters, digits, @, # or $")
+        return name.ljust(8).encode()
+
+    def build(self) -> bytes:
+        out = bytearray(self._name8(self._segment, "segment name"))
+        if self._codes:
+            if not all(c.isascii() and (c.isupper() or c == "-") for c in self._codes):
+                raise ArgumentError(f"command codes {self._codes!r}: letters A-Z and -")
+            out += b"*" + self._codes.encode()
+        if not self._quals:
+            return bytes(out + b" ")
+        out += b"("
+        for i, (join, field, op, value) in enumerate(self._quals):
+            if i == 0 and join:
+                raise ArgumentError("the first qualification statement comes from qual")
+            if i > 0 and not join:
+                raise ArgumentError("a further qualification statement takes and_, or_ or independent_and")
+            if op not in self._OPS:
+                raise ArgumentError(f"relational operator {op!r} is not one of Table 38")
+            out += join + self._name8(field, "field name") + self._OPS[op] + value
+        return bytes(out + b")")

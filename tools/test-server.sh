@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source this file: it starts an OliviaDB server for contract tests and exports
+#   OLIVIADB_SERVER_URL, OLIVIADB_API_KEY, OLIVIADB_ADMIN_KEY, and for a server built from the
+#   core OLIVIADB_NATIVE_ADDR (the native protocol over TLS, ALPN oliviadb/1, with the schema
+#   tools/sdk.olv), OLIVIADB_NATIVE_TLS=1, OLIVIADB_CA_FILE (the server's certificate) and
+#   OLIVIADB_WRONG_CA_FILE (a certificate that did not sign it, for the handshake test)
+# and stops the server when the sourcing shell exits. The server comes from, in order:
+#   OLIVIADB_SERVER_URL already set  a server you run (OLIVIADB_API_KEY and OLIVIADB_ADMIN_KEY must be set)
+#   OLIVIADB_IMAGE=<image>           a Docker image of OliviaDB (the published image, or one built
+#                               from the core: docker build -f docker/Dockerfile .); it
+#                               is given a certificate made here and served over TLS;
+#                               SSL_CERT_FILE, NODE_EXTRA_CA_CERTS and JAVA_TOOL_OPTIONS
+#                               are set so that the clients trust it
+#   OLIVIADB_CORE=<dir>              the core repository: oliviadb-server is built from it
+#                               (default ../oliviadb; OLIVIADB_TARGET: its cargo
+#                               target directory, default $OLIVIADB_CORE/target)
+
+oliviadb_sha256() { printf %s "$1" | (sha256sum 2>/dev/null || shasum -a 256) | cut -d' ' -f1; }
+oliviadb_free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+
+oliviadb_wait() { # url, curl options...
+  _u=$1; shift
+  _i=0
+  until curl -fsS "$@" "$_u/healthz" >/dev/null 2>&1; do
+    _i=$((_i + 1))
+    if [ $_i -gt 3000 ]; then echo "test-server: no answer from $_u (5 minutes)" >&2; return 1; fi
+    sleep 0.1
+  done
+}
+
+if [ -n "${OLIVIADB_SERVER_URL:-}" ]; then
+  : "${OLIVIADB_API_KEY:?OLIVIADB_API_KEY must be set with OLIVIADB_SERVER_URL}"
+  : "${OLIVIADB_ADMIN_KEY:=$OLIVIADB_API_KEY}"
+  export OLIVIADB_SERVER_URL OLIVIADB_API_KEY OLIVIADB_ADMIN_KEY
+elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
+  OLIVIADB_TEST_DIR=$(mktemp -d)
+  mkdir -p "$OLIVIADB_TEST_DIR/tls"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -keyout "$OLIVIADB_TEST_DIR/tls/server.key" -out "$OLIVIADB_TEST_DIR/tls/server.pem" 2>/dev/null
+  chmod 644 "$OLIVIADB_TEST_DIR/tls/server.key"
+  _port=$(oliviadb_free_port)
+  export OLIVIADB_API_KEY=contract-key OLIVIADB_ADMIN_KEY=contract-key
+  OLIVIADB_TEST_CONTAINER=$(docker run -d --rm -p "127.0.0.1:$_port:8443" -e OLIVIADB_API_KEY=contract-key -e OLIVIADB_DEMO_CUSTOMERS=10 -e OLIVIADB_DEMO_DAYS=2 \
+    -v "$OLIVIADB_TEST_DIR/tls:/data/tls" "$OLIVIADB_IMAGE")
+  export OLIVIADB_SERVER_URL="https://localhost:$_port"
+  export SSL_CERT_FILE="$OLIVIADB_TEST_DIR/tls/server.pem" NODE_EXTRA_CA_CERTS="$OLIVIADB_TEST_DIR/tls/server.pem"
+  keytool -importcert -noprompt -alias oliviadb -file "$OLIVIADB_TEST_DIR/tls/server.pem" -keystore "$OLIVIADB_TEST_DIR/trust.jks" -storepass changeit >/dev/null 2>&1
+  export JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=$OLIVIADB_TEST_DIR/trust.jks -Djavax.net.ssl.trustStorePassword=changeit"
+  trap '_rc=$?; docker rm -f "$OLIVIADB_TEST_CONTAINER" >/dev/null 2>&1; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
+  oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_TEST_DIR/tls/server.pem" || { docker logs "$OLIVIADB_TEST_CONTAINER" >&2; exit 1; }
+else
+  OLIVIADB_CORE=${OLIVIADB_CORE:-../oliviadb}
+  OLIVIADB_TARGET=${OLIVIADB_TARGET:-$OLIVIADB_CORE/target}
+  cargo build -q --release --manifest-path "$OLIVIADB_CORE/Cargo.toml" --target-dir "$OLIVIADB_TARGET" -p oliviadb-server
+  OLIVIADB_TEST_DIR=$(mktemp -d)
+  _port=$(oliviadb_free_port)
+  _nport=$(oliviadb_free_port)
+  # The schema of the native protocol's contract tests (tools/sdk.olv); HTTP and the native
+  # protocol over TLS with a certificate made here (and another one that did not sign it).
+  # (Sourced from the repository's root, as check.sh does.)
+  cp tools/sdk.olv "$OLIVIADB_TEST_DIR/sdk.olv"
+  for _c in server wrong; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+      -keyout "$OLIVIADB_TEST_DIR/$_c.key" -out "$OLIVIADB_TEST_DIR/$_c.pem" 2>/dev/null
+  done
+  cat > "$OLIVIADB_TEST_DIR/config.json" <<JSON
+{"listen": "127.0.0.1:$_port", "dir": "data", "schema": "sdk.olv", "native_listen": "127.0.0.1:$_nport",
+ "tls": {"cert": "server.pem", "key": "server.key"},
+ "api_keys": [
+  {"sha256": "$(oliviadb_sha256 client-key)", "tenant": "acme", "principal": "sdk-agent", "profiles": ["read", "memory"]},
+  {"sha256": "$(oliviadb_sha256 admin-key)", "tenant": "acme", "principal": "sdk-admin", "profiles": ["read", "memory", "admin"]}
+ ]}
+JSON
+  (cd "$OLIVIADB_TEST_DIR" && exec "$OLIVIADB_TARGET/release/oliviadb-server" --config config.json 2>server.log) &
+  OLIVIADB_TEST_PID=$!
+  trap '_rc=$?; kill $OLIVIADB_TEST_PID 2>/dev/null || true; wait $OLIVIADB_TEST_PID 2>/dev/null || true; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
+  export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=client-key OLIVIADB_ADMIN_KEY=admin-key
+  export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
+  export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/server.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong.pem"
+  # The wrong certificate's key: the ALPN test serves TLS with it in process.
+  export OLIVIADB_WRONG_KEY_FILE="$OLIVIADB_TEST_DIR/wrong.key"
+  # The HTTP clients trust the certificate (the JVM's trust store, Node's and OpenSSL's variables).
+  export SSL_CERT_FILE="$OLIVIADB_CA_FILE" REQUESTS_CA_BUNDLE="$OLIVIADB_CA_FILE" NODE_EXTRA_CA_CERTS="$OLIVIADB_CA_FILE"
+  keytool -importcert -noprompt -alias oliviadb -file "$OLIVIADB_CA_FILE" -keystore "$OLIVIADB_TEST_DIR/trust.jks" -storepass changeit >/dev/null 2>&1
+  export JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=$OLIVIADB_TEST_DIR/trust.jks -Djavax.net.ssl.trustStorePassword=changeit"
+  oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_CA_FILE" || { cat "$OLIVIADB_TEST_DIR/server.log" >&2; exit 1; }
+fi
+echo "test-server: $OLIVIADB_SERVER_URL" >&2

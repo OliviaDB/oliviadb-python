@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oliviadb-langgraph"
+version = "0.1.0"
+description = "LangGraph checkpointer and store backed by OliviaDB"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+# Built and tested against langgraph 1.2.24, langgraph-checkpoint 4.3.2.
+dependencies = ["oliviadb>=0.1.0", "langgraph>=1.2,<2", "langgraph-checkpoint>=4.3,<5"]
+
+[project.optional-dependencies]
+test = ["langgraph-checkpoint-conformance==0.0.2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

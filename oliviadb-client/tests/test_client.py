@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Against a real oliviadb-server: OLIVIADB_SERVER_URL and OLIVIADB_API_KEY (memory profile) and
+OLIVIADB_ADMIN_KEY (admin profile) name a running server; skipped otherwise."""
+
+import os
+import sys
+import threading
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from oliviadb import OliviaDbClient, OliviaDbError
+
+URL = os.environ.get("OLIVIADB_SERVER_URL")
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        self.oliviadb = OliviaDbClient(URL, api_key=os.environ["OLIVIADB_API_KEY"])
+
+    def test_remember_recall_expand_feedback(self):
+        self.oliviadb.remember(
+            "py",
+            "Ann works at Acme.",
+            step_id="py-1",
+            entities=["Ann"],
+            facts=[{"entity": "Ann", "attr": "employer", "value": "Acme"}],
+        )
+        r = self.oliviadb.recall("Where does Ann work?", budget=300)
+        self.assertIn("Acme", r["text"])
+        ref = r["items"][0]["ref"]
+        self.assertIn("text", self.oliviadb.expand(r["pack"], ref))
+        self.oliviadb.feedback(r["pack"], used_refs=[ref], outcome="success")
+        self.assertEqual(self.oliviadb.path("ENTITY=Ann")["facts"][0]["value"], "Acme")
+
+    def test_big_transaction_times(self):
+        w = self.oliviadb.remember(
+            "py",
+            "Kai works at Initech.",
+            step_id="py-big",
+            entities=["Kai"],
+            facts=[{"entity": "Kai", "attr": "employer", "value": "Initech"}],
+        )
+        self.assertIsInstance(w["wts"], str)
+        self.assertGreater(int(w["wts"]), 2**53 - 1)
+        for min_ts in (w["wts"], int(w["wts"])):
+            self.assertIn("Initech", self.oliviadb.recall("Where does Kai work?", budget=300, min_ts=min_ts)["text"])
+
+    def test_state_update_counts_concurrent_increments(self):
+        ns = ["py-tally", str(os.getpid())]
+
+        def bump():
+            c = OliviaDbClient(URL, api_key=os.environ["OLIVIADB_API_KEY"])
+            for _ in range(10):
+                c.state_update(ns, "votes", [{"op": "inc", "path": "/yes", "by": 1}])
+
+        ts = [threading.Thread(target=bump) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        r = self.oliviadb.state_update(ns, "votes", [{"op": "merge", "value": {"closed": True}}])
+        self.assertEqual(r["value"], {"yes": 40, "closed": True})
+
+    def test_errors(self):
+        with self.assertRaises(OliviaDbError) as e:
+            OliviaDbClient(URL, api_key="wrong").recall("x", 100)
+        self.assertEqual(e.exception.status, 401)
+        self.assertFalse(e.exception.retryable)
+        # A key without the admin profile is refused an admin route (when the server was
+        # given one: a server with a single key, as a Docker image, has none).
+        if os.environ.get("OLIVIADB_API_KEY") != os.environ.get("OLIVIADB_ADMIN_KEY"):
+            with self.assertRaises(OliviaDbError) as e:
+                self.oliviadb.export_subject("Ann")
+            self.assertEqual(e.exception.status, 403)
+
+    def test_watch_events(self):
+        wid = self.oliviadb.watch(entities=["Zoe"])
+        got = []
+
+        def listen():
+            for ev in self.oliviadb.events(wid):
+                got.append(ev)
+                return
+
+        t = threading.Thread(target=listen, daemon=True)
+        t.start()
+        self.oliviadb.remember(
+            "py",
+            "Zoe lives in Lima.",
+            step_id="py-w",
+            entities=["Zoe"],
+            facts=[{"entity": "Zoe", "attr": "city", "value": "Lima"}],
+        )
+        t.join(10)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].id, "0")
+
+    def test_erasure_needs_confirmation(self):
+        admin = OliviaDbClient(URL, api_key=os.environ["OLIVIADB_ADMIN_KEY"])
+        r = admin.erase_subject("Nobody")
+        self.assertIn("url", r["input_required"]["confirm"]["params"])
+        with self.assertRaises(OliviaDbError) as e:
+            admin.erase_subject("Nobody", request_state=r["request_state"])
+        self.assertEqual(e.exception.status, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

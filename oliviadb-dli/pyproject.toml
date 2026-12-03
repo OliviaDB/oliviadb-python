@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+# The wheels for Linux x86_64/aarch64 and macOS arm64/x86_64 carry liboliviadb_dli in
+# oliviadb_dli/lib/ (tools/dli_wheels.py puts it there from the core's GitHub Release), so a
+# wheel is "Apache-2.0 AND (AGPL-3.0-only OR LicenseRef-OliviaDB-Commercial)"; the Python code
+# is Apache-2.0. The sdist carries no library (it loads OLIVIADB_DLI_LIB).
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oliviadb-dli"
+version = "0.1.0"
+description = "DL/I calls from Python on OliviaDB: schedule programs on DBD/PSB definitions and make GU, GN, ISRT, REPL, DLET and the other calls"
+readme = "README.md"
+license = "Apache-2.0 AND (AGPL-3.0-only OR LicenseRef-OliviaDB-Commercial)"
+license-files = ["LICENSE", "*-native.md"]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/dli-quickstart/"
+Source = "https://github.com/OliviaDB/oliviadb-python"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+oliviadb_dli = ["py.typed", "lib/*"]
