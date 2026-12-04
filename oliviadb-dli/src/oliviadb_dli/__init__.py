@@ -269,7 +269,12 @@ class Library:
 
 
 class System:
-    """The databases of one store directory with their DBD and PSB definitions."""
+    """The databases of one store directory with their DBD and PSB definitions.
+
+    Thread-safe: open one system per store (or per DL/I server) and share it; it serves programs
+    scheduled on several threads at once, each call holding the system's lock for its duration
+    (``oliviadb_dli.h``, "Online use"; the calls release the GIL, so programs on different
+    threads run in parallel). Close it when the application stops, after its programs ended."""
 
     def __init__(self, lib: Library, handle: int) -> None:
         self._lib = lib
@@ -390,7 +395,11 @@ class Pcb:
 
 
 class Program:
-    """A scheduled program: its PCBs, its DL/I calls, its unit of work. One thread at a time."""
+    """A scheduled program: its PCBs, its DL/I calls, its unit of work. One thread at a time.
+
+    Not thread-safe: schedule one program per thread or per unit of work and never call one from
+    two threads at once, as one IMS region runs one program. A call that needs a lock another
+    program holds raises ``LockWaitError`` (nothing was done): make it again."""
 
     def __init__(self, system: System, handle: int, runtime: Runtime) -> None:
         self._system = system

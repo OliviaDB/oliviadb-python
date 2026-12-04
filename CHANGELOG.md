@@ -9,6 +9,17 @@ server releases).
 ## [Unreleased]
 
 ### Added
+- `NativeClient.keepalive(seconds)` and `closed`: a quiet connection sends PING every 60 s
+  (`oliviadb.native.KEEPALIVE`), as spec `native-protocol.md` section 3 asks of clients, so
+  that the server's `idle_timeout` (300 s by default) does not close a shared connection.
+- Threads and lifecycle of every object, in the README and the docstrings; tests that run
+  transactions and reads from many threads on one `NativeClient`, one `OliviaDbClient` and a
+  `Db` over each.
+
+### Fixed
+- A `NativeClient` nobody held any more stayed connected (its reader thread held it): it is now
+  closed when it is garbage-collected.
+- A request whose frame could not be sent left its stream registered on the connection.
 - Tests: a transaction over two records (two shelves, all or none) through the native
   client's `txn`, which the typed `Db.txn` sends, against a live server whose test profile now
   says `txn scope cross max 4 records` (spec `schema.md` 6.2); the runtime needed no change.

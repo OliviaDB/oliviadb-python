@@ -198,5 +198,65 @@ class Bundled(unittest.TestCase):
         self.assertGreaterEqual(int(abi), 13)
 
 
+class SharedSystem(unittest.TestCase):
+    """One system shared by threads (``oliviadb_dli.h``, "Online use": one system serves several
+    scheduled programs from several host threads; a program is used by one thread at a time).
+    Each thread schedules programs of its own and inserts roots of its own; a call that needs a
+    lock another program holds raises LockWaitError (nothing done) and is made again. Afterwards
+    every root is there, once, with its bytes."""
+
+    def test_one_system_serves_programs_on_many_threads(self) -> None:
+        import threading
+
+        lib = library()
+        d = tempfile.mkdtemp(prefix="oliviadb-dli-py-")
+        self.addCleanup(shutil.rmtree, d, True)
+        threads, roots = 6, 10
+        cust = dli.Ssa("CUST").build()
+
+        def root(t: int, r: int) -> bytes:
+            return f"C{t}{r:04d}T{t}R{r:<7d}XXXX".encode()
+
+        errors: list[BaseException] = []
+        with lib.open(d) as sys_:
+            sys_.define(DBD)
+            sys_.define(PSBA)
+
+            def work(t: int) -> None:
+                try:
+                    for r in range(roots):
+                        p = sys_.schedule("READPSB", dli.Runtime.ASCII_BE)
+                        while True:
+                            try:
+                                st = p.call(1, "ISRT", bytearray(root(t, r)), [cust])
+                                break
+                            except dli.LockWaitError:
+                                continue
+                        assert st.blank, st
+                        p.terminate()
+                except BaseException as e:  # reported by the main thread
+                    errors.append(e)
+
+            ts = [threading.Thread(target=work, args=(t,)) for t in range(threads)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(120)
+                self.assertFalse(t.is_alive(), "a thread did not finish within 120 s")
+            self.assertEqual(errors, [])
+            p = sys_.schedule("READPSB", dli.Runtime.ASCII_BE)
+            io = bytearray(20)
+            seen = []
+            while True:
+                st = p.call(1, "GN", io, [cust])
+                if st == "GB":
+                    break
+                self.assertTrue(st.blank, st)
+                seen.append(bytes(io))
+            p.terminate()
+        want = sorted(root(t, r) for t in range(threads) for r in range(roots))
+        self.assertEqual(seen, want, "the roots in key order, each once")
+
+
 if __name__ == "__main__":
     unittest.main()

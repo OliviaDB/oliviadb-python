@@ -71,6 +71,14 @@ def _object(raw: bytes) -> dict[str, Any]:
 
 
 class OliviaDbClient:
+    """Client of the network API over HTTPS.
+
+    Thread-safe: create one per process (per installation) and share it across threads. Each
+    request opens its own HTTPS connection (``urllib``), so there is nothing to close and nothing to
+    pool; the next request after a server restart connects again, and with several nodes a refused
+    connection or a retryable 503 moves the client to the primary (failover). Calls block the
+    calling thread; from asyncio use ``asyncio.to_thread``."""
+
     def __init__(
         self,
         base_url: str | list[str],

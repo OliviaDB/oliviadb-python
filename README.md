@@ -73,6 +73,22 @@ with NativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliv
         print(n.desc.type_name, n.str(n.desc.field("label")))
 ```
 
+## Threads and lifecycle
+
+| Object | Share across threads? | How many | Closing, reconnecting |
+|---|---|---|---|
+| `OliviaDbClient` (HTTP) | yes | one per process | nothing to close (one HTTPS connection per request); the next request after a server restart connects again; with several nodes it fails over |
+| `NativeClient` | yes: each request travels on its own stream and gets its own answer | one per process (per server); a few when many threads issue small reads in a tight loop | `close()` or `with` (a client nobody holds is closed when collected); a PING every 60 s keeps it open through quiet periods (`keepalive(seconds)`); one that ended is not reconnected: requests raise `OSError`, `closed` is true, connect again |
+| `Db` (typed) | yes | one per process, over one of the two clients | its client's |
+| the `Txn` of `Db.txn` | no: one function call collects it and it is sent when the function returns | one per transaction | sent with the transaction |
+| `Changes`, `watch_stream` | one thread reads it | one per watch | `close()` cancels it |
+| `oliviadb_dli.System` | yes | one per store or DL/I server | `close()` or `with`, after its programs ended |
+| `oliviadb_dli.Program` | no: one thread at a time | one per thread or unit of work | `terminate()` commits, `abort()` backs out |
+
+Calls block the calling thread; from asyncio run them with `asyncio.to_thread`. Do not pool
+clients. `oliviadb-client/tests/test_concurrency.py` runs transactions and reads from many
+threads on one client of each kind and checks that every answer is its own request's.
+
 ## Typed models and queries
 
 `oliviadb.dsl` is the runtime of the package `oliviadb codegen --lang python` generates from a

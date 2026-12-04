@@ -918,7 +918,12 @@ TXN_RETRIES = 3
 
 
 class Db:
-    """A typed database over HTTP (``OliviaDbClient``) or the native protocol (``NativeClient``)."""
+    """A typed database over HTTP (``OliviaDbClient``) or the native protocol (``NativeClient``).
+
+    Thread-safe: create one per process over a shared client and use it from every thread. The
+    ``Txn`` that ``txn``'s function receives collects one transaction on the calling thread and is
+    sent when the function returns: use it only inside that function. Its lifecycle is its
+    client's."""
 
     def __init__(self, client: Any) -> None:
         self._conn = _Conn(client)

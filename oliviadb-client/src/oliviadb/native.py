@@ -31,6 +31,7 @@ import socket
 import ssl
 import struct
 import threading
+import weakref
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -52,6 +53,13 @@ _REQUEST, _DESCRIBE, _ROWS, _JSON, _ERROR, _CHANGE, _END, _UNDESCRIBE = (
     0x17,
 )
 _CANCEL = 0x20
+_PING = 0x21
+
+#: How often a quiet connection is kept open with a PING by default, in seconds: the server
+#: closes a connection with no frame in either direction for ``idle_timeout`` (300 s by
+#: default; spec ``native-protocol.md`` section 3, "Clients send PING to keep a quiet
+#: connection open").
+KEEPALIVE = 60.0
 
 
 # The builtins, for annotations inside Node (whose str and int methods shadow them).
@@ -831,29 +839,142 @@ _Received = tuple[int, int, bytes, Mapping[int, Desc]] | str
 _ALPN = "oliviadb/1"
 
 
-class NativeClient:
-    """A native-protocol connection. Requests from several threads share it, each on its own
-    stream; answers arrive on their stream in any order."""
+class _Link:
+    """The parts of a connection its threads use (the reader and the keep-alive): they hold
+    this, not the ``NativeClient``, so that a client nobody holds any more is closed by its
+    finalizer."""
 
-    def __init__(self, sock: socket.socket, scheme: str, credential: str) -> None:
-        self._sock = sock
-        self._wlock = threading.Lock()
-        self._slock = threading.Lock()
-        self._streams: dict[int, queue.Queue[_Received]] = {}
-        self._next = 3
-        self._closed: str | None = None
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.wlock = threading.Lock()
+        self.slock = threading.Lock()
+        self.streams: dict[int, queue.Queue[_Received]] = {}
+        self.next = 3
+        self.closed: str | None = None
         # The fields of every writer layout a descriptor of this connection described, by layout
         # id: (number, name, type text) each (typed code reads a node of an older layout by them;
         # never dropped, a few hundred bytes per layout).
-        self._layouts: dict[str, tuple[tuple[int, str, str], ...]] = {}
-        self._rfile = sock.makefile("rb")
+        self.layouts: dict[str, tuple[tuple[int, str, str], ...]] = {}
+        self.rfile = sock.makefile("rb")
+        self.keepalive = KEEPALIVE
+        self.wake = threading.Event()
+
+    def read_frame(self) -> tuple[int, int, bytes] | None:
+        h = self.rfile.read(4)
+        if not h:
+            return None
+        if len(h) < 4:
+            raise OSError("the connection ended inside a frame")
+        n = int.from_bytes(h, "big")
+        if n < 6:
+            raise NativeProtocolError("a frame shorter than its header")
+        f = self.rfile.read(n)
+        if len(f) < n:
+            raise OSError("the connection ended inside a frame")
+        return f[0], f[1], f[2:]
+
+    def reader(self) -> None:
+        """Frames to their streams, descriptors kept in arrival order."""
+        descs: Mapping[int, Desc] = {}
+        try:
+            while True:
+                f = self.read_frame()
+                if f is None:
+                    why = "the server closed the connection"
+                    break
+                o, flags, rest = f
+                stream, body = int.from_bytes(rest[:4], "big"), rest[4:]
+                if o == _DESCRIBE:
+                    i, d = _describe(body)
+                    self.layouts.setdefault(d.layout, tuple((f.number, f.name, f.type_text) for f in d.fields))
+                    descs = {**descs, i: d}
+                elif o == _UNDESCRIBE:
+                    i = _Rd(body).varint()
+                    descs = {k: v for k, v in descs.items() if k != i}
+                else:
+                    with self.slock:
+                        q = self.streams.get(stream)
+                    if q is not None:
+                        q.put((o, flags, body, descs))
+        except (OSError, NativeProtocolError, ValueError) as e:
+            why = str(e)
+        self.shut(why)
+
+    def shut(self, why: str) -> None:
+        """Ends the connection: the reason (the first one stays), waiting requests told, the
+        socket shut down, the keep-alive woken."""
+        with self.slock:
+            if self.closed is None:
+                self.closed = why
+            why = self.closed
+            qs = list(self.streams.values())
+        for q in qs:
+            q.put(why)
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.wake.set()
+
+    def pinger(self) -> None:
+        """A PING after each keep-alive interval, until the connection ends."""
+        ping = _frame(_PING, 0, _lp(b""))
+        while self.closed is None:
+            every = self.keepalive
+            woken = self.wake.wait(every if every > 0 else None)
+            if self.closed is not None:
+                return
+            if woken:
+                self.wake.clear()
+                continue
+            try:
+                with self.wlock:
+                    self.sock.sendall(ping)
+            except OSError:
+                return
+
+
+def _close_link(link: _Link, why: str) -> None:
+    link.shut(why)
+    with contextlib.suppress(OSError):
+        link.sock.close()
+    with contextlib.suppress(OSError, ValueError):
+        link.rfile.close()
+
+
+class NativeClient:
+    """A native-protocol connection.
+
+    Thread-safe: one connection carries many requests at once. Any number of threads call it
+    at the same time; each request travels on a stream of its own and its answer comes back on
+    that stream, so answers never cross. Create one per process (per server) and share it; do
+    not open one per request and do not pool it. One connection holds up to the server's
+    ``max_streams`` requests in flight (default 1024; one more is answered 429). The server
+    serves one connection's small reads one after another, so a process with many threads that
+    issue small reads in a tight loop may open a few connections and spread its threads over
+    them. Calls block the calling thread; from asyncio use ``asyncio.to_thread``.
+
+    Lifecycle: ``close()`` (or ``with``) when the application stops; a client nobody holds any
+    more is closed when it is garbage-collected. A quiet connection sends PING every 60 s
+    (``keepalive``) so that the server's ``idle_timeout`` (300 s by default) does not close it.
+    A connection that ended (server restart, failover, network) is not reconnected: requests on
+    it raise ``OSError`` and ``closed`` is true; connect again (to the new primary after a
+    failover). A read can be sent again; for a write whose answer you did not get, read before
+    you write again. A ``Changes`` stream is read by one thread at a time."""
+
+    def __init__(self, sock: socket.socket, scheme: str, credential: str) -> None:
+        link = _Link(sock)
+        self._link = link
+        self._sock = sock
+        self._wlock = link.wlock
+        self._slock = link.slock
+        self._streams = link.streams
+        self._layouts = link.layouts
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
         hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.1.3")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
             for want in (_READY, _AUTH_OK):
-                f = self._read_frame()
+                f = link.read_frame()
                 if f is None:
                     raise OSError("closed during the handshake")
                 o, _, body = f
@@ -863,10 +984,25 @@ class NativeClient:
                     raise NativeProtocolError(f"opcode {o:#04x} in the handshake")
         except BaseException:
             # A failed handshake leaves no open socket behind.
-            self._rfile.close()
+            link.rfile.close()
             sock.close()
             raise
-        threading.Thread(target=self._reader, name="oliviadb-native-reader", daemon=True).start()
+        threading.Thread(target=link.reader, name="oliviadb-native-reader", daemon=True).start()
+        threading.Thread(target=link.pinger, name="oliviadb-native-keepalive", daemon=True).start()
+        self._finalizer = weakref.finalize(self, _close_link, link, "the client was garbage-collected")
+
+    @property
+    def closed(self) -> bool:
+        """Whether the connection has ended: no request on it can succeed any more."""
+        return self._link.closed is not None
+
+    def keepalive(self, every: float | None) -> NativeClient:
+        """The keep-alive interval in seconds: a PING every ``every`` (``None`` or 0: never). The
+        default, ``KEEPALIVE``, suits the server's default ``idle_timeout`` of 300 s; set a
+        shorter one for a server whose ``idle_timeout_ms`` is below 60 s."""
+        self._link.keepalive = every or 0
+        self._link.wake.set()
+        return self
 
     @classmethod
     def connect_tcp(cls, host: str, port: int, scheme: str, credential: str) -> NativeClient:
@@ -918,60 +1054,15 @@ class NativeClient:
         s.connect(path)
         return cls(s, scheme, credential)
 
-    def _read_frame(self) -> tuple[int, int, bytes] | None:
-        h = self._rfile.read(4)
-        if not h:
-            return None
-        if len(h) < 4:
-            raise OSError("the connection ended inside a frame")
-        n = int.from_bytes(h, "big")
-        if n < 6:
-            raise NativeProtocolError("a frame shorter than its header")
-        f = self._rfile.read(n)
-        if len(f) < n:
-            raise OSError("the connection ended inside a frame")
-        return f[0], f[1], f[2:]
-
-    def _reader(self) -> None:
-        """Frames to their streams, descriptors kept in arrival order."""
-        descs: Mapping[int, Desc] = {}
-        try:
-            while True:
-                f = self._read_frame()
-                if f is None:
-                    why = "the server closed the connection"
-                    break
-                o, flags, rest = f
-                stream, body = int.from_bytes(rest[:4], "big"), rest[4:]
-                if o == _DESCRIBE:
-                    i, d = _describe(body)
-                    self._layouts.setdefault(d.layout, tuple((f.number, f.name, f.type_text) for f in d.fields))
-                    descs = {**descs, i: d}
-                elif o == _UNDESCRIBE:
-                    i = _Rd(body).varint()
-                    descs = {k: v for k, v in descs.items() if k != i}
-                else:
-                    with self._slock:
-                        q = self._streams.get(stream)
-                    if q is not None:
-                        q.put((o, flags, body, descs))
-        except (OSError, NativeProtocolError, ValueError) as e:
-            why = str(e)
-        with self._slock:
-            self._closed = why
-            qs = list(self._streams.values())
-        for q in qs:
-            q.put(why)
-
     def _send(
         self, route: int, path: str, params: Mapping[str, str], body: bytes
     ) -> tuple[int, queue.Queue[_Received]]:
         q: queue.Queue[_Received] = queue.Queue()
         with self._slock:
-            s = self._next
-            self._next += 2
+            s = self._link.next
+            self._link.next += 2
             self._streams[s] = q
-            closed = self._closed
+            closed = self._link.closed
         if closed is not None:
             q.put(closed)
             return s, q
@@ -979,8 +1070,12 @@ class NativeClient:
         for k in sorted(params):
             b += _lp(k.encode()) + _lp(params[k].encode())
         b += _lp(body)
-        with self._wlock:
-            self._sock.sendall(_frame(_REQUEST, s, b))
+        try:
+            with self._wlock:
+                self._sock.sendall(_frame(_REQUEST, s, b))
+        except OSError:
+            self._done(s)
+            raise
         return s, q
 
     def _done(self, s: int) -> None:
@@ -1060,7 +1155,7 @@ class NativeClient:
         return self._layouts.get(layout)
 
     def _cancel(self, stream: int) -> None:
-        if self._closed is None:
+        if self._link.closed is None:
             try:
                 with self._wlock:
                     self._sock.sendall(_frame(_CANCEL, 0, stream.to_bytes(4, "big")))
@@ -1068,9 +1163,10 @@ class NativeClient:
                 pass
 
     def close(self) -> None:
-        with contextlib.suppress(OSError):
-            self._sock.shutdown(socket.SHUT_RDWR)
-        self._sock.close()
+        """Closes the connection: requests in flight and later ones raise ``OSError`` ("closed by
+        the client")."""
+        self._link.shut("closed by the client")
+        self._finalizer()
 
     def __enter__(self) -> NativeClient:
         return self
@@ -1124,7 +1220,8 @@ class Change:
 
 
 class Changes:
-    """A change stream (``CHANGES``): its records as they come."""
+    """A change stream (``CHANGES``): its records as they come. Read by one thread at a time; it
+    shares the connection with other requests, and ``close()`` cancels it."""
 
     def __init__(self, conn: NativeClient, stream: int, q: queue.Queue[_Received]) -> None:
         self._conn = conn
