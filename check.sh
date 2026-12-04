@@ -18,6 +18,7 @@ if [ ! -x "$VENVS/lint/bin/ruff" ] || ! cmp -s requirements-lint.txt "$VENVS/lin
 fi
 "$VENVS/lint/bin/ruff" check .
 "$VENVS/lint/bin/ruff" format --check .
+python3 tools/check_install_docs.py
 "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py
 step "live server"
 . tools/test-server.sh

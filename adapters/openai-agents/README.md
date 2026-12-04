@@ -8,8 +8,11 @@ openai-agents 0.26.0.
 
 ## Install
 
+Not on PyPI yet (its trusted publisher is not registered there): install the wheel of the
+GitHub Release, which pulls `oliviadb` from PyPI:
+
 ```sh
-pip install oliviadb-openai-agents
+pip install https://github.com/OliviaDB/oliviadb-python/releases/download/v0.1.2/oliviadb_openai_agents-0.1.2-py3-none-any.whl
 ```
 
 Python 3.10 or later.

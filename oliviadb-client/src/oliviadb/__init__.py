@@ -30,7 +30,7 @@ from collections.abc import Iterator
 from typing import Any, Literal, cast, overload
 
 __all__ = ["Event", "OliviaDbClient", "OliviaDbError"]
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 
 class OliviaDbError(Exception):
@@ -174,6 +174,12 @@ class OliviaDbClient:
                 self._next(None)
                 if attempt % len(self.bases) == 0:
                     time.sleep(0.2 * attempt)
+
+    def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Any route of the network API: ``path`` from ``/v1``, with its query, already encoded.
+        The answer's JSON object; a failure raises OliviaDbError after the client's retries and
+        failover. The typed models and queries (``oliviadb.dsl``) send their requests through it."""
+        return self._request(method, path, body)[1]
 
     def _next(self, primary: str | None) -> None:
         if primary and primary.rstrip("/") in self.bases:

@@ -21,16 +21,16 @@ second pending publisher with the same three, and holds at most three pending pu
 once. So each project is published from its own environment, listed in the `pypi` job of
 `.github/workflows/release.yml`:
 
-| Project | Environment | 0.1.0 | 0.1.1 |
-|---|---|---|---|
-| `oliviadb` (the client) | `pypi` | published | published |
-| `oliviadb-agent-framework` | `pypi-agent-framework` | published | published |
-| `oliviadb-dli` (the DL/I binding) | `pypi-dli` | published | published |
-| `oliviadb-crewai` | `pypi-crewai` | GitHub Release only | published (pending publisher registered; the first upload creates the project) |
-| `oliviadb-google-adk` | `pypi-google-adk` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) |
-| `oliviadb-langgraph` | `pypi-langgraph` | GitHub Release only | published (pending publisher registered; the first upload creates the project) |
-| `oliviadb-llamaindex` | `pypi-llamaindex` | GitHub Release only | published (pending publisher registered; the first upload creates the project) |
-| `oliviadb-openai-agents` | `pypi-openai-agents` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) |
+| Project | Environment | 0.1.0 | 0.1.1 | 0.1.2 |
+|---|---|---|---|---|
+| `oliviadb` (the client) | `pypi` | published | published | published |
+| `oliviadb-agent-framework` | `pypi-agent-framework` | published | published | published |
+| `oliviadb-dli` (the DL/I binding) | `pypi-dli` | published | published | published |
+| `oliviadb-crewai` | `pypi-crewai` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published |
+| `oliviadb-google-adk` | `pypi-google-adk` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only, unless its pending publisher is registered and `publish` set before the tag (its README says how to install the wheel) |
+| `oliviadb-langgraph` | `pypi-langgraph` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published |
+| `oliviadb-llamaindex` | `pypi-llamaindex` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published |
+| `oliviadb-openai-agents` | `pypi-openai-agents` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only, unless its pending publisher is registered and `publish` set before the tag (its README says how to install the wheel) |
 
 The first three have pending publishers (owner `OliviaDB`, repository `oliviadb-python`,
 workflow `release.yml`, their environment): the first upload creates each project, so no

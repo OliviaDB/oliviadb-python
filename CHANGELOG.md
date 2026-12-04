@@ -8,6 +8,29 @@ server releases).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-04
+
+### Added
+- `oliviadb.dsl` reads a node written with an older layout of its type by field number
+  (`adapt`, the table's `numbered`): the writer layout's fields from the native descriptor
+  (`NativeClient.layout_fields`) or `GET /v1/layouts/{id}`; `SchemaMismatchError` only for a
+  field whose type conflicts, naming it and both types.
+- `oliviadb.dsl`: the runtime of typed models and queries (`oliviadb codegen --lang python`, the
+  specification's `sdk-dsl.md`): `Db` over `OliviaDbClient` or `NativeClient`, `get`, `list`,
+  `lookup`, `search`, `insert`, `update`, `delete`, transactions (`with db.txn()`, and
+  `run_txn` with `update_checked` and retries on 412), `get_untyped` and `list_untyped`; `Ref`,
+  `Path`, `Twin`, the grant classes; `SchemaMismatchError` for a node written with a layout the
+  generated code does not know.
+- `oliviadb.dsl` watch: `db.watch(*paths, from_=, limit=)` (a batch over HTTP) and
+  `db.watch_stream(*paths, from_=)` (the native protocol's stream), each change's sides decoded
+  into the models of the watched type and the types under it; `Written.path`.
+- `OliviaDbClient.request`: any route of the network API, with the client's retries and failover.
+
+### Fixed
+- The READMEs of `oliviadb-google-adk` and `oliviadb-openai-agents` said `pip install`, but
+  neither is on PyPI: they install the wheel of the GitHub Release. `tools/check_install_docs.py`
+  (in `check.sh`) fails on a README that pip-installs a project the release does not publish.
+
 ## [0.1.1] - 2026-12-04
 
 ### Added

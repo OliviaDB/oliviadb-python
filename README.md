@@ -28,7 +28,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1.1
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1.2
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
@@ -71,6 +71,26 @@ from oliviadb.native import NativeClient
 with NativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliviadb-ca.pem") as db:
     for n in db.get("Shelf/s1", {"tree": "true"}).nodes():
         print(n.desc.type_name, n.str(n.desc.field("label")))
+```
+
+## Typed models and queries
+
+`oliviadb.dsl` is the runtime of the package `oliviadb codegen --lang python` generates from a
+schema (the specification's `sdk-dsl.md`): the schema's types as frozen dataclasses, paths built
+from keys, and operations that take them, over HTTP or the native protocol. An operation the
+profile does not grant is rejected by mypy.
+
+```python
+from decimal import Decimal
+from oliviadb import OliviaDbClient
+from bank import Account, Customer, Db, Index  # oliviadb codegen bank.olv --lang python --out .
+
+db = Db(OliviaDbClient(url, api_key=key))  # or a NativeClient
+c = db.get(Customer.key("42"), tree=True)
+with db.txn() as t:
+    t.update(Customer.key("42").account("1001"), Account.Patch(add_balance=Decimal("-10.00")))
+    t.update(Customer.key("42").account("1002"), Account.Patch(add_balance=Decimal("10.00")))
+owner = db.lookup(Index.card_by_pan("5500000000000004"))  # Customer | None
 ```
 
 ## What is here

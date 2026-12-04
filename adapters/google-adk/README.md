@@ -8,8 +8,11 @@ google-adk 2.15.1.
 
 ## Install
 
+Not on PyPI yet (its trusted publisher is not registered there): install the wheel of the
+GitHub Release, which pulls `oliviadb` from PyPI:
+
 ```sh
-pip install oliviadb-google-adk
+pip install https://github.com/OliviaDB/oliviadb-python/releases/download/v0.1.2/oliviadb_google_adk-0.1.2-py3-none-any.whl
 ```
 
 Python 3.10 or later.

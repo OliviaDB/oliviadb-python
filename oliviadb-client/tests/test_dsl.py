@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The typed layer's runtime without a server: values as the network API writes them
+(docs/network-api.md, "Values"), paths as spec/path-keys.md encodes them, and decoding by the tables
+generated code gives (a layout other than the generated one is SchemaMismatchError; a field the
+answer does not show is a DecodeError naming it, never a default). The typed code against a live
+server is tested in the core (tests/codegen_python.rs)."""
+
+from __future__ import annotations
+
+import datetime
+import os
+import sys
+import unittest
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import ClassVar
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from oliviadb.dsl import (
+    DecodeError,
+    F,
+    ModelType,
+    Path,
+    SchemaMismatchError,
+    Twin,
+    adapt,
+    c_date,
+    c_dec,
+    c_str,
+    c_ts,
+    change_of,
+    compatible,
+    decode,
+    default_of,
+    encode_fields,
+    to_json,
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class KindA:
+    MEMBER: ClassVar[str] = "a"
+    x: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class KindB:
+    MEMBER: ClassVar[str] = "b"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Account:
+    number: str
+    balance: Decimal
+    kind: KindA | KindB
+
+
+KIND = F("kind", c_str, True, {"a": (KindA, {"x": F("x_val", c_str)}), "b": (KindB, {})})
+ACCOUNT: ModelType[Account] = ModelType(
+    tpath="Customer/Account",
+    layout="sha256:aa",
+    cls=Account,
+    numbered=(
+        (1, "balance", "decimal(18,2)"),
+        (2, "kind", '{"enum":[{"name":"a","value":"A"},{"name":"b","value":"B"}]}'),
+        (3, "x_val", "string(4)"),
+        (5, "memo", "string(10)"),
+    ),
+    key={"number": F("number", c_str)},
+    twin=False,
+    fields={"balance": F("balance", c_dec), "kind": KIND},
+    children={},
+    decl={"balance": F("balance", c_dec), "kind": KIND},
+    writable=("balance", "kind"),
+)
+
+
+class DslTest(unittest.TestCase):
+    def test_values_as_the_network_api_writes_them(self) -> None:
+        self.assertEqual(c_dec("-12.50"), Decimal("-12.50"))
+        self.assertEqual(to_json(Decimal("-12.50")), "-12.50")
+        self.assertEqual(to_json(Decimal("1E+2")), "100")
+        self.assertIsNone(c_dec("1.2.3"))
+        self.assertIsNone(c_dec("****"))
+        self.assertEqual(c_date("2000-03-01"), datetime.date(2000, 3, 1))
+        t = c_ts("1970-01-02T00:00:01.5Z")
+        self.assertEqual(t, datetime.datetime(1970, 1, 2, 0, 0, 1, 500000, datetime.timezone.utc))
+        self.assertEqual(to_json(t), "1970-01-02T00:00:01.500000Z")
+        self.assertEqual(to_json(2**53), str(2**53))
+        with self.assertRaises(ValueError):
+            to_json(datetime.datetime(2000, 1, 1))  # not an instant: no time zone
+
+    def test_paths_encode_key_parts(self) -> None:
+        # spec/path-keys.md: parts percent-encoded and joined by ","; "~" then the ordinal.
+        ts = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+        p = Path.root("Customer").key("C 4/x").child("Txn").key(ts, 1)
+        self.assertEqual(p.text, "Customer/C%204%2Fx/Txn/2026-01-02T03:04:05.000000Z,1")
+        self.assertEqual(
+            Path.root("Customer").key("C1").child("Note").level("").ordinal("02").text, "Customer/C1/Note/~02"
+        )
+        self.assertEqual(Twin(ord="0a").suffix() + Twin(at=2).suffix(), "~0a@2")
+
+    def test_layouts_and_missing_fields(self) -> None:
+        v = {
+            "type": "Account",
+            "layout": "sha256:aa",
+            "key": {"number": "1"},
+            "fields": {"balance": "1.00", "kind": "a", "x_val": "y"},
+        }
+        self.assertEqual(decode(ACCOUNT, v), Account(number="1", balance=Decimal("1.00"), kind=KindA(x="y")))
+        with self.assertRaises(SchemaMismatchError):
+            decode(ACCOUNT, {**v, "layout": "sha256:bb"})
+        with self.assertRaisesRegex(DecodeError, "Account.balance"):
+            decode(ACCOUNT, {**v, "fields": {"kind": "b"}})
+        # A masked value is not of the field's type.
+        with self.assertRaises(DecodeError):
+            decode(ACCOUNT, {**v, "fields": {"balance": "****", "kind": "b"}})
+
+    def test_a_patch_writes_a_discriminator_with_its_case(self) -> None:
+        self.assertEqual(
+            encode_fields(ACCOUNT.decl, {"kind": KindA(x="z"), "balance": Decimal("2.5")}),
+            {"kind": "a", "x_val": "z", "balance": "2.5"},
+        )
+
+    def test_a_change_record_decodes_each_side(self) -> None:
+        # docs/network-api.md, "Change stream": before and after are the node's fields, the
+        # record names its type, node key and layout.
+        v = {
+            "key": "k1",
+            "position": "agg_7",
+            "path": "Customer/C1/Account/A1",
+            "type": "Account",
+            "op": "replace",
+            "version": 7,
+            "node_key": {"number": "A1"},
+            "before": {"balance": "1.00", "kind": "b"},
+            "after": {"balance": "2.00", "kind": "b"},
+            "layout": "sha256:aa",
+        }
+        c = change_of(v, {"Account": ACCOUNT})
+        self.assertEqual(
+            (c.op, c.before, c.after),
+            (
+                "replace",
+                Account(number="A1", balance=Decimal("1.00"), kind=KindB()),
+                Account(number="A1", balance=Decimal("2.00"), kind=KindB()),
+            ),
+        )
+        self.assertIsNone(change_of({**v, "op": "delete", "after": None}, {"Account": ACCOUNT}).after)
+        with self.assertRaises(DecodeError):
+            change_of({**v, "type": "Card"}, {"Account": ACCOUNT})
+
+
+class EvolutionTest(unittest.TestCase):
+    def test_an_older_layout_is_read_by_field_number(self) -> None:
+        # Written: balance under an older name, kind with one member less, a field the model lacks;
+        # the model adds field 5 (spec/schema.md 4.5: a new field reads as its type's default).
+        written = (
+            (1, "bal", "decimal(18,2)"),
+            (2, "kind", '{"enum":[{"name":"a","value":"A"}]}'),
+            (3, "x_val", "string(4)"),
+            (4, "gone", "text"),
+        )
+
+        def layouts(i: str) -> tuple[tuple[int, str, str], ...] | None:
+            return written if i == "sha256:old" else None
+
+        v = {
+            "type": "Account",
+            "layout": "sha256:old",
+            "key": {"number": "1"},
+            "fields": {"bal": "1.00", "kind": "a", "x_val": "y", "gone": "z"},
+        }
+        self.assertEqual(
+            adapt(ACCOUNT, v, layouts)["fields"], {"balance": "1.00", "kind": "a", "x_val": "y", "memo": ""}
+        )
+        self.assertEqual(decode(ACCOUNT, v, layouts).balance, Decimal("1.00"))
+        # Unknown to the connection: a mismatch, never a guess.
+        with self.assertRaises(SchemaMismatchError):
+            decode(ACCOUNT, {**v, "layout": "sha256:other"}, layouts)
+        with self.assertRaises(SchemaMismatchError) as e:
+            decode(ACCOUNT, v, lambda _i: ((1, "balance", "decimal(18,3)"),))
+        m = str(e.exception)
+        self.assertTrue("balance (field 1)" in m and "decimal(18,3)" in m and "decimal(18,2)" in m, m)
+
+    def test_defaults_and_compatible_types(self) -> None:
+        got = [
+            default_of(t)
+            for t in ("decimal(18,2)", "decimal(5,0)", "int32", "bytes(2)", "timestamp", "date", "bool", "text")
+        ]
+        self.assertEqual(got, ["0.00", "0", 0, "0000", "1970-01-01T00:00:00.000000Z", "1970-01-01", False, ""])
+        e1 = '{"enum":[{"name":"open","value":"O"}]}'
+        e2 = '{"enum":[{"name":"open","value":"O"},{"name":"closed","value":"C"}]}'
+        self.assertEqual(default_of(e2), "open")
+        # Widening an enum is compatible, narrowing is not.
+        self.assertTrue(compatible(e1, e2) and not compatible(e2, e1))
+        self.assertFalse(compatible("string(80)", "string(120)") or compatible("int32", "int64"))
+
+
+if __name__ == "__main__":
+    unittest.main()

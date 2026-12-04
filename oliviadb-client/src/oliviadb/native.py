@@ -194,6 +194,9 @@ class Field:
     shown: int
     #: A variant case's discriminator and values, when the field belongs to one.
     case: tuple[int, tuple[str, ...]] | None = None
+    #: The type as the descriptor writes it (``string(80)``, ``decimal(18,2)``, the canonical
+    #: JSON of an enum or a reference).
+    type_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -240,10 +243,12 @@ class Desc:
 
 
 def _read_field(r: _Rd) -> Field:
+    number, name, text = r.varint(), r.str(), r.str()
     return Field(
-        number=r.varint(),
-        name=r.str(),
-        type=parse_type(r.str()),
+        number=number,
+        name=name,
+        type_text=text,
+        type=parse_type(text),
         tail=r.u8() == 1,
         offset=r.varint(),
         length=r.varint(),
@@ -837,9 +842,13 @@ class NativeClient:
         self._streams: dict[int, queue.Queue[_Received]] = {}
         self._next = 3
         self._closed: str | None = None
+        # The fields of every writer layout a descriptor of this connection described, by layout
+        # id: (number, name, type text) each (typed code reads a node of an older layout by them;
+        # never dropped, a few hundred bytes per layout).
+        self._layouts: dict[str, tuple[tuple[int, str, str], ...]] = {}
         self._rfile = sock.makefile("rb")
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.1.1")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.1.2")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
@@ -936,6 +945,7 @@ class NativeClient:
                 stream, body = int.from_bytes(rest[:4], "big"), rest[4:]
                 if o == _DESCRIBE:
                     i, d = _describe(body)
+                    self._layouts.setdefault(d.layout, tuple((f.number, f.name, f.type_text) for f in d.fields))
                     descs = {**descs, i: d}
                 elif o == _UNDESCRIBE:
                     i = _Rd(body).varint()
@@ -1043,6 +1053,11 @@ class NativeClient:
         ``now`` or a record's), until the returned ``Changes`` is closed."""
         s, q = self._send(0x06, "", {"path": " ".join(paths), "from": start}, b"")
         return Changes(self, s, q)
+
+    def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
+        """The fields of a writer layout a descriptor of this connection described: (number, name,
+        type text) each, the fixed, variant-case and tail fields (spec native-protocol.md 5)."""
+        return self._layouts.get(layout)
 
     def _cancel(self, stream: int) -> None:
         if self._closed is None:
