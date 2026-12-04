@@ -2,7 +2,7 @@
 # Compatibility tests of OliviaDB's Mem0-compatible API with Mem0's own client (mem0ai 2.2.1).
 # Nothing to install on the application side: point MemoryClient(host=...) at OliviaDB.
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
