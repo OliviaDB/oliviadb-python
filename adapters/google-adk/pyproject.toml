@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-google-adk"
-version = "0.1.2"
+version = "0.1.3"
 description = "Google Agent Development Kit session and memory services backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"

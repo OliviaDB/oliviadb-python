@@ -848,7 +848,7 @@ class NativeClient:
         self._layouts: dict[str, tuple[tuple[int, str, str], ...]] = {}
         self._rfile = sock.makefile("rb")
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.1.2")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.1.3")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
