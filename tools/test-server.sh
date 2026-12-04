@@ -59,7 +59,7 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
   OLIVIADB_TEST_DIR=$(mktemp -d)
   mkdir -p "$OLIVIADB_TEST_DIR/tls"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" \
     -keyout "$OLIVIADB_TEST_DIR/tls/server.key" -out "$OLIVIADB_TEST_DIR/tls/server.pem" 2>/dev/null
   chmod 644 "$OLIVIADB_TEST_DIR/tls/server.key"
   _port=$(oliviadb_free_port)
@@ -81,13 +81,18 @@ else
   # protocol over TLS with a certificate made here (and another one that did not sign it).
   # (Sourced from the repository's root, as check.sh does.)
   cp tools/sdk.olv "$OLIVIADB_TEST_DIR/sdk.olv"
+  # DL/I programs through the server (client mode of liboliviadb_dli): the library of
+  # tools/dli, its PSBs granted to sdk-agent, over the native protocol's TLS.
+  mkdir -p "$OLIVIADB_TEST_DIR/dli"
+  cp tools/dli/* "$OLIVIADB_TEST_DIR/dli/"
   for _c in server wrong; do
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
-      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" \
       -keyout "$OLIVIADB_TEST_DIR/$_c.key" -out "$OLIVIADB_TEST_DIR/$_c.pem" 2>/dev/null
   done
   cat > "$OLIVIADB_TEST_DIR/config.json" <<JSON
 {"listen": "127.0.0.1:$_port", "dir": "data", "schema": "sdk.olv", "native_listen": "127.0.0.1:$_nport",
+ "dli": {"store": "dli-store", "library": "dli", "views": {}, "programs": {"grants": {"sdk-agent": ["LOADPSB", "READPSB"]}}},
  "tls": {"cert": "server.pem", "key": "server.key"},
  "api_keys": [
   {"sha256": "$(oliviadb_sha256 client-key)", "tenant": "acme", "principal": "sdk-agent", "profiles": ["read", "memory"]},
@@ -99,6 +104,7 @@ JSON
   trap '_rc=$?; kill $OLIVIADB_TEST_PID 2>/dev/null || true; wait $OLIVIADB_TEST_PID 2>/dev/null || true; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
   export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=client-key OLIVIADB_ADMIN_KEY=admin-key
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
+  export OLIVIADB_DLI_TEST_SERVER="localhost:$_nport"
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/server.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong.pem"
   # The wrong certificate's key: the ALPN test serves TLS with it in process.
   export OLIVIADB_WRONG_KEY_FILE="$OLIVIADB_TEST_DIR/wrong.key"

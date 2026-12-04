@@ -5,8 +5,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-agent-framework"
-version = "0.1.0"
+version = "0.1.1"
 description = "Microsoft Agent Framework history and memory providers backed by OliviaDB"
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 # Built and tested against agent-framework-core 1.26.0.

@@ -30,7 +30,7 @@ from collections.abc import Iterator
 from typing import Any, Literal, cast, overload
 
 __all__ = ["Event", "OliviaDbClient", "OliviaDbError"]
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 class OliviaDbError(Exception):

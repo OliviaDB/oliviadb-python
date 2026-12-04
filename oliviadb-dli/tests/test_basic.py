@@ -19,29 +19,12 @@ import unittest
 
 import oliviadb_dli as dli
 
-DBD = """         DBD   NAME=BANKDB,ACCESS=(HIDAM,VSAM)
-         SEGM  NAME=CUST,PARENT=0,BYTES=20
-         FIELD NAME=(CUSTNO,SEQ,U),BYTES=6,START=1,TYPE=C
-         FIELD NAME=CNAME,BYTES=10,START=7,TYPE=C
-         SEGM  NAME=ACCT,PARENT=CUST,BYTES=12
-         FIELD NAME=(ACCTNO,SEQ,U),BYTES=4,START=1,TYPE=C
-         FIELD NAME=BAL,BYTES=4,START=5,TYPE=P
-         DBDGEN
-         FINISH
-         END
-"""
-PSBL = """         PCB   TYPE=DB,DBDNAME=BANKDB,PROCOPT=L,KEYLEN=10
-         SENSEG NAME=CUST,PARENT=0
-         SENSEG NAME=ACCT,PARENT=CUST
-         PSBGEN LANG=COBOL,PSBNAME=LOADPSB,CMPAT=YES
-         END
-"""
-PSBA = """DBPCB    PCB   TYPE=DB,DBDNAME=BANKDB,PROCOPT=A,KEYLEN=10
-         SENSEG NAME=CUST,PARENT=0
-         SENSEG NAME=ACCT,PARENT=CUST
-         PSBGEN LANG=COBOL,PSBNAME=READPSB,CMPAT=YES
-         END
-"""
+# The definitions, also the DL/I library the test server serves (tools/test-server.sh).
+FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "tools" / "dli"
+
+DBD = (FIXTURES / "bankdb.dbd").read_text()
+PSBL = (FIXTURES / "loadpsb.psb").read_text()
+PSBA = (FIXTURES / "readpsb.psb").read_text()
 
 
 def library() -> dli.Library:
@@ -62,57 +45,79 @@ class BasicScenario(unittest.TestCase):
     def test_basic_scenario(self) -> None:
         self.assertGreaterEqual(self.lib.abi_version(), 13)
         with self.lib.open(self.dir) as sys_:
-            sys_.define(DBD)
-            sys_.define(PSBL)
-            sys_.define(PSBA)
-            p = sys_.schedule("LOADPSB", dli.Runtime.ASCII_BE)
-            self.assertEqual(p.pcb_count(), 2)
-            self.assertEqual(p.pcb(1).dbd_name, b"BANKDB  ", "PCB DBD name at program start")
-            cust, acct = dli.Ssa("CUST").build(), dli.Ssa("ACCT").build()
-            custs = [b"C00001ALPHA     XXXX", b"C00002BRAVO     XXXX", b"C00003CHARLIE   XXXX"]
-            for c in custs:
-                self.assertEqual(p.call(1, "ISRT", bytearray(c), [cust]), "  ", "load customer")
-                for a in range(2):
-                    seg = bytearray(b"A00" + bytes([ord("1") + a]) + b"\x00\x01\x23\x4c    ")
-                    self.assertTrue(p.call(1, "ISRT", seg, [acct]).blank, "load account")
-            self.assertEqual(p.call(1, "ISRT", bytearray(custs[1]), [cust]), "LC")
-            p.terminate()
+            self.scenario(sys_)
 
-            p = sys_.schedule("READPSB", dli.Runtime.ASCII_BE)
-            io = bytearray(b" " * 64)
-            q = dli.Ssa("CUST").qual("CUSTNO", "=", b"C00002").build()
-            self.assertEqual(q, b"CUST    (CUSTNO   =C00002)")
-            self.assertTrue(p.call(1, "GU", io, [q]).blank)
-            self.assertEqual(io[:11], b"C00002BRAVO")
-            pcb = p.pcb(1)
-            self.assertEqual(pcb.key_feedback[:6], b"C00002", "key feedback")
-            self.assertEqual(pcb.level, b"01")
-            self.assertEqual(pcb.segment_name, b"CUST    ")
+    def test_basic_scenario_through_a_server(self) -> None:
+        """Client mode (C ABI 14): the same scenario through a DL/I server (the test server's dli
+        section serves tools/dli to principal sdk-agent; tools/test-server.sh exports
+        OLIVIADB_DLI_TEST_SERVER). A different source of BANKDB is refused, as is a local engine
+        function."""
+        addr = os.environ.get("OLIVIADB_DLI_TEST_SERVER")
+        if not addr:
+            if os.environ.get("OLIVIADB_REQUIRE_DLI") == "1":
+                self.fail("OLIVIADB_REQUIRE_DLI=1 but OLIVIADB_DLI_TEST_SERVER is not set")
+            self.skipTest("SKIPPED: OLIVIADB_DLI_TEST_SERVER is not set (a DL/I server)")
+        key, ca = os.environ["OLIVIADB_API_KEY"], os.environ.get("OLIVIADB_CA_FILE")
+        with self.lib.connect(addr, key=key, ca_file=ca, server_name="localhost") as sys_:
+            self.assertTrue(sys_.is_remote())
+            self.scenario(sys_)
+            with self.assertRaisesRegex(dli.LibraryError, "BANKDB"):
+                sys_.define(DBD.replace("BYTES=20", "BYTES=24"))
+            with self.assertRaisesRegex(dli.LibraryError, "client mode"):
+                sys_.map_database("BANKDB", "/tmp/x")
 
-            self.assertTrue(p.call(1, "GNP", io).blank)
-            self.assertEqual(io[:4], b"A001")
-            pcb = p.pcb(1)
-            self.assertEqual(pcb.key_feedback, b"C00002A001")
-            self.assertEqual(pcb.key_feedback_len, 10)
-            self.assertEqual(pcb.bytes[31], 10, "key feedback length, a big-endian fullword")
+    def scenario(self, sys_: dli.System) -> None:
+        sys_.define(DBD)
+        sys_.define(PSBL)
+        sys_.define(PSBA)
+        p = sys_.schedule("LOADPSB", dli.Runtime.ASCII_BE)
+        self.assertEqual(p.pcb_count(), 2)
+        self.assertEqual(p.pcb(1).dbd_name, b"BANKDB  ", "PCB DBD name at program start")
+        cust, acct = dli.Ssa("CUST").build(), dli.Ssa("ACCT").build()
+        custs = [b"C00001ALPHA     XXXX", b"C00002BRAVO     XXXX", b"C00003CHARLIE   XXXX"]
+        for c in custs:
+            self.assertEqual(p.call(1, "ISRT", bytearray(c), [cust]), "  ", "load customer")
+            for a in range(2):
+                seg = bytearray(b"A00" + bytes([ord("1") + a]) + b"\x00\x01\x23\x4c    ")
+                self.assertTrue(p.call(1, "ISRT", seg, [acct]).blank, "load account")
+        self.assertEqual(p.call(1, "ISRT", bytearray(custs[1]), [cust]), "LC")
+        p.terminate()
 
-            # A packed field is compared byte by byte: +1234 with sign F does not equal the
-            # stored +1234 with sign C; with sign C it does.
-            qp = dli.Ssa("CUST").qual("CUSTNO", "=", b"C00003").build()
-            qf = dli.Ssa("ACCT").qual("BAL", "=", b"\x00\x01\x23\x4f").build()
-            self.assertEqual(p.call(1, "GU", io, [qp, qf]), "GE")
-            qc = dli.Ssa("ACCT").qual("BAL", "=", b"\x00\x01\x23\x4c").build()
-            self.assertTrue(p.call(1, "GU", io, [qp, qc]).blank)
-            self.assertEqual(p.pcb(1).key_feedback, b"C00003A001")
+        p = sys_.schedule("READPSB", dli.Runtime.ASCII_BE)
+        io = bytearray(b" " * 64)
+        q = dli.Ssa("CUST").qual("CUSTNO", "=", b"C00002").build()
+        self.assertEqual(q, b"CUST    (CUSTNO   =C00002)")
+        self.assertTrue(p.call(1, "GU", io, [q]).blank)
+        self.assertEqual(io[:11], b"C00002BRAVO")
+        pcb = p.pcb(1)
+        self.assertEqual(pcb.key_feedback[:6], b"C00002", "key feedback")
+        self.assertEqual(pcb.level, b"01")
+        self.assertEqual(pcb.segment_name, b"CUST    ")
 
-            self.assertTrue(p.call(1, "GN", io).blank)
-            self.assertEqual(io[:4], b"A002")
+        self.assertTrue(p.call(1, "GNP", io).blank)
+        self.assertEqual(io[:4], b"A001")
+        pcb = p.pcb(1)
+        self.assertEqual(pcb.key_feedback, b"C00002A001")
+        self.assertEqual(pcb.key_feedback_len, 10)
+        self.assertEqual(pcb.bytes[31], 10, "key feedback length, a big-endian fullword")
 
-            nf = dli.Ssa("CUST").qual("CUSTNO", "=", b"C00009").build()
-            self.assertEqual(p.call(1, "GU", io, [nf]), "GE")
-            self.assertEqual(p.call(1, "GU", io, [dli.Ssa("NOSUCH").build()]), "AC")
-            self.assertEqual(p.pcb(1).status, b"AC", "status in the PCB")
-            p.abort()
+        # A packed field is compared byte by byte: +1234 with sign F does not equal the
+        # stored +1234 with sign C; with sign C it does.
+        qp = dli.Ssa("CUST").qual("CUSTNO", "=", b"C00003").build()
+        qf = dli.Ssa("ACCT").qual("BAL", "=", b"\x00\x01\x23\x4f").build()
+        self.assertEqual(p.call(1, "GU", io, [qp, qf]), "GE")
+        qc = dli.Ssa("ACCT").qual("BAL", "=", b"\x00\x01\x23\x4c").build()
+        self.assertTrue(p.call(1, "GU", io, [qp, qc]).blank)
+        self.assertEqual(p.pcb(1).key_feedback, b"C00003A001")
+
+        self.assertTrue(p.call(1, "GN", io).blank)
+        self.assertEqual(io[:4], b"A002")
+
+        nf = dli.Ssa("CUST").qual("CUSTNO", "=", b"C00009").build()
+        self.assertEqual(p.call(1, "GU", io, [nf]), "GE")
+        self.assertEqual(p.call(1, "GU", io, [dli.Ssa("NOSUCH").build()]), "AC")
+        self.assertEqual(p.pcb(1).status, b"AC", "status in the PCB")
+        p.abort()
 
     def test_commit_at_terminate_not_at_abort(self) -> None:
         with self.lib.open(self.dir) as sys_:

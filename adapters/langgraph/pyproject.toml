@@ -5,8 +5,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-langgraph"
-version = "0.1.0"
+version = "0.1.1"
 description = "LangGraph checkpointer and store backed by OliviaDB"
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 # Built and tested against langgraph 1.2.24, langgraph-checkpoint 4.3.2.

@@ -25,15 +25,15 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 ## Quick start
 
 A server from the core image, its generated API key and certificate, and the client
-(standard library only; until the first PyPI release it installs from this repository):
+(standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:main
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1.1
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
 python3 -m venv .venv && . .venv/bin/activate
-pip install "oliviadb @ git+https://github.com/OliviaDB/oliviadb-python#subdirectory=oliviadb-client"
+pip install oliviadb
 ```
 
 ```python

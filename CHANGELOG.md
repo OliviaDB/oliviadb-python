@@ -8,6 +8,17 @@ server releases).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-04
+
+### Added
+- `oliviadb-dli` client mode (C ABI 14, OliviaDB 0.1.1): `Library.connect`, `System.is_remote`,
+  `System.outcome`, `LostError`: a program's calls run in an `oliviadb-server` that holds the
+  store, beside other programs. Libraries of C ABI 13 still load.
+- A README for the client and each adapter, shown as the project description on PyPI.
+
+### Changed
+- The test server's certificates are end-entity certificates.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

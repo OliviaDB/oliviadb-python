@@ -26,6 +26,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import enum
+import json
 import os
 import pathlib
 import sys
@@ -50,7 +51,7 @@ __all__ = [
     "library_file_name",
 ]
 
-#: The lowest C ABI version this package works with: 13, OliviaDB 0.1.0.
+#: The lowest C ABI version this package works with: 13, OliviaDB 0.1.0 (client mode needs 14, 0.1.1).
 MIN_ABI_VERSION = 13
 
 
@@ -73,6 +74,12 @@ class AbendError(DliError):
     def __init__(self, code: str) -> None:
         super().__init__(f"the program ended abnormally: {code}")
         self.code = code
+
+
+class LostError(DliError):
+    """Client mode (C ABI 14): the connection to the DL/I server ended during the call (-5).
+    The unit of work since the last commit point is backed out in the server; after a commit
+    point, System.outcome() says whether it committed."""
 
 
 class LockWaitError(DliError):
@@ -193,6 +200,15 @@ class Library:
             f.restype = res
             f.argtypes = args
         self.path = path
+        # C ABI 14 (client mode): absent from older libraries.
+        names = ("oliviadb_connect", "oliviadb_is_remote", "oliviadb_outcome")
+        self._client = all(hasattr(self._dll, n) for n in names)
+        if self._client:
+            self._dll.oliviadb_connect.restype = ctypes.c_void_p
+            self._dll.oliviadb_connect.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            for n in ("oliviadb_is_remote", "oliviadb_outcome"):
+                getattr(self._dll, n).restype = ctypes.c_int
+                getattr(self._dll, n).argtypes = [ctypes.c_void_p]
         v = self.abi_version()
         if v < MIN_ABI_VERSION:
             raise LoadError(f"{path} has C ABI version {v}; this package needs {MIN_ABI_VERSION} or later")
@@ -222,8 +238,30 @@ class Library:
         text = m.decode(errors="replace") if m else ""
         return LibraryError(f"{what}: {text}" if text else what)
 
+    def connect(
+        self,
+        address: str,
+        *,
+        key: str | None = None,
+        key_file: str | None = None,
+        ca_file: str | None = None,
+        server_name: str | None = None,
+        store: str | None = None,
+    ) -> System:
+        """A system bound to the DL/I server at address (host:port, the native protocol over TLS;
+        or unix:/path): its programs' calls run in the server (client mode, C ABI 14)."""
+        if not self._client:
+            raise LoadError(f"{self.path} has C ABI version {self.abi_version()}; client mode needs 14")
+        given = {"key": key, "key_file": key_file, "ca_file": ca_file, "server_name": server_name, "store": store}
+        opts = {k: v for k, v in given.items() if v is not None}
+        h = self._dll.oliviadb_connect(_name(address), json.dumps(opts).encode())
+        if not h:
+            raise self._error(f"connect {address}")
+        return System(self, h)
+
     def open(self, directory: str | os.PathLike[str], sync: bool = True) -> System:
-        """Open (or create) the databases stored in a directory; sync: commits are durable on return."""
+        """Open (or create) the databases stored in a directory; sync: commits are durable on return.
+        With OLIVIADB_DLI_SERVER set the system is bound to that DL/I server instead (client mode)."""
         h = self._dll.oliviadb_open(_path(directory), int(sync))
         if not h:
             raise self._error("open")
@@ -245,6 +283,24 @@ class System:
     def _check(self, rc: int, what: str) -> None:
         if rc != 0:
             raise self._lib._error(what)
+
+    def is_remote(self) -> bool:
+        """Whether the system is bound to a DL/I server (client mode)."""
+        return bool(self._lib._client and self._lib._dll.oliviadb_is_remote(self._handle()) == 1)
+
+    def outcome(self) -> bool:
+        """Client mode, after LostError: connect again (the same session) and say whether the
+        last commit point asked for committed."""
+        if not self._lib._client:
+            raise LoadError("client mode needs C ABI 14")
+        rc = int(self._lib._dll.oliviadb_outcome(self._handle()))
+        if rc == 1:
+            return True
+        if rc == 0:
+            return False
+        if rc == -5:
+            raise LostError(str(self._lib._error("outcome")))
+        raise self._lib._error("outcome")
 
     def define(self, source: str) -> None:
         """Import DBDGEN or PSBGEN source text."""
@@ -400,6 +456,8 @@ class Program:
             raise AbendError(self.abend_code())
         if rc == -3:
             raise LockWaitError("the call waits for a lock another program holds")
+        if rc == -5:
+            raise LostError(str(self._system._lib._error("call")))
         return Status._of(rc)
 
     def abend_code(self) -> str:
@@ -408,19 +466,28 @@ class Program:
 
     def sync(self) -> None:
         """Sync point for a program that goes on: commit, release locks, positions reset."""
-        if self._dll.oliviadb_sync(self._handle()) != 0:
+        rc = self._dll.oliviadb_sync(self._handle())
+        if rc == -5:
+            raise LostError(str(self._system._lib._error("sync")))
+        if rc != 0:
             raise self._system._lib._error("sync")
 
     def backout(self) -> None:
         """Back out the updates since the last sync point and go on."""
-        if self._dll.oliviadb_backout(self._handle()) != 0:
+        rc = self._dll.oliviadb_backout(self._handle())
+        if rc == -5:
+            raise LostError(str(self._system._lib._error("backout")))
+        if rc != 0:
             raise self._system._lib._error("backout")
 
     def terminate(self) -> None:
         """End the program normally: its updates are committed."""
         h = self._handle()
         self._h = None
-        if self._dll.oliviadb_terminate(h) != 0:
+        rc = self._dll.oliviadb_terminate(h)
+        if rc == -5:
+            raise LostError(str(self._system._lib._error("terminate")))
+        if rc != 0:
             raise self._system._lib._error("terminate")
 
     def abort(self) -> None:

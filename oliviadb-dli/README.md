@@ -17,6 +17,21 @@ with Library.load().open("store") as system:
     prog.terminate()  # commit; abort() backs out
 ```
 
+## Through a server (client mode)
+
+With OliviaDB 0.1.1 (C ABI 14) a program can run its calls in an `oliviadb-server` that holds the
+store, beside other programs and network clients, isolated from them by the server's locks:
+
+```python
+system = Library.load().connect("dli.example.com:7655", key=api_key, ca_file="ca.pem")
+system.load_library("dli")  # checked against the server's library
+prog = system.schedule("PARTPSB", Runtime.ASCII_BE)
+# calls as above; a lost connection raises LostError, then system.outcome() for the last commit point
+```
+
+`Library.open` binds to a server too when `OLIVIADB_DLI_SERVER` is set (`unix:/path` for a socket
+on the server's host). See <https://docs.olivia-db.com/> ("DL/I programs").
+
 ## Licence
 
 The Python code is Apache-2.0. The wheels for Linux (x86_64, aarch64) and macOS (arm64, x86_64)
@@ -29,7 +44,7 @@ contains no library.
 ## The library
 
 Loaded from the file `OLIVIADB_DLI_LIB` names, else the wheel's copy, else the system's library
-search path. It needs C ABI version 13 or later (OliviaDB 0.1.0).
+search path. It needs C ABI version 13 or later (OliviaDB 0.1.0); client mode needs 14 (OliviaDB 0.1.1).
 
 ## Character sets
 

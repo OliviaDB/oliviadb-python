@@ -5,8 +5,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-llamaindex"
-version = "0.1.0"
+version = "0.1.1"
 description = "LlamaIndex Memory backed by OliviaDB: a chat store and a long-term memory block"
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 # Built and tested against llama-index-core 0.14.26.
