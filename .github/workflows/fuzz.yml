@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fuzzing on a schedule: the property-based fuzz test of the native protocol's decoders
+# (oliviadb-client/tests/test_fuzz.py, Hypothesis, installed from the hashed
+# requirements-lint.txt) with many more examples than check.sh runs. A failure prints the
+# falsifying example; after the fix it becomes a directed test in the same file.
+name: fuzz
+on:
+  schedule:
+    - cron: "53 4 * * *"
+  workflow_dispatch:
+    inputs:
+      examples:
+        description: Examples per property
+        default: "300000"
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: |
+          python -m venv .venvs/lint
+          .venvs/lint/bin/python -m pip install -q --require-hashes -r requirements-lint.txt
+      - name: Hypothesis, the decoders
+        working-directory: oliviadb-client
+        env:
+          OLIVIADB_FUZZ_EXAMPLES: ${{ inputs.examples || '300000' }}
+          PYTHONPATH: src
+        run: ../.venvs/lint/bin/python -m unittest -v tests.test_fuzz

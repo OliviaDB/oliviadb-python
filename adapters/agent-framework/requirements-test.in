@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# What the adapter's tests run on (adapters/run_tests.py installs it with --require-hashes,
+# then the adapter and the local client without dependencies). requirements-test.txt is
+# generated from this file with every hash; after a change:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes requirements-test.in -o requirements-test.txt
+agent-framework-core==1.26.0
+# agent-framework-core 1.26.0 (the newest release) calls opentelemetry._logs.get_logger with
+# two positional arguments (agent_framework/observability.py); opentelemetry-api 1.46.0 made
+# the version keyword-only, and importing agent_framework fails with a TypeError. 1.45.x is
+# the newest that works; agent-framework-core itself asks for >=1.39.0,<2.
+opentelemetry-api>=1.39.0,<1.46

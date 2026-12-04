@@ -8,6 +8,13 @@ server releases).
 
 ## [Unreleased]
 
+### Fixed
+- `oliviadb-agent-framework`: requires opentelemetry-api below 1.46 (agent-framework-core
+  1.26, its newest release, calls `get_logger` in the form 1.46 dropped, so importing
+  `agent_framework` failed with a TypeError) and Python 3.11 or later (as agent-framework-core
+  does); its tests run on hashed pins (`requirements-test.txt`, installed with
+  `--require-hashes` by `adapters/run_tests.py`).
+
 ### Added
 - `NativeClient.keepalive(seconds)` and `closed`: a quiet connection sends PING every 60 s
   (`oliviadb.native.KEEPALIVE`), as spec `native-protocol.md` section 3 asks of clients, so

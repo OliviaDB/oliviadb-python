@@ -9,17 +9,19 @@
 set -eu
 cd "$(dirname "$0")"
 step() { printf '\n== %s\n' "$*"; }
-VENVS=${OLIVIADB_VENVS:-.venvs}
+VENVS=${OLIVIADB_VENVS:-$PWD/.venvs}  # absolute: later steps change directory
 step lint
 if [ ! -x "$VENVS/lint/bin/ruff" ] || ! cmp -s requirements-lint.txt "$VENVS/lint/requirements-lint.txt"; then
   python3 -m venv "$VENVS/lint"
-  "$VENVS/lint/bin/python" -m pip install -q --disable-pip-version-check -r requirements-lint.txt
+  "$VENVS/lint/bin/python" -m pip install -q --disable-pip-version-check --require-hashes -r requirements-lint.txt
   cp requirements-lint.txt "$VENVS/lint/requirements-lint.txt"
 fi
 "$VENVS/lint/bin/ruff" check .
 "$VENVS/lint/bin/ruff" format --check .
 python3 tools/check_install_docs.py
 "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py
+step "decoder fuzzing (Hypothesis)"
+(cd oliviadb-client && PYTHONPATH=src "$VENVS/lint/bin/python" -m unittest -v tests.test_fuzz)
 step "live server"
 . tools/test-server.sh
 step oliviadb-client

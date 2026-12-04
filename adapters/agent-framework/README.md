@@ -12,7 +12,8 @@ memory recalled into the instructions before a run and remembered after it
 pip install oliviadb-agent-framework
 ```
 
-Python 3.10 or later.
+Python 3.11 or later (agent-framework-core needs it); opentelemetry-api below 1.46, whose
+changed `get_logger` agent-framework-core 1.26 cannot import with.
 
 ## Example
 

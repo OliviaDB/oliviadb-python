@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import http.client
 import json
-import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from typing import Any, Literal, cast, overload
+
+from ._tls import client_context
 
 __all__ = ["Event", "OliviaDbClient", "OliviaDbError"]
 __version__ = "0.1.3"
@@ -104,7 +105,7 @@ class OliviaDbClient:
         self.timeout = timeout
         self.retries = retries
         self.traceparent = traceparent
-        self.ctx = ssl.create_default_context(cafile=ca_file) if ca_file else None
+        self.ctx = client_context(ca_file) if ca_file else None
 
     # ---- transport ---------------------------------------------------------------
 

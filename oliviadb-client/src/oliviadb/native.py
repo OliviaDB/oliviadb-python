@@ -24,7 +24,6 @@ status and problem document), ``NativeProtocolError`` or ``OSError``.
 from __future__ import annotations
 
 import contextlib
-import datetime
 import json
 import queue
 import socket
@@ -38,6 +37,7 @@ from decimal import Decimal
 from typing import Any
 
 from . import OliviaDbError
+from ._tls import client_context
 
 _HEADER = 10
 _MORE = 0x02
@@ -337,13 +337,25 @@ def decimal_text(unscaled: int, scale: int) -> str:
     return f"-{body}" if unscaled < 0 else body
 
 
-_EPOCH = datetime.date(1970, 1, 1)
+def _civil(z: int) -> tuple[int, int, int]:
+    """Year, month and day of the proleptic Gregorian calendar, ``z`` days after 1970-01-01, for
+    any ``z`` (H. Hinnant, "chrono-Compatible Low-Level Date Algorithms", civil_from_days; the
+    other clients use the same). ``datetime.date`` stops at the years 1 and 9999."""
+    z += 719_468
+    era = z // 146_097
+    doe = z - era * 146_097
+    yoe = (doe - doe // 1460 + doe // 36_524 - doe // 146_096) // 365
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    m = mp + 3 if mp < 10 else mp - 9
+    return yoe + era * 400 + (1 if m <= 2 else 0), m, d
 
 
 def date_text(days: int) -> str:
     """``YYYY-MM-DD`` of days since 1970-01-01."""
-    d = _EPOCH + datetime.timedelta(days=days)
-    return f"{d.year:04}-{d.month:02}-{d.day:02}"
+    y, m, d = _civil(days)
+    return f"{y:04}-{m:02}-{d:02}"
 
 
 def timestamp_text(us: int) -> str:
@@ -722,6 +734,10 @@ def trimmed(desc: Desc, data: bytes) -> list[tuple[int, int, int, int]]:
     out = []
     p = end = 0
     for off, n in desc.strs:
+        # The descriptor's fixed strings are in offset order and do not overlap (spec section
+        # 6.3); one that starts before the previous one ends cannot be restored.
+        if off < end:
+            raise bad("fixed strings that overlap")
         p += off - end
         k = 0
         for i in range(11):
@@ -798,6 +814,12 @@ class Rows:
             stack[-1][0].setdefault("children", {}).setdefault(tn, []).append(done)
 
         for n in self.nodes():
+            # A node's parent is the nearest earlier node with depth one less (spec
+            # native-protocol.md section 6): a deeper jump has no parent, a malformed body.
+            if n.depth > len(paths):
+                raise NativeProtocolError(
+                    f"a node at depth {n.depth} without a parent at depth {n.depth - 1} (protocol error P01)"
+                )
             parent = (n.parent if n.parent is not None else self.base) if n.depth == 0 else paths[n.depth - 1]
             v = n.to_json(parent, True)
             del paths[n.depth :]
@@ -817,6 +839,44 @@ class Rows:
         v = tops.pop()
         v["version"] = version
         return v
+
+
+def _fuzz_frames(data: bytes) -> int:
+    """One fuzz input for the decoders of what a server sends (tests/test_fuzz.py drives it
+    with Hypothesis): a sequence of ``[kind][length: u16 big-endian][body]``. An even kind is a
+    DESCRIBE body (its layout is kept, as a connection keeps it); an odd kind is a ROWS body,
+    decoded with the layouts described so far: every entry, every node's fields, key parts
+    and JSON. A malformed body raises ``NativeProtocolError``, which this swallows; any other
+    exception is a decoder bug and propagates. Returns how many nodes decoded."""
+    descs: dict[int, Desc] = {}
+    at, nodes = 0, 0
+    while len(data) - at >= 3:
+        kind = data[at]
+        n = min(int.from_bytes(data[at + 1 : at + 3], "big"), len(data) - at - 3)
+        body = bytes(data[at + 3 : at + 3 + n])
+        at += 3 + n
+        if kind % 2 == 0:
+            with contextlib.suppress(NativeProtocolError):
+                i, d = _describe(body)
+                if len(descs) < 64:
+                    descs[i] = d
+            continue
+        rows = Rows(frames=[(body, dict(descs))])
+        with contextlib.suppress(NativeProtocolError):
+            for e in rows.entries():
+                if not isinstance(e, Node):
+                    continue
+                nodes += 1
+                e.to_json("", True)
+                e.key_parts()
+                e.segment()
+                e.ordinal()
+                for f in e.desc.fields:
+                    e.str(f), e.int(f), e.decimal(f), e.timestamp(f), e.date(f), e.json(f)
+        for listing in (False, True):
+            with contextlib.suppress(NativeProtocolError):
+                rows.to_json(listing)
+    return nodes
 
 
 # ---- the connection ----
@@ -1027,11 +1087,11 @@ class NativeClient:
     ) -> NativeClient:
         """Connects over TLS (spec ``native-protocol.md`` section 1): TLS from the first byte,
         ALPN ``oliviadb/1`` offered and required, the certificate chain verified against the
-        platform's roots (``ssl.create_default_context()``) or ``ca_file``, and the server name
+        platform's roots or ``ca_file``, TLS 1.2 or 1.3 only, and the server name
         (``server_name``, else ``host``) verified against the certificate. A ``context`` of your
         own is used as given, with ALPN set on it. A failed handshake raises ``ConnectionError``
         naming it."""
-        ctx = context or ssl.create_default_context(cafile=ca_file)
+        ctx = context or client_context(ca_file)
         ctx.set_alpn_protocols([_ALPN])
         name = server_name or host
         raw = socket.create_connection((host, port))

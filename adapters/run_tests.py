@@ -53,6 +53,13 @@ def python(name, venvs):
     extras = "[test]" if "optional-dependencies" in meta and "test =" in meta else ""
     pkgs = ["-e", str(SDK / "oliviadb-client"), "-e", f"{HERE / name}{extras}"]
     inst = ["uv", "pip", "install", "-q", "-p", str(py)] if want else [str(py), "-m", "pip", "install", "-q"]
+    # An adapter with requirements-test.txt runs on exactly those versions (every hash
+    # checked); the adapter and the client then go in without dependencies of their own.
+    pinned = HERE / name / "requirements-test.txt"
+    if pinned.exists():
+        if run([*inst, "--require-hashes", "-r", str(pinned)], env=INSTALL_ENV):
+            return 1
+        pkgs = ["--no-deps", *pkgs]
     if run(inst + pkgs, env=INSTALL_ENV):
         return 1
     return run([str(py), "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=HERE / name)

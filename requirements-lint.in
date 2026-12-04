@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# The tools check.sh and CI run in one virtual environment (.venvs/lint): the linters, and
+# Hypothesis for the decoders' fuzz test (oliviadb-client/tests/test_fuzz.py). requirements-lint.txt
+# is generated from this file with every hash (pip install --require-hashes); after a change:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes requirements-lint.in -o requirements-lint.txt
+ruff==0.17.6
+mypy==2.4.1
+hypothesis==6.170.28
