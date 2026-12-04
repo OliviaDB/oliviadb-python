@@ -99,10 +99,10 @@ jobs:
           - {project: oliviadb-agent-framework, environment: pypi-agent-framework, publish: true}
           - {project: oliviadb-dli, environment: pypi-dli, publish: true}
           - {project: oliviadb-crewai, environment: pypi-crewai, publish: true}
-          - {project: oliviadb-google-adk, environment: pypi-google-adk, publish: false}
+          - {project: oliviadb-google-adk, environment: pypi-google-adk, publish: true}
           - {project: oliviadb-langgraph, environment: pypi-langgraph, publish: true}
           - {project: oliviadb-llamaindex, environment: pypi-llamaindex, publish: true}
-          - {project: oliviadb-openai-agents, environment: pypi-openai-agents, publish: false}
+          - {project: oliviadb-openai-agents, environment: pypi-openai-agents, publish: true}
     runs-on: ubuntu-24.04
     environment: ${{ matrix.publish && matrix.environment || '' }}
     permissions:

@@ -156,6 +156,39 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(st, 201)
             self.assertEqual(len(n.get(f"{shelf}/Book").nodes()), 3)
 
+    @unittest.skipUnless(ADDR and TLS, "the native protocol is not TLS here")
+    def test_one_transaction_writes_two_records(self):
+        """spec/schema.md 6.2: under txn scope cross (profile sdk of tools/sdk.olv) one ``txn``
+        writes two shelves, all or none; the typed layer's ``Db.txn`` sends exactly this."""
+        host, port = ADDR.rsplit(":", 1)
+        with connect(host, port) as n:
+            a, b = f"Shelf/x{os.getpid()}", f"Shelf/y{os.getpid()}"
+            for s in (a, b):
+                http("POST", f"/v1/aggregates/{s}", {"fields": {"label": "Cross", "count": 1}})
+            st, r = n.txn(
+                {
+                    "ops": [
+                        {"op": "update", "path": a, "add": {"count": -1}},
+                        {"op": "update", "path": b, "add": {"count": 1}},
+                    ]
+                }
+            )
+            self.assertEqual(st, 200, r)
+            counts = [http("GET", f"/v1/aggregates/{s}")["fields"]["count"] for s in (a, b)]
+            self.assertEqual(counts, [0, 2])
+            # The second shelf has no such book (404): the first shelf is not changed either.
+            with self.assertRaises(OliviaDbError) as e:
+                n.txn(
+                    {
+                        "ops": [
+                            {"op": "update", "path": a, "add": {"count": 5}},
+                            {"op": "update", "path": f"{b}/Book/0000000000000", "fields": {"price": "1"}},
+                        ]
+                    }
+                )
+            self.assertEqual(e.exception.status, 404)
+            self.assertEqual(http("GET", f"/v1/aggregates/{a}")["fields"]["count"], 0)
+
     def test_trimmed_fixed_strings_read_as_their_text(self):
         """Spec native-protocol.md section 6.3: fixed strings arrive trimmed; the rest follows them."""
 

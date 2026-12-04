@@ -8,6 +8,15 @@ server releases).
 
 ## [Unreleased]
 
+### Added
+- Tests: a transaction over two records (two shelves, all or none) through the native
+  client's `txn`, which the typed `Db.txn` sends, against a live server whose test profile now
+  says `txn scope cross max 4 records` (spec `schema.md` 6.2); the runtime needed no change.
+
+### Changed
+- `oliviadb-google-adk` and `oliviadb-openai-agents` are published on PyPI (their trusted
+  publishers are registered); their READMEs say `pip install` again.
+
 ## [0.1.3] - 2026-12-04
 
 No changes; released in lockstep with the Java client fix.

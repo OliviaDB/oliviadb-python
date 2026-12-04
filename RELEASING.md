@@ -27,10 +27,10 @@ once. So each project is published from its own environment, listed in the `pypi
 | `oliviadb-agent-framework` | `pypi-agent-framework` | published | published | published | published |
 | `oliviadb-dli` (the DL/I binding) | `pypi-dli` | published | published | published | published |
 | `oliviadb-crewai` | `pypi-crewai` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |
-| `oliviadb-google-adk` | `pypi-google-adk` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only (its README says how to install the wheel) | GitHub Release only, unless its pending publisher is registered and `publish` set before the tag |
+| `oliviadb-google-adk` | `pypi-google-adk` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only (its README says how to install the wheel) | GitHub Release only |
 | `oliviadb-langgraph` | `pypi-langgraph` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |
 | `oliviadb-llamaindex` | `pypi-llamaindex` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |
-| `oliviadb-openai-agents` | `pypi-openai-agents` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only (its README says how to install the wheel) | GitHub Release only, unless its pending publisher is registered and `publish` set before the tag |
+| `oliviadb-openai-agents` | `pypi-openai-agents` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only (its README says how to install the wheel) | GitHub Release only |
 
 The first three have pending publishers (owner `OliviaDB`, repository `oliviadb-python`,
 workflow `release.yml`, their environment): the first upload creates each project, so no
@@ -42,3 +42,8 @@ For each of the other five (the table's "GitHub Release only"), once the first p
 publisher slots): register its pending publisher with its environment, create the
 environment on the repository, and set its `publish` to true in the job's list; the next
 release publishes it.
+
+All eight are now `publish: true`: the pending publishers of `oliviadb-google-adk` and
+`oliviadb-openai-agents` were registered after 0.1.3 (environments `pypi-google-adk` and
+`pypi-openai-agents`), so the next release's first upload creates both projects and their
+READMEs say `pip install`.
