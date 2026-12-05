@@ -85,6 +85,17 @@ class Backend(unittest.TestCase):
         self.s.reset("/customers")
         self.assertEqual(self.s.count(), 1)
 
+    def test_more_than_a_page_of_scopes_and_records(self):
+        # More scopes and records than a page of the server holds (1000, spec server-limits.md 9).
+        from crew_memory import embed
+
+        n = 1100
+        self.s.save([self.rec(i, f"note {i} about trains", f"/many/s{i:04}") for i in range(n)])
+        self.assertEqual(self.s.list_scopes("/many"), [f"/many/s{i:04}" for i in range(n)])
+        self.assertEqual(self.s.count("/many"), n)
+        hits = self.s.search(embed(["trains"])[0], scope_prefix="/many", limit=n)
+        self.assertEqual(sorted(r.id for r, _ in hits), sorted(f"r{i}" for i in range(n)))
+
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class CrewMemory(unittest.TestCase):

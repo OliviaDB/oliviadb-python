@@ -209,6 +209,11 @@ class Library:
             for n in ("oliviadb_is_remote", "oliviadb_outcome"):
                 getattr(self._dll, n).restype = ctypes.c_int
                 getattr(self._dll, n).argtypes = [ctypes.c_void_p]
+        # C ABI 15 (OliviaDB's own randomizing module chosen by the host): absent from older libraries.
+        self._olvhash1 = hasattr(self._dll, "oliviadb_register_olvhash1")
+        if self._olvhash1:
+            self._dll.oliviadb_register_olvhash1.restype = ctypes.c_int
+            self._dll.oliviadb_register_olvhash1.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         v = self.abi_version()
         if v < MIN_ABI_VERSION:
             raise LoadError(f"{path} has C ABI version {v}; this package needs {MIN_ABI_VERSION} or later")
@@ -319,6 +324,18 @@ class System:
     def map_database(self, dbd: str, path: str | os.PathLike[str]) -> None:
         """Keep database dbd (and its secondary indexes) in the store at path, before its first use."""
         self._check(self._lib._dll.oliviadb_map_database(self._handle(), _name(dbd), _path(path)), "map database")
+
+    def register_olvhash1(self, module: str = "*") -> None:
+        """OliviaDB's own randomizing module, OLVHASH1, for HDAM and PHDAM databases whose DBD
+        names module in RMNAME= ("*": every module not registered by its own name). IMS places
+        the roots with the module the DBD names; the library includes no vendor module, so a
+        database whose module is registered neither way is refused when first used, naming it.
+        Registering OLVHASH1 is the choice of OliviaDB's order of roots; the data are the same.
+        C ABI 15; not in client mode (the server's randomizers decide there)."""
+        if not self._lib._olvhash1:
+            raise LoadError(f"{self._lib.path} has C ABI version {self._lib.abi_version()}; register_olvhash1 needs 15")
+        rc = self._lib._dll.oliviadb_register_olvhash1(self._handle(), _name(module))
+        self._check(rc, f"register OLVHASH1 as {module}")
 
     def set_dd(self, dd: str, dataset: str | os.PathLike[str] | None) -> None:
         """The data set of a GSAM or HSAM DD for programs scheduled afterwards; None: a dummy."""

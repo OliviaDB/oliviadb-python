@@ -13,6 +13,7 @@ over the stored embeddings, so a crew's memory is shared, durable and access-con
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime
@@ -50,14 +51,7 @@ class OliviaDBStorage:
         return MemoryRecord.model_validate(i["value"])
 
     def _all(self, scope: str | None) -> list[dict]:
-        out: list[dict] = []
-        offset = 0
-        while True:
-            page = self.c.state_search(self._prefix(scope), limit=1000, offset=offset)
-            out.extend(i for i in page if i["namespace"][-1] == "~records")
-            if len(page) < 1000:
-                return out
-            offset += len(page)
+        return [i for i in self.c.iter_state_search(self._prefix(scope)) if i["namespace"][-1] == "~records"]
 
     @staticmethod
     def _keep(r: MemoryRecord, categories, metadata_filter, older_than=None, record_ids=None) -> bool:
@@ -100,7 +94,9 @@ class OliviaDBStorage:
         min_score: float = 0.0,
     ) -> list[tuple[MemoryRecord, float]]:
         want = limit * 3 if (categories or metadata_filter) else limit
-        hits = self.c.state_search(self._prefix(scope_prefix), vector=list(query_embedding), limit=want)
+        # Any limit: pages of at most 1000 followed by the server's cursors, read as far as needed.
+        pages = self.c.iter_state_search(self._prefix(scope_prefix), vector=list(query_embedding), page=min(want, 1000))
+        hits = itertools.islice(pages, want)
         out = []
         for h in hits:
             if h["namespace"][-1] != "~records":
@@ -133,7 +129,7 @@ class OliviaDBStorage:
     def list_scopes(self, parent: str = "/") -> list[str]:
         base = _parts(parent)
         kids = set()
-        for ns in self.c.state_namespaces(prefix=self._prefix(parent), limit=100000):
+        for ns in self.c.iter_state_namespaces(prefix=self._prefix(parent)):
             rel = ns[len(self.root) + len(base) : -1]
             if rel:
                 kids.add("/" + "/".join(base + rel[:1]))

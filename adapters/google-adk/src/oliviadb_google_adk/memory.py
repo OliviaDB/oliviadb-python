@@ -30,7 +30,7 @@ class OliviaDBMemoryService(BaseMemoryService):
         return [*self.root, app, *rest]
 
     def _deleted(self, app: str, user: str) -> set[str]:
-        return {i["key"] for i in self.c.state_list(self._p(app, "memory-deleted", user), limit=100000)}
+        return {i["key"] for i in self.c.iter_state_list(self._p(app, "memory-deleted", user))}
 
     def _put(
         self,
@@ -134,7 +134,7 @@ class OliviaDBMemoryService(BaseMemoryService):
 
         def go():
             self.c.state_put(self._p(app_name, "memory-deleted", user_id), memory_id, {}, index=False)
-            for ns in self.c.state_namespaces(prefix=self._p(app_name, "memory", user_id), limit=100000):
+            for ns in list(self.c.iter_state_namespaces(prefix=self._p(app_name, "memory", user_id))):
                 self.c.state_delete(ns, memory_id)
 
         await asyncio.to_thread(go)

@@ -46,13 +46,7 @@ class OliviaDBHistoryProvider(HistoryProvider):
         self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[Message]:
         def go():
-            out, after = [], None
-            while True:
-                page = self.c.state_list(self._ns(session_id), after=after, limit=500)
-                out.extend(Message.from_dict(i["value"]) for i in page)
-                if len(page) < 500:
-                    return out
-                after = page[-1]["key"]
+            return [Message.from_dict(i["value"]) for i in self.c.iter_state_list(self._ns(session_id))]
 
         return await asyncio.to_thread(go)
 

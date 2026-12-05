@@ -16,6 +16,17 @@ server releases).
   `--require-hashes` by `adapters/run_tests.py`).
 
 ### Added
+- `oliviadb-dli`: `System.register_olvhash1(module="*")`, OliviaDB's own randomizing module for
+  HDAM and PHDAM databases whose `RMNAME=` module is not registered (the library refuses them
+  otherwise, from C ABI 15).
+- Agent state read whole through the server's cursors (spec `server-limits.md` 9): `iter_state_list`,
+  `iter_state_namespaces`, `iter_state_search` follow each page's `next`; `state_list_page`,
+  `state_namespaces_page`, `state_search_page` return one page with it; `state_namespaces` and
+  `state_search` take `after`. Every adapter that lists or searches (llamaindex, langgraph,
+  crewai, google-adk, agent-framework, openai-agents) reads through them: those that asked for
+  100 000 namespaces or items at once (refused with 422 by servers with the page limits) or for
+  more than 1000 hits (a LangGraph search, a CrewAI search, an OpenAI Agents session's latest
+  items) now read any number.
 - `NativeClient.keepalive(seconds)` and `closed`: a quiet connection sends PING every 60 s
   (`oliviadb.native.KEEPALIVE`), as spec `native-protocol.md` section 3 asks of clients, so
   that the server's `idle_timeout` (300 s by default) does not close a shared connection.

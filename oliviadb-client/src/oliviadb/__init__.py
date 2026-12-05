@@ -57,6 +57,31 @@ class Event:
         return f"Event(id={self.id!r}, data={self.data!r})"
 
 
+def _follow(fetch: Any, field: str, page: int) -> Iterator[Any]:
+    """The items of every page, passing each page's ``next`` to ``fetch`` for the following one.
+    A full page without ``next`` comes from a server that does not page with cursors: refused,
+    since the rest could not be read."""
+    after: str | None = None
+    while True:
+        r = fetch(after)
+        items = r[field]
+        yield from items
+        if "next" not in r:
+            if len(items) < page:
+                return
+            raise OliviaDbError(
+                0,
+                {
+                    "type": "unsupported",
+                    "detail": "the server answered a full page without next: "
+                    "it does not page with cursors (spec server-limits.md 9)",
+                },
+            )
+        if r["next"] is None:
+            return
+        after = str(r["next"])
+
+
 def _clean(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v is not None}
 
@@ -364,13 +389,26 @@ class OliviaDbClient:
     def state_list(
         self, namespace: list[str], after: str | None = None, limit: int = 100, reverse: bool = False
     ) -> list[dict[str, Any]]:
-        return cast(
-            "list[dict[str, Any]]",
-            self._post(
-                "/v1/state/list",
-                {"namespace": list(namespace), "after": after, "limit": limit, "reverse": reverse or None},
-            )["items"],
+        """One page of a namespace's documents in key order (``reverse``: newest keys first).
+        ``after`` is the ``next`` of the previous page (:meth:`state_list_page`) or a key.
+        To read a whole namespace use :meth:`iter_state_list`."""
+        return cast("list[dict[str, Any]]", self.state_list_page(namespace, after, limit, reverse)["items"])
+
+    def state_list_page(
+        self, namespace: list[str], after: str | None = None, limit: int = 100, reverse: bool = False
+    ) -> dict[str, Any]:
+        """``{"items": [...], "next": cursor | None}``: pass ``next`` as ``after`` for the next page."""
+        return self._post(
+            "/v1/state/list",
+            {"namespace": list(namespace), "after": after, "limit": limit, "reverse": reverse or None},
         )
+
+    def iter_state_list(
+        self, namespace: list[str], reverse: bool = False, page: int = 1000
+    ) -> Iterator[dict[str, Any]]:
+        """Every document of a namespace, ``page`` at a time (1 to 1000), following the server's
+        cursors: each document that stays in place while others write is yielded once."""
+        yield from _follow(lambda after: self.state_list_page(namespace, after, page, reverse), "items", page)
 
     def state_namespaces(
         self,
@@ -379,12 +417,46 @@ class OliviaDbClient:
         max_depth: int | None = None,
         limit: int = 100,
         offset: int = 0,
+        after: str | None = None,
     ) -> list[list[str]]:
-        r = self._post(
-            "/v1/state/namespaces",
-            {"prefix": prefix, "suffix": suffix, "max_depth": max_depth, "limit": limit, "offset": offset},
-        )
+        """One page of namespaces (``offset`` at most 10,000; deeper with ``after``, the ``next`` of
+        :meth:`state_namespaces_page`). To read them all use :meth:`iter_state_namespaces`."""
+        r = self.state_namespaces_page(prefix, suffix, max_depth, limit, offset, after)
         return cast("list[list[str]]", r["namespaces"])
+
+    def state_namespaces_page(
+        self,
+        prefix: list[str] | None = None,
+        suffix: list[str] | None = None,
+        max_depth: int | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """``{"namespaces": [...], "next": cursor | None}``."""
+        return self._post(
+            "/v1/state/namespaces",
+            {
+                "prefix": prefix,
+                "suffix": suffix,
+                "max_depth": max_depth,
+                "limit": limit,
+                "offset": offset or None,
+                "after": after,
+            },
+        )
+
+    def iter_state_namespaces(
+        self,
+        prefix: list[str] | None = None,
+        suffix: list[str] | None = None,
+        max_depth: int | None = None,
+        page: int = 1000,
+    ) -> Iterator[list[str]]:
+        """Every namespace under ``prefix`` (sorted), following the server's cursors."""
+        yield from _follow(
+            lambda after: self.state_namespaces_page(prefix, suffix, max_depth, page, 0, after), "namespaces", page
+        )
 
     def state_search(
         self,
@@ -395,9 +467,26 @@ class OliviaDbClient:
         limit: int = 10,
         offset: int = 0,
         semantic: bool | None = None,
+        after: str | None = None,
     ) -> list[dict[str, Any]]:
-        """semantic=True ranks a text query by the server embedder's cosine only."""
-        r = self._post(
+        """semantic=True ranks a text query by the server embedder's cosine only. One page;
+        all hits: :meth:`iter_state_search`."""
+        r = self.state_search_page(namespace_prefix, query, vector, filter, limit, offset, semantic, after)
+        return cast("list[dict[str, Any]]", r["items"])
+
+    def state_search_page(
+        self,
+        namespace_prefix: list[str],
+        query: str | None = None,
+        vector: list[float] | None = None,
+        filter: dict[str, Any] | None = None,
+        limit: int = 10,
+        offset: int = 0,
+        semantic: bool | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """``{"items": [...], "next": cursor | None}``."""
+        return self._post(
             "/v1/state/search",
             {
                 "namespace_prefix": list(namespace_prefix),
@@ -405,11 +494,27 @@ class OliviaDbClient:
                 "vector": vector,
                 "filter": filter,
                 "limit": limit,
-                "offset": offset,
+                "offset": offset or None,
                 "semantic": semantic,
+                "after": after,
             },
         )
-        return cast("list[dict[str, Any]]", r["items"])
+
+    def iter_state_search(
+        self,
+        namespace_prefix: list[str],
+        query: str | None = None,
+        vector: list[float] | None = None,
+        filter: dict[str, Any] | None = None,
+        semantic: bool | None = None,
+        page: int = 1000,
+    ) -> Iterator[dict[str, Any]]:
+        """Every hit of a search, in its order, following the server's cursors."""
+        yield from _follow(
+            lambda after: self.state_search_page(namespace_prefix, query, vector, filter, page, 0, semantic, after),
+            "items",
+            page,
+        )
 
     # ---- watches -----------------------------------------------------------------
 

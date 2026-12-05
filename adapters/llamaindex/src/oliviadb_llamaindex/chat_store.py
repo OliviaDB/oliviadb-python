@@ -33,13 +33,7 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return [*self._root, key]
 
     def _all(self, key: str) -> list[dict]:
-        out, after = [], None
-        while True:
-            page = self._c.state_list(self._ns(key), after=after, limit=500)
-            out.extend(page)
-            if len(page) < 500:
-                return out
-            after = page[-1]["key"]
+        return list(self._c.iter_state_list(self._ns(key)))
 
     @staticmethod
     def _msg(i: dict) -> ChatMessage:
@@ -129,6 +123,4 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return await asyncio.to_thread(go)
 
     async def get_keys(self) -> list[str]:
-        return await asyncio.to_thread(
-            lambda: [n[-1] for n in self._c.state_namespaces(prefix=self._root, limit=100000)]
-        )
+        return await asyncio.to_thread(lambda: [n[-1] for n in self._c.iter_state_namespaces(prefix=self._root)])

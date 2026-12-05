@@ -13,6 +13,7 @@ order, so a session survives processes and is shared by every worker that can re
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Sequence
 from typing import Any
 
@@ -42,17 +43,12 @@ class OliviaDBSession(SessionABC):
     def _get(self, limit: int | None) -> list[Any]:
         n = resolve_session_limit(limit, self.session_settings)
         if n is None:
-            out: list[Any] = []
-            after = None
-            while True:
-                page = self.c.state_list(self.ns, after=after, limit=500)
-                out.extend(i["value"] for i in page)
-                if len(page) < 500:
-                    return out
-                after = page[-1]["key"]
+            return [i["value"] for i in self.c.iter_state_list(self.ns)]
         if n <= 0:
             return []
-        return [i["value"] for i in reversed(self.c.state_list(self.ns, limit=n, reverse=True))]
+        # The newest n, read newest first in pages of at most 1000, then put back in order.
+        newest = itertools.islice(self.c.iter_state_list(self.ns, reverse=True, page=min(n, 1000)), n)
+        return [i["value"] for i in reversed(list(newest))]
 
     async def get_items(self, limit: int | None = None) -> list[Any]:
         return await asyncio.to_thread(self._get, limit)

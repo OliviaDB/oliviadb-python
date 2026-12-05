@@ -17,7 +17,10 @@
 #                               target directory, default $OLIVIADB_CORE/target)
 
 oliviadb_sha256() { printf %s "$1" | (sha256sum 2>/dev/null || shasum -a 256) | cut -d' ' -f1; }
-oliviadb_free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+# A port below the system's ephemeral range, free on 127.0.0.1 and ::1: an ephemeral one could
+# be handed to a client's own socket on [::1] (clients given localhost try it first), which
+# then connects to itself (tools/free_port.py).
+oliviadb_free_port() { python3 tools/free_port.py; }
 
 oliviadb_wait() { # url, curl options...
   _u=$1; shift

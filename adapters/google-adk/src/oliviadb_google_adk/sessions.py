@@ -86,14 +86,7 @@ class OliviaDBSessionService(BaseSessionService):
         return self._merge(s)
 
     def _events(self, app: str, user: str, sid: str) -> list[Event]:
-        out: list[Event] = []
-        after = None
-        while True:
-            page = self.c.state_list(self._p(app, "events", user, sid), after=after, limit=500)
-            out.extend(Event.model_validate(i["value"]) for i in page)
-            if len(page) < 500:
-                return out
-            after = page[-1]["key"]
+        return [Event.model_validate(i["value"]) for i in self.c.iter_state_list(self._p(app, "events", user, sid))]
 
     def _get(self, app: str, user: str, sid: str, config: GetSessionConfig | None) -> Session | None:
         sid = sid.strip() if sid else sid
@@ -118,29 +111,23 @@ class OliviaDBSessionService(BaseSessionService):
 
     def _list(self, app: str, user: str | None) -> ListSessionsResponse:
         if user is None:
-            users = sorted({n[-1] for n in self.c.state_namespaces(prefix=self._p(app, "sessions"), limit=100000)})
+            users = sorted({n[-1] for n in self.c.iter_state_namespaces(prefix=self._p(app, "sessions"))})
         else:
             users = [user]
         out = []
         for u in users:
-            after = None
-            while True:
-                page = self.c.state_list(self._p(app, "sessions", u), after=after, limit=500)
-                for i in page:
-                    out.append(
-                        self._merge(
-                            Session(
-                                app_name=app,
-                                user_id=u,
-                                id=i["key"],
-                                state=dict(i["value"]["state"]),
-                                last_update_time=i["value"]["last_update_time"],
-                            )
+            for i in self.c.iter_state_list(self._p(app, "sessions", u)):
+                out.append(
+                    self._merge(
+                        Session(
+                            app_name=app,
+                            user_id=u,
+                            id=i["key"],
+                            state=dict(i["value"]["state"]),
+                            last_update_time=i["value"]["last_update_time"],
                         )
                     )
-                if len(page) < 500:
-                    break
-                after = page[-1]["key"]
+                )
         out.sort(key=lambda s: (s.last_update_time, s.user_id, s.id))
         return ListSessionsResponse(sessions=out)
 

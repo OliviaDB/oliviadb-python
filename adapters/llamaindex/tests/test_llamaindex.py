@@ -54,6 +54,24 @@ class ChatStore(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_more_than_a_page_of_keys_and_messages(self):
+        # More than one page of the server (at most 1000 a page, spec server-limits.md 9): every
+        # key and message comes back once, through the server's cursors.
+        from oliviadb_llamaindex import OliviaDBChatStore
+
+        s = OliviaDBChatStore(client(), root=("li-many", uuid.uuid4().hex))
+        n = 2500
+
+        async def go():
+            await s.add_messages("big", [msg("user", f"m{i}") for i in range(n)])
+            for i in range(1, 1100):
+                await s.add_message(f"k{i:04}", msg("user", "x"))
+            got = await s.get_messages("big")
+            self.assertEqual([m.content for m in got], [f"m{i}" for i in range(n)])
+            self.assertEqual(sorted(await s.get_keys()), sorted(["big", *(f"k{i:04}" for i in range(1, 1100))]))
+
+        asyncio.run(go())
+
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class MemoryWithOliviaDB(unittest.TestCase):

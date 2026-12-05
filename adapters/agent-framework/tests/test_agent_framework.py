@@ -56,6 +56,20 @@ class Providers(unittest.TestCase):
         self.assertTrue(r2.startswith("3 messages"), r2)  # the earlier exchange came from OliviaDB
         self.assertIn("LX-200", r2)  # and long-term memory recalled it into the instructions
 
+    def test_history_of_more_than_a_page(self):
+        # More messages than a page of the server holds (1000, spec server-limits.md 9).
+        from agent_framework import Message
+        from oliviadb_agent_framework import OliviaDBHistoryProvider
+
+        p = OliviaDBHistoryProvider(client(), root=("maf-many", uuid.uuid4().hex))
+
+        async def go():
+            await p.save_messages("s1", [Message("user", [f"m{i}"]) for i in range(2500)])
+            return await p.get_messages("s1")
+
+        got = asyncio.run(go())
+        self.assertEqual([m.text for m in got], [f"m{i}" for i in range(2500)])
+
 
 if __name__ == "__main__":
     unittest.main()

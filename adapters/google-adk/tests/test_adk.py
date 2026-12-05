@@ -104,6 +104,18 @@ class Sessions(unittest.TestCase):
 
         run(go())
 
+    def test_sessions_of_more_than_a_page_of_users(self):
+        # More users than a page of the server holds (1000, spec server-limits.md 9).
+        users = [f"u{i:04}" for i in range(1050)]
+
+        async def go():
+            for u in users:
+                await self.svc.create_session(app_name="many", user_id=u, session_id="s")
+            listed = (await self.svc.list_sessions(app_name="many")).sessions
+            self.assertEqual(sorted(s.user_id for s in listed), users)
+
+        run(go())
+
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class Memory(unittest.TestCase):
@@ -142,6 +154,33 @@ class Memory(unittest.TestCase):
             await m.add_session_to_memory(s)  # a deleted memory does not come back
             r = await m.search_memory(app_name="app", user_id="u1", query="peanut allergy")
             self.assertTrue(all(x.id != "e1" for x in r.memories))
+
+        run(go())
+
+    def test_delete_reaches_more_than_a_page_of_sessions(self):
+        # A memory remembered from 1050 sessions (as many namespaces, more than a page of the
+        # server holds) is deleted from all of them.
+        from google.adk.events.event import Event
+        from google.adk.sessions.session import Session
+        from google.genai import types
+        from oliviadb_google_adk import OliviaDBMemoryService
+
+        m = OliviaDBMemoryService(client(), root=("adk-many", uuid.uuid4().hex))
+
+        async def go():
+            for i in range(1050):
+                e = Event(
+                    id="e1",
+                    author="user",
+                    timestamp=1700000000.0 + i,
+                    content=types.Content(role="user", parts=[types.Part(text="I am allergic to peanuts")]),
+                )
+                await m.add_session_to_memory(Session(app_name="app", user_id="u1", id=f"s{i:04}", events=[e]))
+            r = await m.search_memory(app_name="app", user_id="u1", query="peanut allergy")
+            self.assertTrue(any(x.id == "e1" for x in r.memories))
+            await m.delete_memory(app_name="app", user_id="u1", memory_id="e1")
+            r = await m.search_memory(app_name="app", user_id="u1", query="peanut allergy")
+            self.assertEqual([x.id for x in r.memories], [])
 
         run(go())
 

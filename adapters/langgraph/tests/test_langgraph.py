@@ -83,6 +83,32 @@ class Store(unittest.TestCase):
 
         self.assertEqual(asyncio.run(go()).value, {"v": 2})
 
+    def test_more_than_a_page(self):
+        # 2,500 namespaces and items: more than a page of the server (1000, spec
+        # server-limits.md 9); listings and searches past it follow the server's cursors.
+        n = 2500
+        for i in range(n):
+            self.s.put(("many", f"n{i:04}"), "k", {"kind": "many", "i": i}, index=False)
+        self.assertEqual(
+            self.s.list_namespaces(prefix=("many",), limit=n + 10), [("many", f"n{i:04}") for i in range(n)]
+        )
+        hits = self.s.search(("many",), filter={"kind": "many"}, limit=n)
+        self.assertEqual(sorted(h.value["i"] for h in hits), list(range(n)))
+        tail = self.s.search(("many",), filter={"kind": "many"}, limit=1000, offset=2000)
+        self.assertEqual(len(tail), 500)
+        self.assertFalse({h.value["i"] for h in tail} & {h.value["i"] for h in hits[:2000]})
+
+    def test_checkpoints_of_more_than_a_page_of_threads(self):
+        from langgraph.checkpoint.base import empty_checkpoint
+        from oliviadb_langgraph import OliviaDBSaver
+
+        saver = OliviaDBSaver(client(), root=("lg-many", uuid.uuid4().hex))
+        threads = [f"t{i:04}" for i in range(1100)]
+        for t in threads:
+            saver.put({"configurable": {"thread_id": t, "checkpoint_ns": ""}}, empty_checkpoint(), {}, {})
+        listed = [c.config["configurable"]["thread_id"] for c in saver.list(None)]
+        self.assertEqual(sorted(listed), threads)
+
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class ExampleAgent(unittest.TestCase):

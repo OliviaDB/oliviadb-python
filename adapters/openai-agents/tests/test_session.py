@@ -56,6 +56,17 @@ class SessionProtocol(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_more_than_a_page_of_items(self):
+        # More items than a page of the server holds (1000, spec server-limits.md 9).
+        async def go():
+            s = session()
+            items = [{"role": "user", "content": f"m{i}"} for i in range(2500)]
+            await s.add_items(items)
+            self.assertEqual(await s.get_items(), items)
+            self.assertEqual(await s.get_items(limit=1200), items[-1200:])
+
+        asyncio.run(go())
+
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class ExampleAgent(unittest.TestCase):

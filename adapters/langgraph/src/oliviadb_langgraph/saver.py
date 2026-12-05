@@ -76,13 +76,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         return [(w["task_id"], w["channel"], self._load(w["v"])) for w in ws]
 
     def _all(self, namespace: list[str], reverse: bool = False) -> list[dict]:
-        out, after = [], None
-        while True:
-            page = self.c.state_list(namespace, after=after, limit=500, reverse=reverse)
-            out.extend(page)
-            if len(page) < 500:
-                return out
-            after = page[-1]["key"]
+        return list(self.c.iter_state_list(namespace, reverse=reverse))
 
     def _tuple(self, thread: str, ns: str, item: dict, config: RunnableConfig | None = None) -> CheckpointTuple:
         v = item["value"]
@@ -125,14 +119,14 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
             threads = sorted(
                 {
                     n[len(self.root) + 1]
-                    for n in self.c.state_namespaces(prefix=self._p("ckpt"), max_depth=len(self.root) + 2, limit=100000)
+                    for n in self.c.iter_state_namespaces(prefix=self._p("ckpt"), max_depth=len(self.root) + 2)
                 }
             )
         want_ns = config["configurable"].get("checkpoint_ns") if config else None
         want_id = get_checkpoint_id(config) if config else None
         before_id = get_checkpoint_id(before) if before else None
         for thread in threads:
-            spaces = [n[-1] for n in self.c.state_namespaces(prefix=self._p("ckpt", thread), limit=100000)]
+            spaces = [n[-1] for n in self.c.iter_state_namespaces(prefix=self._p("ckpt", thread))]
             for enc in spaces:
                 ns = _unns(enc)
                 if want_ns is not None and ns != want_ns:

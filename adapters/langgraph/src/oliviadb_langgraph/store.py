@@ -9,6 +9,7 @@ minutes, filters and ranked search done by OliviaDB (BM25 and the server's embed
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 
@@ -79,9 +80,14 @@ class OliviaDBStore(BaseStore):
                     self.c.state_put(self._path(op.namespace), op.key, dict(op.value), ttl_ms=ttl, index=index)
                 out.append(None)
             elif isinstance(op, SearchOp):
-                items = self.c.state_search(
-                    self._path(op.namespace_prefix), query=op.query, filter=op.filter, limit=op.limit, offset=op.offset
+                # Pages followed by the server's cursors: any offset and limit, read as far as needed.
+                hits = self.c.iter_state_search(
+                    self._path(op.namespace_prefix),
+                    query=op.query,
+                    filter=op.filter,
+                    page=max(1, min(1000, op.offset + op.limit)),
                 )
+                items = list(itertools.islice(hits, op.offset, op.offset + op.limit))
                 out.append(
                     [
                         SearchItem(
@@ -96,7 +102,7 @@ class OliviaDBStore(BaseStore):
                     ]
                 )
             elif isinstance(op, ListNamespacesOp):
-                all_ns = [self._rel(n) for n in self.c.state_namespaces(prefix=self.root, limit=1_000_000)]
+                all_ns = [self._rel(n) for n in self.c.iter_state_namespaces(prefix=self.root)]
                 res = []
                 seen = set()
                 for ns in all_ns:
