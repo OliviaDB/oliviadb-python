@@ -41,6 +41,23 @@ module's name instead of `*`) chooses OliviaDB's own module, `OLVHASH1`: the dat
 an unqualified `GN` visits the roots in another order than IMS. Needs C ABI 15; in client mode
 the server's `randomizers` setting decides.
 
+## Call-site layouts
+
+A host that compiled a program knows the record layout of the I/O area at each call (the
+copybook of `CALL 'CBLTDLI' USING ... IO-AREA`). It gives that layout, with the copybook's text,
+before the call:
+
+```python
+n = prog.call_layout(1, layout_json)  # PCB 1; JSON of spec schema.md 4.1 with "source": {"kind", "name", "text"}
+prog.call(1, "ISRT", io, [b"CUST     "])  # the insert records layout n with the stored segment
+```
+
+The database's layout registry keeps the layout (the same layout keeps its number) and its text;
+the next call's inserts and replacements record it. `variant=` names the REDEFINES variant
+(1-based; -1, the default, for none). It works the same in client mode, where the server
+registers it. Needs C ABI 16. Without it, a write records the program's layout binding or the
+segment's default layout.
+
 ## Licence
 
 The Python code is Apache-2.0. The wheels for Linux (x86_64, aarch64) and macOS (arm64, x86_64)

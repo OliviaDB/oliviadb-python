@@ -38,7 +38,7 @@ rm -rf "$_wheels"
 # The installed wheel's copy of the library (OLIVIADB_DLI_LIB unset), required to run.
 _py=$(cd "$VENVS/dli/bin" && pwd)/python
 (cd oliviadb-dli/tests && env -u OLIVIADB_DLI_LIB OLIVIADB_REQUIRE_DLI=1 OLIVIADB_REQUIRE_BUNDLED=1 \
-  "$_py" -m unittest -v test_basic test_randomizer)
+  "$_py" -m unittest -v test_basic test_randomizer test_call_layout)
 step adapters
 python3 adapters/run_tests.py --venvs "$VENVS"
 step "adapter types"

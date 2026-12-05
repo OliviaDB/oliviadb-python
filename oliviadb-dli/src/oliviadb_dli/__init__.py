@@ -214,6 +214,17 @@ class Library:
         if self._olvhash1:
             self._dll.oliviadb_register_olvhash1.restype = ctypes.c_int
             self._dll.oliviadb_register_olvhash1.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        # C ABI 16 (a call site's layout): absent from older libraries.
+        self._call_layout = hasattr(self._dll, "oliviadb_call_layout")
+        if self._call_layout:
+            self._dll.oliviadb_call_layout.restype = ctypes.c_int64
+            self._dll.oliviadb_call_layout.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_int32,
+            ]
         v = self.abi_version()
         if v < MIN_ABI_VERSION:
             raise LoadError(f"{path} has C ABI version {v}; this package needs {MIN_ABI_VERSION} or later")
@@ -485,6 +496,27 @@ class Program:
         if rc == -5:
             raise LostError(str(self._system._lib._error("call")))
         return Status._of(rc)
+
+    def call_layout(self, pcb: int, layout: str, variant: int = -1) -> int:
+        """A call site's layout (C ABI 16, ``oliviadb_call_layout``; spec ``dli-programs.md`` 3.5):
+        the layout of the I/O area of this program's next call through database PCB pcb (1: the
+        PSB's first), as JSON of spec ``schema.md`` 4.1 with its ``source`` (``kind``, ``name``,
+        and ``text``: the copybook the I/O area was compiled from); variant the REDEFINES variant
+        the writes record (1-based, -1: none). The layout is registered in the PCB's database (the
+        same layout keeps its number) and the next call's writes of its segment record it, in
+        process and through a DL/I server alike. Returns the layout's local number."""
+        lib = self._system._lib
+        if not lib._call_layout:
+            raise LoadError(f"{lib.path} has C ABI version {lib.abi_version()}; call_layout needs 16")
+        if "\0" in layout:
+            raise ArgumentError("the layout contains a NUL character")
+        b = layout.encode()
+        n = int(self._dll.oliviadb_call_layout(self._handle(), pcb, b, len(b), variant))
+        if n == -5:
+            raise LostError(str(lib._error("call layout")))
+        if n < 0:
+            raise lib._error("call layout")
+        return n
 
     def abend_code(self) -> str:
         c = self._dll.oliviadb_abend_code(self._handle())
