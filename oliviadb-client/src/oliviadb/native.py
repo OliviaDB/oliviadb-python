@@ -1029,7 +1029,7 @@ class NativeClient:
         self._streams = link.streams
         self._layouts = link.layouts
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.2.0")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.2.1")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
