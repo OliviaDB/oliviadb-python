@@ -8,45 +8,58 @@ server releases).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+### Added
+- Agent state read whole through the server's cursors (spec `server-limits.md` 9):
+  `iter_state_list`, `iter_state_namespaces`, `iter_state_search` follow each page's `next`;
+  `state_list_page`, `state_namespaces_page`, `state_search_page` return one page with it;
+  `state_namespaces` and `state_search` take `after`. Every adapter that lists or searches
+  (llamaindex, langgraph, crewai, google-adk, agent-framework, openai-agents) reads through
+  them: those that asked for 100 000 namespaces or items at once (refused with 422 by servers
+  with the page limits) or for more than 1000 hits (a LangGraph search, a CrewAI search, an
+  OpenAI Agents session's latest items) now read any number.
+- `oliviadb-dli`: `Program.call_layout(pcb, layout, variant=-1)`, a call site's layout with
+  its source text (C ABI 16, `oliviadb_call_layout`), in process and through a DL/I server.
+- `oliviadb-dli`: `System.register_olvhash1(module="*")`, OliviaDB's own randomizing module for
+  HDAM and PHDAM databases whose `RMNAME=` module is not registered (the library refuses them
+  otherwise, from C ABI 15).
+- `NativeClient.keepalive(seconds)` and `closed`: a quiet connection sends PING every 60 s
+  (`oliviadb.native.KEEPALIVE`), as spec `native-protocol.md` section 3 asks of clients, so
+  that the server's `idle_timeout` (300 s by default) does not close a shared connection.
+- Threads and lifecycle of every object (`OliviaDbClient`, `NativeClient`, `Db` and its
+  `Txn`, `Changes`, `oliviadb_dli` `System` and `Program`), in the README and the docstrings.
+
+### Changed
+- The adapters require `oliviadb>=0.2.0` (they read through the cursors).
+- `oliviadb-google-adk` and `oliviadb-openai-agents` are published on PyPI (their trusted
+  publishers are registered); their READMEs say `pip install` again.
+- This release works with OliviaDB server and native library 0.2.0 (C ABI 16); `call_layout`
+  needs C ABI 16 and `register_olvhash1` 15, and an older library is refused with an error
+  naming the version.
+
 ### Fixed
+- A `NativeClient` nobody held any more stayed connected (its reader thread held it): it is now
+  closed when it is garbage-collected.
+- A request whose frame could not be sent left its stream registered on the connection.
+- `close()` told requests in flight "the server closed the connection"; they now say "closed
+  by the client".
 - `oliviadb-agent-framework`: requires opentelemetry-api below 1.46 (agent-framework-core
   1.26, its newest release, calls `get_logger` in the form 1.46 dropped, so importing
   `agent_framework` failed with a TypeError) and Python 3.11 or later (as agent-framework-core
   does); its tests run on hashed pins (`requirements-test.txt`, installed with
   `--require-hashes` by `adapters/run_tests.py`).
 
-### Added
-- `oliviadb-dli`: `Program.call_layout(pcb, layout, variant=-1)`, a call site's layout with
-  its source text (C ABI 16, `oliviadb_call_layout`), in process and through a DL/I server.
-- `oliviadb-dli`: `System.register_olvhash1(module="*")`, OliviaDB's own randomizing module for
-  HDAM and PHDAM databases whose `RMNAME=` module is not registered (the library refuses them
-  otherwise, from C ABI 15).
-- Agent state read whole through the server's cursors (spec `server-limits.md` 9): `iter_state_list`,
-  `iter_state_namespaces`, `iter_state_search` follow each page's `next`; `state_list_page`,
-  `state_namespaces_page`, `state_search_page` return one page with it; `state_namespaces` and
-  `state_search` take `after`. Every adapter that lists or searches (llamaindex, langgraph,
-  crewai, google-adk, agent-framework, openai-agents) reads through them: those that asked for
-  100 000 namespaces or items at once (refused with 422 by servers with the page limits) or for
-  more than 1000 hits (a LangGraph search, a CrewAI search, an OpenAI Agents session's latest
-  items) now read any number.
-- `NativeClient.keepalive(seconds)` and `closed`: a quiet connection sends PING every 60 s
-  (`oliviadb.native.KEEPALIVE`), as spec `native-protocol.md` section 3 asks of clients, so
-  that the server's `idle_timeout` (300 s by default) does not close a shared connection.
-- Threads and lifecycle of every object, in the README and the docstrings; tests that run
-  transactions and reads from many threads on one `NativeClient`, one `OliviaDbClient` and a
-  `Db` over each.
-
-### Fixed
-- A `NativeClient` nobody held any more stayed connected (its reader thread held it): it is now
-  closed when it is garbage-collected.
-- A request whose frame could not be sent left its stream registered on the connection.
-- Tests: a transaction over two records (two shelves, all or none) through the native
-  client's `txn`, which the typed `Db.txn` sends, against a live server whose test profile now
-  says `txn scope cross max 4 records` (spec `schema.md` 6.2); the runtime needed no change.
-
-### Changed
-- `oliviadb-google-adk` and `oliviadb-openai-agents` are published on PyPI (their trusted
-  publishers are registered); their READMEs say `pip install` again.
+### Security
+- TLS: the client's context verifies as `ssl.create_default_context` does and sets a minimum
+  of TLS 1.2 whatever the platform allows (CodeQL `py/insecure-protocol`).
+- Native client: the DESCRIBE and ROWS decoders are fuzzed with Hypothesis (a nightly
+  workflow). Found and fixed: a date outside `datetime`'s years raised `OverflowError` (dates
+  are now computed with the civil-from-days algorithm), a node deeper than its parent allows
+  raised `IndexError`, overlapping fixed strings were read from the wrong end; each is now a
+  protocol error or a correctly formatted date.
+- The build tools' requirements are pinned by hash and installed with `--require-hashes`;
+  `SECURITY.md` names the private reporting link, response times and supported versions.
 
 ## [0.1.3] - 2026-12-04
 

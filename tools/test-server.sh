@@ -78,9 +78,11 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
   chmod -R a+rX "$OLIVIADB_TEST_DIR/tls" "$OLIVIADB_TEST_DIR/in"
   _port=$(oliviadb_free_port)
   _nport=$(oliviadb_free_port)
-  export OLIVIADB_API_KEY=contract-key OLIVIADB_ADMIN_KEY=contract-key
+  # The application key has no admin profile in the image (docs/docker.md of the core): the
+  # operator routes (subject export and erase) take a second key, given in OLIVIADB_ADMIN_KEY.
+  export OLIVIADB_API_KEY=contract-key OLIVIADB_ADMIN_KEY=contract-admin-key
   OLIVIADB_TEST_CONTAINER=$(docker run -d -p "127.0.0.1:$_port:8443" -p "127.0.0.1:$_nport:7655" \
-    -e OLIVIADB_API_KEY=contract-key -e OLIVIADB_TENANT=acme -e OLIVIADB_PRINCIPAL=sdk-agent \
+    -e OLIVIADB_API_KEY=contract-key -e OLIVIADB_ADMIN_KEY=contract-admin-key -e OLIVIADB_TENANT=acme -e OLIVIADB_PRINCIPAL=sdk-agent \
     -e OLIVIADB_DEMO_CUSTOMERS=10 -e OLIVIADB_DEMO_DAYS=2 \
     -e OLIVIADB_SCHEMA=in/sdk.olv -e OLIVIADB_NATIVE=1 \
     -e OLIVIADB_DLI_STORE=dli-store -e OLIVIADB_DLI_LIBRARY=in/dli -e OLIVIADB_DLI_PROGRAMS=LOADPSB,READPSB \

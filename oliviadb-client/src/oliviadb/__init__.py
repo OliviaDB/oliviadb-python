@@ -31,7 +31,7 @@ from typing import Any, Literal, cast, overload
 from ._tls import client_context
 
 __all__ = ["Event", "OliviaDbClient", "OliviaDbError"]
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 
 class OliviaDbError(Exception):

@@ -15,6 +15,7 @@ concurrency:
   cancel-in-progress: true
 env:
   OLIVIADB_IMAGE: ${{ vars.OLIVIADB_IMAGE || 'ghcr.io/oliviadb/oliviadb:main' }}
+  OLIVIADB_NATIVE_IMAGE: ${{ vars.OLIVIADB_NATIVE_IMAGE || 'ghcr.io/oliviadb/oliviadb:main-native' }}
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -36,10 +37,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # tools/dli-lib.sh takes liboliviadb_dli from the core's latest GitHub Release.
+      # liboliviadb_dli of the core's main, from its native image: main of this repository uses
+      # the C ABI of the core's main (15 and 16 here), which the latest GitHub Release can lag
+      # behind (tools/dli-lib.sh would take that one).
+      - name: DL/I library from the core's native image
+        run: |
+          id=$(docker create "$OLIVIADB_NATIVE_IMAGE" /none)
+          docker cp "$id:/oliviadb" "$RUNNER_TEMP/native"
+          docker rm "$id" >/dev/null
+          echo "OLIVIADB_DLI_LIB=$RUNNER_TEMP/native/lib/liboliviadb_dli.so" >> "$GITHUB_ENV"
       - run: ./check.sh
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   client:
     # The client (standard library only) on every supported Python, against the server.
