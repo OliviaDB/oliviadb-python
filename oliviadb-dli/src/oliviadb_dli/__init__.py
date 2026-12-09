@@ -16,8 +16,7 @@ with I/O areas and segment search arguments, as an IMS program does through its 
 
 The library is loaded from the file ``OLIVIADB_DLI_LIB`` names, else from the copy the wheel
 carries (``oliviadb_dli/lib/``), else through the system's library search path. The Python code
-is Apache-2.0; the library is AGPL-3.0-only or OliviaDB's commercial licence, so a wheel that
-carries it is ``Apache-2.0 AND (AGPL-3.0-only OR LicenseRef-OliviaDB-Commercial)``.
+and the library are both Apache-2.0.
 """
 
 from __future__ import annotations

@@ -28,7 +28,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.2.3
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.3.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
@@ -114,7 +114,7 @@ owner = db.lookup(Index.card_by_pan("5500000000000004"))  # Customer | None
 | Directory | What |
 |---|---|
 | `oliviadb-client/` | distribution `oliviadb`, `import oliviadb` (`oliviadb.OliviaDbClient`): memory (remember, recall, feedback), paths, agent state, native aggregates, change streams; a list of node URLs with failover to the primary |
-| `oliviadb-dli/` | distribution `oliviadb-dli`, `import oliviadb_dli`: DL/I calls on OliviaDB's DL/I library (schedule a PSB, GU/GN/ISRT/REPL/DLET with SSAs, PCB masks). Its wheels carry `liboliviadb_dli`, so a wheel is `Apache-2.0 AND (AGPL-3.0-only OR LicenseRef-OliviaDB-Commercial)` ([its README](oliviadb-dli/README.md)) |
+| `oliviadb-dli/` | distribution `oliviadb-dli`, `import oliviadb_dli`: DL/I calls on OliviaDB's DL/I library (schedule a PSB, GU/GN/ISRT/REPL/DLET with SSAs, PCB masks). Its wheels carry `liboliviadb_dli`; wheel and library are Apache-2.0 ([its README](oliviadb-dli/README.md)) |
 | `adapters/` | LangGraph, LlamaIndex, CrewAI, Google ADK, OpenAI Agents, Microsoft Agent Framework, a Mem0-compatible API; `bench/paths.py` compares the adapter paths with the direct API |
 | `docs/adapters.md` | what each adapter maps and how it was measured |
 
@@ -137,3 +137,9 @@ The DL/I binding's tests run on a wheel built here around `liboliviadb_dli` (`to
 
 Adapters get one virtual environment each under `.venvs` (`OLIVIADB_VENVS`), with their
 pinned framework versions; frameworks that need another Python are installed with `uv`.
+
+## Licence
+
+Apache-2.0 (`LICENSE`, `NOTICE`). The OliviaDB core is Apache-2.0 too; OliviaDB Enterprise is a
+separate commercial product. The Apache License does not give rights to the name or the logo
+"OliviaDB" (its section 6): see `TRADEMARKS.md` of the core repository.

@@ -60,12 +60,9 @@ segment's default layout.
 
 ## Licence
 
-The Python code is Apache-2.0. The wheels for Linux (x86_64, aarch64) and macOS (arm64, x86_64)
-also contain OliviaDB's DL/I library `liboliviadb_dli`, which is licensed under AGPL-3.0-only or
-OliviaDB's commercial licence. A wheel as a whole is therefore
-`Apache-2.0 AND (AGPL-3.0-only OR LicenseRef-OliviaDB-Commercial)`: using it is using the
-AGPL-licensed library, unless you have OliviaDB's commercial licence. The source distribution
-contains no library.
+The package is Apache-2.0 (`LICENSE`). The wheels for Linux (x86_64, aarch64) and macOS (arm64,
+x86_64) also contain OliviaDB's DL/I library `liboliviadb_dli`, built from the OliviaDB core,
+which is Apache-2.0 too (`NOTICE-native.md`). The source distribution contains no library.
 
 ## The library
 

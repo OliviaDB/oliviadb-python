@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-crewai"
-version = "0.2.3"
+version = "0.3.0"
 description = "CrewAI memory storage backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"

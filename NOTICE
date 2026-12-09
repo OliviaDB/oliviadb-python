@@ -1,4 +1,8 @@
-OliviaDB Python client
-Copyright 2026 The OliviaDB Authors.
+OliviaDB Python client - Copyright The OliviaDB Authors.
 
 Licensed under the Apache License, Version 2.0; see LICENSE.
+
+The wheels of oliviadb-dli also contain OliviaDB's DL/I native library, Apache-2.0 as well;
+see oliviadb-dli/NOTICE-native.md. Third-party packages (the agent frameworks the adapters
+connect to, OpenTelemetry) are not part of this repository; pip fetches them from PyPI, each
+under its own licence, and their notices are theirs.
