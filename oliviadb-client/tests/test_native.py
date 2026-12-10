@@ -6,6 +6,8 @@ read; the typed accessors read the values the fixture wrote."""
 
 import json
 import os
+import socket
+import struct
 import sys
 import threading
 import unittest
@@ -93,6 +95,78 @@ def http(method, path, body=None):
     )
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
+
+
+class AdminWireTest(unittest.TestCase):
+    def test_native_admin_routes(self):
+        def frame(op, stream, body):
+            return struct.pack(">IBBI", 6 + len(body), op, 0, stream) + body
+
+        sent = []
+        client, server = socket.socketpair()
+        server.settimeout(5)
+
+        def reply():
+            with server, server.makefile("rb") as r:
+
+                def read():
+                    size = struct.unpack(">I", r.read(4))[0]
+                    return r.read(size)
+
+                read()  # HELLO
+                read()  # AUTH
+                server.sendall(frame(2, 1, b"\x00\x01\x04test\x00\x10\x00\x00\x00"))
+                server.sendall(frame(4, 1, b"\x01t\x01p"))
+                for _ in range(8):
+                    f = read()
+                    sent.append(f[6:])
+                    stream = struct.unpack(">I", f[2:6])[0]
+                    server.sendall(frame(0x13, stream, b'\x00\xc8\x0b{"ok":true}'))
+
+        thread = threading.Thread(target=reply, daemon=True)
+        thread.start()
+        ident = "sha256:example"
+        with NativeClient(client, "token", "test") as n:
+            self.assertEqual(
+                [
+                    n.layout_get(ident),
+                    n.admin_layouts(),
+                    n.admin_layouts(ident),
+                    n.agg_erase_subject("Shelf", "S1"),
+                    n.agg_erase_subject("Shelf", "S1", "ae_state"),
+                    n.admin_report("stats"),
+                    n.admin_report("check"),
+                    n.memory_index_purge(),
+                ],
+                [(200, {"ok": True})] * 8,
+            )
+            with self.assertRaises(ValueError):
+                n.admin_report("typo")
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(sent), 8)
+        for payload, route, path, expected in zip(
+            sent,
+            [10, 11, 11, 12, 12, 13, 14, 15],
+            [ident, "", ident, "", "", "", "", ""],
+            [
+                None,
+                None,
+                None,
+                {"aggregate": "Shelf", "subject": "S1"},
+                # The request_state of a confirmed erasure (the first call only asks).
+                {"aggregate": "Shelf", "subject": "S1", "request_state": "ae_state"},
+                None,
+                None,
+                {},
+            ],
+            strict=True,
+        ):
+            self.assertEqual(payload[: 2 + len(path)], bytes([route, len(path)]) + path.encode())
+            params, size = payload[2 + len(path) : 4 + len(path)]
+            data = payload[4 + len(path) :]
+            self.assertEqual((params, size), (0, len(data)))
+            self.assertEqual(json.loads(data) if data else None, expected)
 
 
 class NativeTest(unittest.TestCase):

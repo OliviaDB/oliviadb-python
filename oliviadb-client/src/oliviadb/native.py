@@ -31,13 +31,15 @@ import ssl
 import struct
 import threading
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypeVar
 
-from . import OliviaDbError
+from . import OliviaDbError, UnavailableError, _outcome_unknown, _unavailable
 from ._tls import client_context
+
+_T = TypeVar("_T")
 
 _HEADER = 10
 _MORE = 0x02
@@ -890,10 +892,44 @@ def _problem(body: bytes) -> OliviaDbError:
     except ValueError as e:
         raise NativeProtocolError(str(e)) from None
     s = p.get("status") if isinstance(p, dict) else None
-    return OliviaDbError(s if isinstance(s, int) and s != 0 else st, p if isinstance(p, dict) else {})
+    return OliviaDbError.of(s if isinstance(s, int) and s != 0 else st, p if isinstance(p, dict) else {})
 
 
-_Received = tuple[int, int, bytes, Mapping[int, Desc]] | str
+class _Closed:
+    """The connection ended; ``sent``: the request had left (else it never did: nothing was applied)."""
+
+    __slots__ = ("sent", "why")
+
+    def __init__(self, why: str, sent: bool) -> None:
+        self.why = why
+        self.sent = sent
+
+
+_Received = tuple[int, int, bytes, Mapping[int, Desc]] | _Closed
+
+#: The default time a request waits for its answer, in seconds.
+REQUEST_TIMEOUT = 30.0
+
+
+def _lost(r: _Closed, mutating: bool) -> OliviaDbError:
+    """What a request fails with when its connection ended: a request that never left, or a read,
+    is ``UnavailableError`` (sending it again is safe); a write that was sent may have been
+    applied: ``OutcomeUnknownError``."""
+    if not r.sent:
+        return _unavailable(f"the connection is closed: {r.why}")
+    if mutating:
+        return _outcome_unknown(f"the connection ended: {r.why}")
+    return _unavailable(f"the connection ended: {r.why}")
+
+
+def _mutating(route: int, params: Mapping[str, str]) -> bool:
+    """Whether a request on this route can change data (and so may have been applied when no
+    answer came)."""
+    if route in (0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0D, 0x0E):
+        return False
+    if route == 0x08:
+        return params.get("method") != "GET"
+    return True
 
 
 _ALPN = "oliviadb/1"
@@ -969,7 +1005,7 @@ class _Link:
             why = self.closed
             qs = list(self.streams.values())
         for q in qs:
-            q.put(why)
+            q.put(_Closed(why, True))
         with contextlib.suppress(OSError):
             self.sock.shutdown(socket.SHUT_RDWR)
         self.wake.set()
@@ -1015,10 +1051,10 @@ class NativeClient:
     Lifecycle: ``close()`` (or ``with``) when the application stops; a client nobody holds any
     more is closed when it is garbage-collected. A quiet connection sends PING every 60 s
     (``keepalive``) so that the server's ``idle_timeout`` (300 s by default) does not close it.
-    A connection that ended (server restart, failover, network) is not reconnected: requests on
-    it raise ``OSError`` and ``closed`` is true; connect again (to the new primary after a
-    failover). A read can be sent again; for a write whose answer you did not get, read before
-    you write again. A ``Changes`` stream is read by one thread at a time."""
+    A connection that ended (server restart, failover, network) is not reconnected by this class:
+    requests on it raise ``UnavailableError`` and ``closed`` is true; ``ReconnectingNativeClient``
+    connects again by itself. A read can be sent again; for a write whose answer you did not get,
+    read before you write again. A ``Changes`` stream is read by one thread at a time."""
 
     def __init__(self, sock: socket.socket, scheme: str, credential: str) -> None:
         link = _Link(sock)
@@ -1029,7 +1065,7 @@ class NativeClient:
         self._streams = link.streams
         self._layouts = link.layouts
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.3.0")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.4.0")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
@@ -1124,7 +1160,7 @@ class NativeClient:
             self._streams[s] = q
             closed = self._link.closed
         if closed is not None:
-            q.put(closed)
+            q.put(_Closed(closed, False))
             return s, q
         b = bytes([route]) + _lp(path.encode()) + _varint(len(params))
         for k in sorted(params):
@@ -1133,24 +1169,48 @@ class NativeClient:
         try:
             with self._wlock:
                 self._sock.sendall(_frame(_REQUEST, s, b))
-        except OSError:
+        except OSError as e:
             self._done(s)
-            raise
+            # Part of the frame may have reached the server.
+            if _mutating(route, params):
+                raise _outcome_unknown(f"the request could not be sent: {e}") from e
+            raise _unavailable(f"the request could not be sent: {e}") from e
         return s, q
 
     def _done(self, s: int) -> None:
         with self._slock:
             self._streams.pop(s, None)
 
+    #: How long a request waits for its answer (``None``: without a limit); see ``timeout``.
+    _timeout: float | None = REQUEST_TIMEOUT
+
+    def timeout(self, seconds: float | None) -> NativeClient:
+        """How long a request waits for its answer (``REQUEST_TIMEOUT``, 30 s, by default; ``None``
+        or 0: without a limit). When it passes the request is cancelled on the server as far as
+        that is possible and raises ``OutcomeUnknownError`` for a request that can change data (it
+        may have been applied: read before you write again) and ``UnavailableError`` for a read. A
+        change stream waits for its records without limit."""
+        self._timeout = seconds or None
+        return self
+
+    def _take(self, q: queue.Queue[_Received], s: int, mutating: bool) -> tuple[int, int, bytes, Mapping[int, Desc]]:
+        """The next frame of a request's stream, within the timeout."""
+        try:
+            r = q.get(timeout=self._timeout)
+        except queue.Empty:
+            self._cancel(s)
+            detail = f"no answer within {self._timeout:g} s"
+            raise (_outcome_unknown(detail) if mutating else _unavailable(detail)) from None
+        if isinstance(r, _Closed):
+            raise _lost(r, mutating)
+        return r
+
     def _rows(self, route: int, path: str, params: Mapping[str, str], body: bytes) -> Rows:
         s, q = self._send(route, path, params, body)
         try:
             rows = Rows()
             while True:
-                r = q.get()
-                if isinstance(r, str):
-                    raise OSError(r)
-                o, flags, b, d = r
+                o, flags, b, d = self._take(q, s, False)
                 if o == _ROWS:
                     _, v, n, base, a, t = _head(b)
                     if base is not None:
@@ -1179,19 +1239,20 @@ class NativeClient:
         return self._rows(0x03, aggregate, {}, json.dumps(body).encode())
 
     def _json(self, route: int, path: str, params: Mapping[str, str], body: Any) -> tuple[int, Any]:
-        s, q = self._send(route, path, params, json.dumps(body).encode())
+        s, q = self._send(route, path, params, b"" if body is None else json.dumps(body).encode())
         try:
-            r = q.get()
-            if isinstance(r, str):
-                raise OSError(r)
-            o, _, b, _ = r
+            o, _, b, _ = self._take(q, s, _mutating(route, params))
             if o == _JSON:
                 d = _Rd(b)
                 st = d.u16()
-                return st, json.loads(d.lp())
+                v = json.loads(d.lp())
+                # A JSON frame with an error status is a refusal like an ERROR frame: one error path.
+                if not 200 <= st < 300:
+                    raise OliviaDbError.of(st, v if isinstance(v, dict) else {"detail": str(v)})
+                return st, v
             if o == _ERROR:
                 raise _problem(b)
-            raise NativeProtocolError(f"opcode {o:#04x} for a write")
+            raise NativeProtocolError(f"opcode {o:#04x} for a JSON response")
         finally:
             self._done(s)
 
@@ -1202,6 +1263,74 @@ class NativeClient:
     def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST``, ``PATCH`` or ``DELETE /v1/aggregates/{path}``: the status and JSON answer."""
         return self._json(0x05, path, {"method": method}, body)
+
+    def proposal(
+        self, method: str, path: str = "", params: Mapping[str, str] | None = None, body: Any = None
+    ) -> tuple[int, Any]:
+        """A proposals route (``0x08``, core ``docs/proposals.md``): ``path`` is what follows
+        ``/v1/proposals`` (empty, ``{id}`` or ``{id}/approve|reject|withdraw``), ``method`` GET
+        or POST, ``params`` the listing's ``status``, ``limit``, ``after``; the status and the
+        JSON answer."""
+        return self._json(0x08, path, {"method": method, **(params or {})}, body if body is not None else {})
+
+    def proposal_submit(self, reason: str, ops: list[Mapping[str, Any]], expires_in: str | int | None = None) -> Any:
+        """Propose a change set (``POST /v1/proposals``): ``ops`` are ``{"op": "insert|update|delete",
+        "path", "fields"}``; stored with the versions read, applied only when a profile that approves
+        the author's profile says so. Returns the pending proposal."""
+        body: dict[str, Any] = {"reason": reason, "ops": list(ops)}
+        if expires_in is not None:
+            body["expires_in"] = expires_in
+        return self.proposal("POST", "", None, body)[1]
+
+    def proposals(self, status: str | None = None, limit: int | None = None, after: str | None = None) -> Any:
+        """``GET /v1/proposals``: ``{"proposals", "next"}``, oldest first; ``next`` is the next ``after``."""
+        q = {k: str(v) for k, v in (("status", status), ("limit", limit), ("after", after)) if v is not None}
+        return self.proposal("GET", "", q)[1]
+
+    def get_proposal(self, id: str) -> Any:
+        """``GET /v1/proposals/{id}``: the operations as differences under the caller's profile."""
+        return self.proposal("GET", id)[1]
+
+    def approve_proposal(self, id: str, reason: str = "") -> Any:
+        """Apply a pending proposal as one transaction; a changed record is 409 ``proposal-stale``."""
+        return self.proposal("POST", f"{id}/approve", None, {"reason": reason})[1]
+
+    def reject_proposal(self, id: str, reason: str) -> Any:
+        """Reject a pending proposal; the reason is required."""
+        return self.proposal("POST", f"{id}/reject", None, {"reason": reason})[1]
+
+    def withdraw_proposal(self, id: str, reason: str = "") -> Any:
+        """The author takes a pending proposal back."""
+        return self.proposal("POST", f"{id}/withdraw", None, {"reason": reason})[1]
+
+    def layout_get(self, layout_id: str) -> tuple[int, Any]:
+        """The numbered fields of a registered writer layout (read scope)."""
+        return self._json(0x0A, layout_id, {}, None)
+
+    def admin_layouts(self, layout_id: str | None = None) -> tuple[int, Any]:
+        """List registered layouts, or retrieve one and its sources by id (admin)."""
+        return self._json(0x0B, layout_id or "", {}, None)
+
+    def agg_erase_subject(self, aggregate: str, subject: str, request_state: str | None = None) -> tuple[int, Any]:
+        """Irreversibly erase an aggregate subject (admin). It needs the confirmation of another
+        principal with the admin profile: the first call answers ``(202, {"input_required": ...,
+        "request_state": ...})``; after the other principal confirmed at the URL in it, call again
+        with that ``request_state`` to erase."""
+        body: dict[str, Any] = {"aggregate": aggregate, "subject": subject}
+        if request_state is not None:
+            body["request_state"] = request_state
+        return self._json(0x0C, "", {}, body)
+
+    def admin_report(self, which: str) -> tuple[int, Any]:
+        """The operator report (stats or check; admin)."""
+        route = {"stats": 0x0D, "check": 0x0E}.get(which)
+        if route is None:
+            raise ValueError(f"{which}: the reports are stats and check")
+        return self._json(route, "", {}, None)
+
+    def memory_index_purge(self) -> tuple[int, Any]:
+        """Compact deleted recall-index entries out of the live files (admin)."""
+        return self._json(0x0F, "", {}, {})
 
     def changes(self, paths: list[str], start: str) -> Changes:
         """The change stream of native aggregates under ``paths``, from a position (``start``,
@@ -1223,8 +1352,8 @@ class NativeClient:
                 pass
 
     def close(self) -> None:
-        """Closes the connection: requests in flight and later ones raise ``OSError`` ("closed by
-        the client")."""
+        """Closes the connection: requests in flight and later ones raise ``OutcomeUnknownError`` /
+        ``UnavailableError`` ("closed by the client")."""
         self._link.shut("closed by the client")
         self._finalizer()
 
@@ -1296,9 +1425,9 @@ class Changes:
         if self._ended:
             raise StopIteration
         r = self._q.get()
-        if isinstance(r, str):
+        if isinstance(r, _Closed):
             self._ended = True
-            raise OSError(r)
+            raise _lost(r, False)
         o, _, b, d = r
         if o == _CHANGE:
             return Change(b, d)
@@ -1314,6 +1443,118 @@ class Changes:
         self._conn._done(self._stream)
 
     def __enter__(self) -> Changes:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class ReconnectingNativeClient:
+    """A native connection that connects again by itself (server restart, failover, network): the
+    typed database (``Db(client)``) lives across restarts. It makes a connection when the first
+    request needs one and again whenever the connection has ended, until ``close()``.
+
+    What is sent again after a connection ended is decided by what could have happened to the
+    request: one that never left (the connection had ended before) is sent on a new connection, and
+    so is a read that got no answer; a write that was sent and got no answer is never sent again
+    and raises ``OutcomeUnknownError``: read before you write again. A refusal by the server
+    (conflict, not found, ...) is not sent again. Thread-safe."""
+
+    def __init__(self, connector: Callable[[], NativeClient]) -> None:
+        """``connector`` makes a connection: ``lambda: NativeClient.connect_tcp(host, port,
+        "token", key)``, or one that tries the nodes of an HA pair in order."""
+        self._connector = connector
+        self._lock = threading.Lock()
+        self._cur: NativeClient | None = None
+        self._closed = False
+
+    @classmethod
+    def tcp(cls, nodes: Sequence[str], scheme: str, credential: str) -> ReconnectingNativeClient:
+        """Plain TCP to ``nodes`` (``host:port`` each), tried in order, the one that answered last
+        first."""
+        if not nodes:
+            raise ValueError("no nodes")
+        good = [0]
+
+        def connect() -> NativeClient:
+            last: BaseException | None = None
+            for k in range(len(nodes)):
+                i = (good[0] + k) % len(nodes)
+                host, _, port = nodes[i].rpartition(":")
+                try:
+                    c = NativeClient.connect_tcp(host, int(port), scheme, credential)
+                except (OSError, OliviaDbError) as e:
+                    last = e
+                    continue
+                good[0] = i
+                return c
+            assert last is not None
+            raise last
+
+        return cls(connect)
+
+    @property
+    def closed(self) -> bool:
+        """Whether ``close()`` was called: a reconnecting client is otherwise never closed."""
+        return self._closed
+
+    def connection(self) -> NativeClient:
+        """The connection requests go through now, made when there is none or it has ended."""
+        with self._lock:
+            if self._closed:
+                raise _unavailable("the client is closed")
+            if self._cur is None or self._cur.closed:
+                try:
+                    self._cur = self._connector()
+                except OSError as e:
+                    raise _unavailable(f"no connection: {e}") from e
+            return self._cur
+
+    def _call(self, f: Callable[[NativeClient], _T]) -> _T:
+        c = self.connection()
+        try:
+            return f(c)
+        except UnavailableError as e:
+            # Unavailable on a connection that ended: a request that never left, or a read that
+            # got no answer (the client's own errors, marked retryable), or a refusal the server
+            # marked retryable. A refusal without that mark (503 retryable:false) was answered:
+            # it is raised even when the server then closed the connection. A write that was
+            # sent is OutcomeUnknownError and is not sent again.
+            if not c.closed or self._closed or e.problem.get("retryable") is not True:
+                raise
+            return f(self.connection())
+
+    def get(self, path: str, params: Mapping[str, str] | None = None) -> Rows:
+        return self._call(lambda c: c.get(path, params))
+
+    def lookup(self, index: str, params: Mapping[str, str] | None = None) -> Rows:
+        return self._call(lambda c: c.lookup(index, params))
+
+    def search(self, aggregate: str, body: Mapping[str, Any]) -> Rows:
+        return self._call(lambda c: c.search(aggregate, body))
+
+    def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+        return self._call(lambda c: c.txn(body))
+
+    def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        return self._call(lambda c: c.write(method, path, body))
+
+    def changes(self, paths: list[str], start: str = "now") -> Changes:
+        """The change stream on one connection: it does not resume on another after a restart."""
+        return self.connection().changes(paths, start)
+
+    def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
+        c = self._cur
+        return c.layout_fields(layout) if c is not None else None
+
+    def close(self) -> None:
+        """Closes the connection; later requests raise ``UnavailableError``."""
+        with self._lock:
+            self._closed = True
+            if self._cur is not None:
+                self._cur.close()
+
+    def __enter__(self) -> ReconnectingNativeClient:
         return self
 
     def __exit__(self, *exc: object) -> None:

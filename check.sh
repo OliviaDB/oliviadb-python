@@ -27,6 +27,8 @@ step "live server"
 . tools/test-server.sh
 step oliviadb-client
 (cd oliviadb-client && python3 -m unittest discover -s tests -v)
+step "native example"
+PYTHONPATH=oliviadb-client/src python3 examples/native_shelf.py
 step oliviadb-dli
 . tools/dli-lib.sh
 _wheels=$(mktemp -d)

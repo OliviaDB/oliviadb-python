@@ -20,7 +20,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from oliviadb import OliviaDbClient
+from oliviadb import OliviaDbClient, OliviaDbError, UnavailableError
 from oliviadb.dsl import Db, Path
 from oliviadb.native import NativeClient
 
@@ -106,7 +106,7 @@ class LifecycleTest(unittest.TestCase):
         n.close()
         self.assertEqual(seen.get(timeout=LIMIT), "eof")
         self.assertTrue(n.closed)
-        with self.assertRaisesRegex(OSError, "closed by the client"):
+        with self.assertRaisesRegex(OliviaDbError, "closed by the client"):
             n.write("POST", "Shelf/x", {})
 
     def test_a_client_nobody_holds_is_closed(self):
@@ -126,7 +126,8 @@ class LifecycleTest(unittest.TestCase):
             time.sleep(0)
         with ThreadPoolExecutor(1) as ex:
             f = ex.submit(n.write, "POST", "Shelf/x", {})
-            with self.assertRaises(OSError):
+            # The request never left the client: not done, so sending it again is safe.
+            with self.assertRaises(UnavailableError):
                 f.result(timeout=LIMIT)
 
 

@@ -695,7 +695,7 @@ def _checked(r: tuple[int, Any]) -> Json:
     st, v = r
     if 200 <= st < 300:
         return cast(Json, v)
-    raise OliviaDbError(st, v if isinstance(v, dict) else {"detail": str(v)})
+    raise OliviaDbError.of(st, v if isinstance(v, dict) else {"detail": str(v)})
 
 
 class _Conn:

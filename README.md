@@ -28,7 +28,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.3.0
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.4.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
@@ -77,8 +77,8 @@ with NativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliv
 
 | Object | Share across threads? | How many | Closing, reconnecting |
 |---|---|---|---|
-| `OliviaDbClient` (HTTP) | yes | one per process | nothing to close (one HTTPS connection per request); the next request after a server restart connects again; with several nodes it fails over |
-| `NativeClient` | yes: each request travels on its own stream and gets its own answer | one per process (per server); a few when many threads issue small reads in a tight loop | `close()` or `with` (a client nobody holds is closed when collected); a PING every 60 s keeps it open through quiet periods (`keepalive(seconds)`); one that ended is not reconnected: requests raise `OSError`, `closed` is true, connect again |
+| `OliviaDbClient` (HTTP) | yes | one per process | `close()` or `with` ends the client (one HTTPS connection per request, nothing else to close); the next request after a server restart connects again; with several nodes it fails over |
+| `NativeClient` | yes: each request travels on its own stream and gets its own answer | one per process (per server); a few when many threads issue small reads in a tight loop | `close()` or `with` (a client nobody holds is closed when collected); a PING every 60 s keeps it open through quiet periods (`keepalive(seconds)`); one that ended is not reconnected by `NativeClient` (requests raise `UnavailableError`, `closed` is true); `ReconnectingNativeClient` connects again by itself, trying the nodes in order (`ReconnectingNativeClient.tcp(["db1:7000", "db2:7000"], "token", key)`): it sends again a request that never left and a read, never a write that was sent (`OutcomeUnknownError`: read before you write again); a request waits 30 s (`timeout(seconds)`) |
 | `Db` (typed) | yes | one per process, over one of the two clients | its client's |
 | the `Txn` of `Db.txn` | no: one function call collects it and it is sent when the function returns | one per transaction | sent with the transaction |
 | `Changes`, `watch_stream` | one thread reads it | one per watch | `close()` cancels it |

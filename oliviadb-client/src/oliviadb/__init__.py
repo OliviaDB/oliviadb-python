@@ -19,8 +19,10 @@ arguments take either form.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -30,12 +32,30 @@ from typing import Any, Literal, cast, overload
 
 from ._tls import client_context
 
-__all__ = ["Event", "OliviaDbClient", "OliviaDbError"]
-__version__ = "0.3.0"
+__all__ = [
+    "ConflictError",
+    "Event",
+    "ForbiddenError",
+    "InvalidRequestError",
+    "NotFoundError",
+    "OliviaDbClient",
+    "OliviaDbError",
+    "OutcomeUnknownError",
+    "PreconditionFailedError",
+    "UnavailableError",
+]
+__version__ = "0.4.0"
 
 
 class OliviaDbError(Exception):
-    """A problem document returned by the server."""
+    """A problem document returned by the server, or a failure to get an answer.
+
+    ``OliviaDbError.of(status, problem)`` gives the subclass a caller can handle apart:
+    ``NotFoundError``, ``ConflictError``, ``PreconditionFailedError``, ``ForbiddenError``,
+    ``InvalidRequestError``, ``UnavailableError`` (not done: sending it again is safe) and
+    ``OutcomeUnknownError`` (a write that was sent and whose answer did not come: read before you
+    write again). The problem's members are ``index``, ``existing``, ``grant``, ``limit``,
+    ``field`` and ``target``."""
 
     def __init__(self, status: int, problem: dict[str, Any]):
         self.status = status
@@ -44,6 +64,132 @@ class OliviaDbError(Exception):
         self.detail = problem.get("detail", "")
         self.retryable = bool(problem.get("retryable", False))
         super().__init__(f"{status} {self.type}: {self.detail}")
+
+    @staticmethod
+    def of(status: int, problem: dict[str, Any]) -> OliviaDbError:
+        """The error of an answer, of the subclass its status and type say."""
+        kind = str(problem.get("type", ""))
+        if kind == "outcome-unknown" or kind.endswith("/outcome-unknown") or status == 504:
+            # A 504 the server marks retryable (REMEMBER's, idempotent) is not an unknown outcome.
+            if problem.get("retryable") is True:
+                return UnavailableError(status, problem)
+            return OutcomeUnknownError(status, problem)
+        cls: type[OliviaDbError]
+        if status == 404:
+            cls = NotFoundError
+        elif status == 409:
+            cls = ConflictError
+        elif status == 412:
+            cls = PreconditionFailedError
+        elif status == 403:
+            cls = ForbiddenError
+        elif status in (400, 422):
+            cls = InvalidRequestError
+        elif status in (429, 503):
+            cls = UnavailableError
+        else:
+            cls = OliviaDbError
+        return cls(status, problem)
+
+    def _text(self, member: str) -> str | None:
+        v = self.problem.get(member)
+        return v if isinstance(v, str) else None
+
+    @property
+    def index(self) -> str | None:
+        """The index the problem names (a unique index that holds the key, an unknown index)."""
+        return self._text("index")
+
+    @property
+    def existing(self) -> str | None:
+        """The node that already holds the key (a conflict on insert)."""
+        return self._text("existing")
+
+    @property
+    def grant(self) -> str | None:
+        """The grant that refused the request (403)."""
+        return self._text("grant")
+
+    @property
+    def limit(self) -> int | None:
+        """The limit that was exceeded (a listing above the grant's ``limit``)."""
+        v = self.problem.get("limit")
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+        return int(v) if isinstance(v, str) and v.isdigit() else None
+
+    @property
+    def field(self) -> str | None:
+        """The field a validation failure is about."""
+        return self._text("field")
+
+    @property
+    def target(self) -> str | None:
+        """The target a reference points to that does not exist, or that blocks a delete."""
+        return self._text("target")
+
+
+class NotFoundError(OliviaDbError):
+    """404: no such node, index entry or route."""
+
+
+class ConflictError(OliviaDbError):
+    """409: the node exists already, a unique index holds the key, a reference blocks the delete."""
+
+
+class PreconditionFailedError(OliviaDbError):
+    """412: the node changed since the version the write named (``expected_version``)."""
+
+
+class ForbiddenError(OliviaDbError):
+    """403: no grant covers the request."""
+
+
+class InvalidRequestError(OliviaDbError):
+    """400 or 422: the request is not valid."""
+
+
+class UnavailableError(OliviaDbError):
+    """429 or 503, or a request that never left (no connection): not done, sending it again is safe."""
+
+
+class OutcomeUnknownError(OliviaDbError):
+    """504, or a write that was sent and whose answer did not come (timeout, connection lost): it may
+    or may not have been applied. Read before sending it again."""
+
+    @property
+    def version(self) -> int | None:
+        """The version the write is in on the node that answered, when the server said."""
+        v = self.problem.get("version")
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+        return int(v) if isinstance(v, str) and v.isdigit() else None
+
+
+def _unavailable(detail: str) -> UnavailableError:
+    return UnavailableError(503, {"type": "unavailable", "detail": detail, "retryable": True})
+
+
+def _outcome_unknown(detail: str) -> OutcomeUnknownError:
+    return OutcomeUnknownError(
+        504,
+        {
+            "type": "outcome-unknown",
+            "detail": f"{detail}; the request may have been applied: read before you write again",
+            "retryable": False,
+        },
+    )
+
+
+def _not_sent(e: BaseException) -> bool:
+    """Whether a failure of ``urlopen`` came before the request was sent: nothing was applied."""
+    if isinstance(e, urllib.error.URLError):
+        r = e.reason
+        return isinstance(r, (ConnectionRefusedError, socket.gaierror, TimeoutError)) or (
+            isinstance(r, OSError)
+            and r.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENOENT)
+        )
+    return False
 
 
 class Event:
@@ -131,6 +277,7 @@ class OliviaDbClient:
         self.retries = retries
         self.traceparent = traceparent
         self.ctx = client_context(ca_file) if ca_file else None
+        self._closed = False
 
     # ---- transport ---------------------------------------------------------------
 
@@ -142,6 +289,7 @@ class OliviaDbClient:
         body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         stream: Literal[False] = False,
+        resend: bool | None = None,
     ) -> tuple[int, dict[str, Any]]: ...
 
     @overload
@@ -153,6 +301,7 @@ class OliviaDbClient:
         headers: dict[str, str] | None = None,
         *,
         stream: Literal[True],
+        resend: bool | None = None,
     ) -> http.client.HTTPResponse: ...
 
     def _request(
@@ -162,7 +311,18 @@ class OliviaDbClient:
         body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         stream: bool = False,
+        resend: bool | None = None,
     ) -> tuple[int, dict[str, Any]] | http.client.HTTPResponse:
+        """One request with the retry contract of the network API: an answer with ``retryable``
+        was not done and goes again (at once to the node a 503 names as primary, else the next
+        one, the same node after Retry-After); a request that could not be sent (no connection)
+        goes to the next node; a request that was sent and got no answer (timeout, connection
+        reset) goes again only when ``resend`` (default: a GET, or a write that carries an
+        idempotency key: ``remember`` with a ``step_id``); any other write ends as
+        ``OutcomeUnknownError``. Transport failures are ``OliviaDbError``s, not ``OSError``s."""
+        if self._closed:
+            raise _unavailable("the client is closed")
+        again = method == "GET" if resend is None else resend
         data = json.dumps(body).encode() if body is not None else None
         h = {"Authorization": self.auth, "Accept": "application/json"}
         if data is not None:
@@ -191,7 +351,7 @@ class OliviaDbClient:
                     problem = _object(raw)
                 except ValueError:
                     problem = {"type": "about:blank", "detail": raw.decode(errors="replace"), "retryable": False}
-                err = OliviaDbError(e.code, problem)
+                err = OliviaDbError.of(e.code, problem)
                 if err.retryable and attempt < budget:
                     attempt += 1
                     self._next(e.headers.get("oliviadb-primary"))
@@ -200,14 +360,29 @@ class OliviaDbClient:
                         time.sleep(float(e.headers.get("Retry-After", "1") or 1) * max(1, attempt // len(self.bases)))
                     continue
                 raise err from None
-            except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-                # A node that is down: the next one (only when there is another).
-                if isinstance(e, urllib.error.HTTPError) or len(self.bases) == 1 or attempt >= budget:
-                    raise
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                sent = not _not_sent(e)
+                if sent and not again:
+                    raise _outcome_unknown(f"{method} {path}: no answer ({e})") from e
+                # A node that is down, or a read that got no answer: the next node (only when
+                # there is another).
+                if len(self.bases) == 1 or attempt >= budget:
+                    raise _unavailable(f"{method} {path}: {e}") from e
                 attempt += 1
                 self._next(None)
                 if attempt % len(self.bases) == 0:
                     time.sleep(0.2 * attempt)
+
+    def close(self) -> None:
+        """Ends the client: later requests raise ``UnavailableError``. Nothing else needs closing
+        (each request has its connection); also ``with OliviaDbClient(..) as c``."""
+        self._closed = True
+
+    def __enter__(self) -> OliviaDbClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         """Any route of the network API: ``path`` from ``/v1``, with its query, already encoded.
@@ -221,8 +396,10 @@ class OliviaDbClient:
         else:
             self.cur = (self.cur + 1) % len(self.bases)
 
-    def _post(self, path: str, body: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
-        return self._request("POST", path, _clean(body), headers)[1]
+    def _post(
+        self, path: str, body: dict[str, Any], headers: dict[str, str] | None = None, resend: bool | None = None
+    ) -> dict[str, Any]:
+        return self._request("POST", path, _clean(body), headers, resend=resend)[1]
 
     # ---- memory ------------------------------------------------------------------
 
@@ -236,7 +413,9 @@ class OliviaDbClient:
         durability: str | None = None,
         visibility: str | None = None,
     ) -> dict[str, Any]:
-        """Write an episode and its facts; idempotent per step_id."""
+        """Write an episode and its facts; idempotent per step_id (the ``Idempotency-Key``): sent
+        again after a lost answer, the server replays the first call's result. Without a step_id
+        it would write twice, so it is not sent again."""
         return self._post(
             "/v1/memory/remember",
             {
@@ -248,6 +427,8 @@ class OliviaDbClient:
                 "durability": durability,
                 "visibility": visibility,
             },
+            {"Idempotency-Key": step_id} if step_id else None,
+            resend=bool(step_id),
         )
 
     def recall(
@@ -311,6 +492,29 @@ class OliviaDbClient:
         """First call: {"input_required": {...confirmation URL...}, "request_state": ...};
         after the confirmation, call again with request_state."""
         return self._post("/v1/admin/subjects/erase", {"entity": entity, "request_state": request_state})
+
+    def layout_get(self, layout_id: str) -> dict[str, Any]:
+        """The numbered fields of a registered writer layout (read scope)."""
+        return self.request("GET", "/v1/layouts/" + urllib.parse.quote(layout_id, safe=""))
+
+    def admin_layouts(self, layout_id: str | None = None) -> dict[str, Any]:
+        """List registered layouts, or retrieve one and its sources by id (admin)."""
+        suffix = "" if layout_id is None else "/" + urllib.parse.quote(layout_id, safe="")
+        return self.request("GET", "/v1/admin/layouts" + suffix)
+
+    def agg_erase_subject(self, aggregate: str, subject: str) -> dict[str, Any]:
+        """Irreversibly erase an aggregate subject (admin)."""
+        return self._post("/v1/admin/aggregates/erase", {"aggregate": aggregate, "subject": subject})
+
+    def admin_report(self, which: str) -> dict[str, Any]:
+        """The operator report (stats or check; admin)."""
+        if which not in ("stats", "check"):
+            raise ValueError(f"{which}: the reports are stats and check")
+        return self.request("GET", f"/v1/admin/{which}")
+
+    def memory_index_purge(self) -> dict[str, Any]:
+        """Compact deleted recall-index entries out of the live files (admin)."""
+        return self._post("/v1/admin/memory/index/purge", {})
 
     # ---- paths and layer 1 -----------------------------------------------------------
 

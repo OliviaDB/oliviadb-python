@@ -74,6 +74,27 @@ class ClientTest(unittest.TestCase):
                 self.oliviadb.export_subject("Ann")
             self.assertEqual(e.exception.status, 403)
 
+    def test_operator_routes(self):
+        with self.assertRaises(ValueError):
+            self.oliviadb.admin_report("unknown")
+        key = os.environ.get("OLIVIADB_ADMIN_KEY")
+        if not key:
+            self.skipTest("OLIVIADB_ADMIN_KEY not set")
+        admin = OliviaDbClient(URL, api_key=key)
+        self.assertIn("trees", admin.admin_report("stats"))
+        self.assertEqual(admin.admin_report("check")["result"], "clean")
+        self.assertIsInstance(admin.admin_layouts()["layouts"], list)
+        if key != os.environ["OLIVIADB_API_KEY"]:
+            for call in (
+                lambda: self.oliviadb.agg_erase_subject("Shelf", "S1"),
+                self.oliviadb.memory_index_purge,
+                lambda: self.oliviadb.admin_report("stats"),
+                self.oliviadb.admin_layouts,
+            ):
+                with self.assertRaises(OliviaDbError) as e:
+                    call()
+                self.assertEqual(e.exception.status, 403)
+
     def test_watch_events(self):
         wid = self.oliviadb.watch(entities=["Zoe"])
         got = []

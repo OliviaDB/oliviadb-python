@@ -8,6 +8,38 @@ server releases).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ReconnectingNativeClient` sent a write again when the server refused it (503, `retryable` false)
+  and then closed the connection. It now sends again only what the client itself reports as not
+  sent, or a refusal the server marks `retryable`.
+
+### Changed
+
+- `NativeClient.agg_erase_subject` takes `request_state`: erasing a data subject needs another
+  admin principal's confirmation (the first call answers 202 with the state to send back).
+
+## [0.4.0] - 2026-12-10
+
+### Breaking
+
+- A JSON frame of the native protocol with an error status raises like an ERROR frame instead of returning `(status, body)`.
+- A native request on an ended connection raises `UnavailableError` (not sent: nothing was applied). Failures are `OliviaDbError` subclasses.
+- A write that was sent and got no answer raises `OutcomeUnknownError` and is not sent to another node.
+
+### Changed
+
+- Failures are `OliviaDbError` subclasses (`NotFoundError`, `ConflictError`, `PreconditionFailedError`, `ForbiddenError`, `InvalidRequestError`, `UnavailableError`, `OutcomeUnknownError`) with the problem's members `index`, `existing`, `grant`, `limit`, `field`, `target`. Transport failures of `OliviaDbClient` and `NativeClient` are these errors, not `OSError` (the `OSError` is their `__cause__`) (OliviaDB/oliviadb#39).
+- `OliviaDbClient` no longer sends a write to the next node after it was sent and got no answer: it raises `OutcomeUnknownError`. Reads and `remember` with a `step_id` (sent with an `Idempotency-Key`) still are.
+- A JSON frame of the native protocol with an error status raises like an ERROR frame instead of returning `(status, body)`.
+
+### Added
+
+- `NativeClient.timeout(seconds)` (30 s default): a request that gets no answer raises instead of waiting for ever.
+- `ReconnectingNativeClient`: a native connection that connects again after a restart or failover (OliviaDB/oliviadb#51).
+- `OliviaDbClient.close()` and `with`.
+- Proposals (core `docs/proposals.md`): submit, list, inspect, approve, reject and withdraw an agent's proposed change set (`proposal_submit`, `proposals`, `proposal`... in the native protocol client, route `0x08`).
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed

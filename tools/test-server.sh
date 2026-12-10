@@ -121,13 +121,15 @@ else
  "tls": {"cert": "server.pem", "key": "server.key"},
  "api_keys": [
   {"sha256": "$(oliviadb_sha256 client-key)", "tenant": "acme", "principal": "sdk-agent", "profiles": ["read", "memory"]},
-  {"sha256": "$(oliviadb_sha256 admin-key)", "tenant": "acme", "principal": "sdk-admin", "profiles": ["read", "memory", "admin"]}
+  {"sha256": "$(oliviadb_sha256 admin-key)", "tenant": "acme", "principal": "sdk-admin", "profiles": ["read", "memory", "admin"]},
+  {"sha256": "$(oliviadb_sha256 proposer-key)", "tenant": "acme", "principal": "sdk-proposer", "profiles": ["read", "memory"]},
+  {"sha256": "$(oliviadb_sha256 approver-key)", "tenant": "acme", "principal": "sdk-approver", "profiles": ["read", "memory"]}
  ]}
 JSON
   (cd "$OLIVIADB_TEST_DIR" && exec "$OLIVIADB_TARGET/release/oliviadb-server" --config config.json 2>server.log) &
   OLIVIADB_TEST_PID=$!
   trap '_rc=$?; kill $OLIVIADB_TEST_PID 2>/dev/null || true; wait $OLIVIADB_TEST_PID 2>/dev/null || true; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
-  export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=client-key OLIVIADB_ADMIN_KEY=admin-key
+  export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=client-key OLIVIADB_ADMIN_KEY=admin-key OLIVIADB_PROPOSER_KEY=proposer-key OLIVIADB_APPROVER_KEY=approver-key
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
   export OLIVIADB_DLI_TEST_SERVER="localhost:$_nport"
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/server.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong.pem"
