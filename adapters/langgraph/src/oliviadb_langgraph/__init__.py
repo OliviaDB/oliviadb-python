@@ -13,7 +13,7 @@ Interfaces as published in langgraph-checkpoint 4.3.2 and langgraph 1.2.24 (chec
 the langgraph-checkpoint-conformance 0.0.2 suite and this package's tests).
 """
 
-from .saver import OliviaDBSaver
+from .saver import ConcurrentRunError, OliviaDBSaver
 from .store import OliviaDBStore
 
-__all__ = ["OliviaDBSaver", "OliviaDBStore"]
+__all__ = ["ConcurrentRunError", "OliviaDBSaver", "OliviaDBStore"]

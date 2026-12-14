@@ -28,7 +28,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.4.0
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
@@ -77,17 +77,50 @@ with NativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliv
 
 | Object | Share across threads? | How many | Closing, reconnecting |
 |---|---|---|---|
-| `OliviaDbClient` (HTTP) | yes | one per process | `close()` or `with` ends the client (one HTTPS connection per request, nothing else to close); the next request after a server restart connects again; with several nodes it fails over |
+| `OliviaDbClient` (HTTP) | yes | one per process | `close()` or `with` ends the client and closes its idle connections; it keeps up to 8 per node alive (HTTP keep-alive, `pool_size`; 0: a connection per request; a node reached through the environment's proxy uses `urllib`, one connection per request), so a request does not pay a TCP and TLS handshake; the next request after a server restart connects again; with several nodes it fails over; a write that was sent and got no answer is never sent again (`OutcomeUnknownError`) |
 | `NativeClient` | yes: each request travels on its own stream and gets its own answer | one per process (per server); a few when many threads issue small reads in a tight loop | `close()` or `with` (a client nobody holds is closed when collected); a PING every 60 s keeps it open through quiet periods (`keepalive(seconds)`); one that ended is not reconnected by `NativeClient` (requests raise `UnavailableError`, `closed` is true); `ReconnectingNativeClient` connects again by itself, trying the nodes in order (`ReconnectingNativeClient.tcp(["db1:7000", "db2:7000"], "token", key)`): it sends again a request that never left and a read, never a write that was sent (`OutcomeUnknownError`: read before you write again); a request waits 30 s (`timeout(seconds)`) |
 | `Db` (typed) | yes | one per process, over one of the two clients | its client's |
 | the `Txn` of `Db.txn` | no: one function call collects it and it is sent when the function returns | one per transaction | sent with the transaction |
-| `Changes`, `watch_stream` | one thread reads it | one per watch | `close()` cancels it |
+| `Changes`, `watch_stream` | one thread reads it | one per watch | `close()` cancels it, from any thread, and wakes a `next()` that is waiting |
 | `oliviadb_dli.System` | yes | one per store or DL/I server | `close()` or `with`, after its programs ended |
 | `oliviadb_dli.Program` | no: one thread at a time | one per thread or unit of work | `terminate()` commits, `abort()` backs out |
 
-Calls block the calling thread; from asyncio run them with `asyncio.to_thread`. Do not pool
+Calls block the calling thread; from asyncio use `AsyncNativeClient` and `AsyncDb.native(client)` (below): typed calls are coroutines on the loop, no thread per call. Do not pool
 clients. `oliviadb-client/tests/test_concurrency.py` runs transactions and reads from many
 threads on one client of each kind and checks that every answer is its own request's.
+
+## asyncio: `AsyncNativeClient`
+
+The native protocol on `asyncio.open_connection`: one reader task, every request a coroutine on the
+one connection, no worker thread.
+
+```python
+from oliviadb.native_async import AsyncNativeClient
+
+async with await AsyncNativeClient.connect_tcp("localhost", 7655, "token", api_key) as db:
+    rows = await db.get("Shelf/s1", {"tree": "true"})  # the same Rows as NativeClient
+    async with db.changes(["Shelf/**"], "now") as changes:  # cancelled on the server when left
+        async for change in changes:
+            print(change.to_json())
+```
+
+* **Cancellation.** A task cancelled while it waits for a request (`asyncio.timeout`, `Task.cancel`)
+  sends CANCEL for the request's stream, so the server stops the work. A write cancelled after it
+  was sent may have been applied: read before you write again.
+* **Limits.** `connect_tcp(..., timeout=30)` bounds the connection and the handshake and each later
+  write; a write that does not finish closes the connection. A request waits 30 s (`timeout(seconds)`).
+* **Reconnecting.** `ReconnectingAsyncNativeClient.tcp(["host:7655", ...], "token", key)` (or `.tls`)
+  connects again by itself with the blocking client's rules: a request that never left and a read are
+  sent again on a new connection, a write that was sent and got no answer is `OutcomeUnknownError`
+  and is not sent again; back-off 50 ms doubling to 2 s (`asyncio.sleep`).
+* **Tracing.** `db.observe(on_request=..., traceparent=...)` as `NativeClient.observe`: a `RequestEvent`
+  for each request, the `traceparent` parameter sent with it.
+* **The typed `Db`.** `AsyncDb.native(db)` (or `AsyncDb(db)`) takes the typed requests over this
+  connection: the transport work is on the loop, and cancelling the task that awaits a call
+  sends CANCEL for the requests of that call. (The typed builders are blocking code, so each call
+  still occupies a worker thread while it waits.)
+
+> **Ask your agent:** "Find the `asyncio.to_thread(client.get, ...)` calls in my service and move them to `AsyncNativeClient`."
 
 ## Typed models and queries
 
@@ -121,6 +154,30 @@ owner = db.lookup(Index.card_by_pan("5500000000000004"))  # Customer | None
 The contract is the network API of the specification repository (`oliviadb-spec`,
 `oliviadb-api.openapi.json`); `COMPATIBILITY.md` there lists which server versions each
 release of this client works with.
+
+## Testing
+
+`oliviadb.testing.OliviaDbContainer` runs the server with your schema and keys in a Docker container (the
+`docker` command, no other package): a client of each protocol per principal, `restart_with`, `cli`,
+restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a test (the core's
+[testing page](https://olivia-db.com/testing/) has the details):
+
+```python
+from oliviadb.testing import OliviaDbContainer
+
+# 1. A container: data survives restart_with(...), for tests of a schema's evolution.
+db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.0", schema="ledger.olv", keys={"teller": {}}).start()
+
+# 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
+#    thrown away when the server ends. restart_with is refused.
+fast = OliviaDbContainer(
+    "ghcr.io/oliviadb/oliviadb:0.5.0", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
+).start()
+```
+
+3. **In process:** there is no embedded mode for aggregates in Python (the engine is the server's, in Rust). The
+   in-process mode is the Rust crate `oliviadb-embedded`; here use the ephemeral container, or run the release's
+   `oliviadb-server --config FILE --ephemeral` (`"dir": ":memory:"`) from the test's setup, which needs no Docker.
 
 ## Checks
 

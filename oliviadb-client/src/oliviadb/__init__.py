@@ -19,15 +19,21 @@ arguments take either form.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import http.client
 import json
+import logging
+import os
+import selectors
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal, cast, overload
 
 from ._tls import client_context
@@ -42,9 +48,202 @@ __all__ = [
     "OliviaDbError",
     "OutcomeUnknownError",
     "PreconditionFailedError",
+    "ReconnectEvent",
+    "RequestEvent",
+    "RetryEvent",
+    "TraceparentSource",
     "UnavailableError",
+    "new_traceparent",
+    "otel_traceparent",
+    "path_template",
 ]
-__version__ = "0.4.0"
+__version__ = "0.5.0"
+
+
+@dataclass(frozen=True)
+class RequestEvent:
+    """What a request did, given to the ``on_request`` hook of a client when the request ends
+    (OliviaDB/oliviadb#111): for logs, metrics and spans. ``status`` is the HTTP status of the
+    answer (200 for a native answer that carried rows), ``error`` the ``OliviaDbError`` it ended
+    with, if any (``status`` is then the error's). ``traceparent`` is the W3C Trace Context header
+    the request carried, the one the server's own spans are children of. The hook runs on the
+    calling thread after the request; an exception it raises is swallowed (a hook cannot fail a
+    request). Retries inside one call are one event."""
+
+    protocol: Literal["http", "native"]
+    method: str
+    path: str
+    status: int
+    duration: float
+    traceparent: str | None
+    error: OliviaDbError | None = None
+    #: How many times the request was sent (HTTP: 1 plus the retries inside the call; native: 1).
+    attempts: int = 1
+
+    @property
+    def path_template(self) -> str:
+        """The path with every key replaced (``/v1/aggregates/Customer/{key}/Account/{key}``): the
+        form a span name or a metric label may carry, since a key can be personal data."""
+        return path_template(self.path)
+
+    @property
+    def outcome_unknown(self) -> bool:
+        """The write was sent and its answer did not come: read before sending it again."""
+        return isinstance(self.error, OutcomeUnknownError)
+
+
+@dataclass(frozen=True)
+class RetryEvent:
+    """A request that was not done and is sent again (OliviaDB/oliviadb#111), given to the
+    ``on_retry`` hook of an ``OliviaDbClient`` before the client waits and goes on. ``attempt`` is
+    the attempt that failed, from 1; ``error`` why it is sent again (a retryable answer, or no
+    connection to the node); ``wait`` how long the client sleeps first, in seconds (0: another node is
+    tried at once). The path names its keys: use ``path_template`` for a label."""
+
+    protocol: Literal["http", "native"]
+    method: str
+    path: str
+    attempt: int
+    error: OliviaDbError | OSError | http.client.HTTPException
+    wait: float
+
+    @property
+    def path_template(self) -> str:
+        return path_template(self.path)
+
+
+@dataclass(frozen=True)
+class ReconnectEvent:
+    """A native connection made again after the one in use ended, or an attempt to that failed
+    (OliviaDB/oliviadb#111): given to ``add_reconnect_listener`` hooks of the reconnecting clients.
+    ``failures`` is the number of connects that failed in a row before this one; ``error`` is ``None``
+    when it connected, else why this connect failed (the call that wanted it raises it)."""
+
+    failures: int
+    error: BaseException | None = None
+
+
+_FIXED_ROUTES = frozenset(
+    {"memory", "state", "txn", "layouts", "lookup", "search", "changes", "watch", "admin", "data"}
+)
+
+
+def path_template(path: str) -> str:
+    """A request path without its keys (OliviaDB/oliviadb#111): in an aggregate path
+    (``/v1/aggregates/Customer/C1/Account/A2``, or a native request's ``/Customer/C1``) the type
+    names stay and each key becomes ``{key}``; of any other route (``/v1/memory/...``) the first two
+    segments stay and the rest is ``{...}``. The query string is dropped."""
+    base = path.split("?", 1)[0]
+    parts = [x for x in base.split("/") if x]
+    head: list[str] = []
+    if parts[:2] == ["v1", "aggregates"]:
+        head, parts = ["v1", "aggregates"], parts[2:]
+    elif parts[:1] == ["v1"]:
+        keep = parts[:3] if len(parts) > 2 and parts[1] in ("lookup",) else parts[:2]
+        rest = parts[len(keep) :]
+        return "/" + "/".join([*keep, "{...}"] if rest else keep)
+    elif parts and parts[0] in _FIXED_ROUTES:
+        return "/" + "/".join(parts[:1] + (["{...}"] if len(parts) > 1 else []))
+    out = [x if i % 2 == 0 else "{key}" for i, x in enumerate(parts)]
+    return "/" + "/".join(head + out)
+
+
+def _add_listener(current: Any, fn: Callable[[RequestEvent], None]) -> list[Callable[[RequestEvent], None]]:
+    """The hooks of a client with ``fn`` added (several listeners; each is called in order)."""
+    cur = [] if current is None else list(current) if isinstance(current, list | tuple) else [current]
+    return [*cur, fn]
+
+
+def _remove_listener(current: Any, fn: Callable[[RequestEvent], None]) -> Any:
+    cur = [] if current is None else list(current) if isinstance(current, list | tuple) else [current]
+    cur = [h for h in cur if h is not fn]
+    return cur or None
+
+
+#: One ``on_request`` hook, or several (``add_listener``), or none.
+RequestHooks = Callable[[RequestEvent], None] | Sequence[Callable[[RequestEvent], None]] | None
+
+
+#: ``() -> traceparent | None``, asked for each request: the current span's context of an
+#: OpenTelemetry-like tracer. ``None`` sends no header for that request.
+TraceparentSource = Callable[[], str | None]
+
+
+def new_traceparent(sampled: bool = False) -> str:
+    """A fresh W3C ``traceparent`` (``00-<trace id>-<parent id>-<flags>``, W3C Trace Context 3.2):
+    random 16-byte trace id and 8-byte parent id, never all zero. ``sampled`` sets the flag that
+    asks the server to record the trace."""
+    t, p = os.urandom(16).hex(), os.urandom(8).hex()
+    return f"00-{t if int(t, 16) else '1' * 32}-{p if int(p, 16) else '1' * 16}-{'01' if sampled else '00'}"
+
+
+def _traceparent_of(source: str | TraceparentSource | None) -> str | None:
+    if source is None or isinstance(source, str):
+        return source
+    try:
+        return source()
+    except Exception:
+        return None
+
+
+#: The ``logging`` logger of the client (OliviaDB/oliviadb#111): every request is one DEBUG record
+#: when it ends (an error one WARNING), with the event as ``extra={"oliviadb": event}``. Off unless
+#: the logger is enabled for DEBUG. The path of a record names its key: do not keep DEBUG logs
+#: where keys are not for the log's readers.
+LOG = logging.getLogger("oliviadb")
+
+
+def _logging() -> bool:
+    return LOG.isEnabledFor(logging.DEBUG)
+
+
+def otel_traceparent() -> str | None:
+    """The ``traceparent`` of the current OpenTelemetry context (OliviaDB/oliviadb#111), as a
+    ``traceparent=`` source: ``OliviaDbClient(url, token=t, traceparent=otel_traceparent)``. It asks the
+    configured propagator of ``opentelemetry-api`` (W3C Trace Context by default) to write the current
+    context, so the server's spans are children of the caller's current span. ``None`` (no header)
+    when ``opentelemetry-api`` is not installed or there is no valid current span."""
+    try:
+        from opentelemetry import propagate  # type: ignore[import-not-found,unused-ignore]
+    except ImportError:
+        return None
+    carrier: dict[str, str] = {}
+    propagate.inject(carrier)
+    return carrier.get("traceparent")
+
+
+def _call_hooks(hook: Any, ev: Any) -> None:
+    """Calls one hook or several in order; one's failure does not keep the others from hearing."""
+    if hook is not None:
+        for h in hook if isinstance(hook, list | tuple) else (hook,):
+            with contextlib.suppress(Exception):
+                h(ev)
+
+
+def _emit(hook: Any, ev: RequestEvent) -> None:
+    if _logging() or (ev.error is not None and LOG.isEnabledFor(logging.WARNING)):
+        with contextlib.suppress(Exception):
+            LOG.log(
+                logging.WARNING if ev.error is not None else logging.DEBUG,
+                "%s %s %s -> %s in %.1f ms%s",
+                ev.protocol,
+                ev.method,
+                ev.path,
+                ev.status,
+                ev.duration * 1000,
+                f" ({ev.error})" if ev.error is not None else "",
+                extra={"oliviadb": ev},
+            )
+    if hook is not None:
+        for h in hook if isinstance(hook, list | tuple) else (hook,):
+            # One listener's failure does not keep the others from hearing the event.
+            with contextlib.suppress(Exception):
+                h(ev)
+
+
+#: How long, in seconds, a request that was not done is tried again by default: longer than a
+#: failover of a high-availability pair takes with the server's defaults (5.7 s measured).
+RETRY_FOR = 15.0
 
 
 class OliviaDbError(Exception):
@@ -56,6 +255,10 @@ class OliviaDbError(Exception):
     ``OutcomeUnknownError`` (a write that was sent and whose answer did not come: read before you
     write again). The problem's members are ``index``, ``existing``, ``grant``, ``limit``,
     ``field`` and ``target``."""
+
+    #: True when the server answered with this error, as against a client error for a connection
+    #: that ended (the native client sends a retryable refusal again on a new connection).
+    answered = False
 
     def __init__(self, status: int, problem: dict[str, Any]):
         self.status = status
@@ -181,8 +384,15 @@ def _outcome_unknown(detail: str) -> OutcomeUnknownError:
     )
 
 
+class _ConnectFailed(OSError):
+    """A connection could not be made (refused, no route, TLS handshake failed): the request was
+    never sent, so nothing was applied."""
+
+
 def _not_sent(e: BaseException) -> bool:
-    """Whether a failure of ``urlopen`` came before the request was sent: nothing was applied."""
+    """Whether a failure came before the request was sent: nothing was applied."""
+    if isinstance(e, _ConnectFailed):
+        return True
     if isinstance(e, urllib.error.URLError):
         r = e.reason
         return isinstance(r, (ConnectionRefusedError, socket.gaierror, TimeoutError)) or (
@@ -242,14 +452,126 @@ def _object(raw: bytes) -> dict[str, Any]:
     return v
 
 
+#: How many idle connections a client keeps per node (``pool_size``), and for how long: the
+#: server closes a connection with no request in flight after its ``idle_timeout_ms`` (60 s by
+#: default, spec ``server-limits.md`` 9), so one idle for longer than this is not reused.
+POOL_SIZE = 8
+POOL_IDLE_SECONDS = 30.0
+
+
+def _alive(conn: http.client.HTTPConnection) -> bool:
+    """Whether an idle connection is still open: nothing may be waiting on it (an idle connection
+    that is readable has been closed by the server, or sent something it should not)."""
+    sock = conn.sock
+    if sock is None:
+        return False
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            return not sel.select(0)
+    except (OSError, ValueError):
+        return False
+
+
+class _Pool:
+    """The idle keep-alive connections to one node, at most ``size`` of them, the most recently
+    used first (``http.client`` connections: standard library only)."""
+
+    def __init__(self, base: str, size: int, timeout: float, ctx: Any) -> None:
+        u = urllib.parse.urlsplit(base)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError(f"{base}: not an http(s) URL")
+        self.https = u.scheme == "https"
+        self.host = u.hostname
+        self.port = u.port
+        self.prefix = u.path.rstrip("/")
+        self.size = size
+        self.timeout = timeout
+        self.ctx = ctx
+        self._idle: list[tuple[http.client.HTTPConnection, float]] = []
+        self._lock = threading.Lock()
+
+    def take(self) -> tuple[http.client.HTTPConnection, bool]:
+        """An idle connection that is still open (and ``True``), or a new one that is not
+        connected yet (``False``)."""
+        while True:
+            with self._lock:
+                if not self._idle:
+                    break
+                conn, since = self._idle.pop()
+            if time.monotonic() - since <= POOL_IDLE_SECONDS and _alive(conn):
+                return conn, True
+            conn.close()
+        if self.https:
+            return http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout, context=self.ctx), False
+        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout), False
+
+    def give(self, conn: http.client.HTTPConnection) -> None:
+        """Keep a connection whose answer was read to its end, unless the pool is full or the
+        server is closing it."""
+        if conn.sock is not None:
+            with self._lock:
+                if len(self._idle) < self.size:
+                    self._idle.append((conn, time.monotonic()))
+                    return
+        conn.close()
+
+    def close(self) -> None:
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for conn, _ in idle:
+            conn.close()
+
+
+class _Stream:
+    """The open answer of a request that is read as it comes (the events of a watch): iterate it,
+    ``close()`` it or use it in ``with``. It has its own connection, which ``close()`` ends."""
+
+    def __init__(self, resp: Any, conn: http.client.HTTPConnection | None = None) -> None:
+        self._resp = resp
+        self._conn = conn
+
+    def __iter__(self) -> Iterator[bytes]:
+        return cast(Iterator[bytes], iter(self._resp))
+
+    def read(self, n: int = -1) -> bytes:
+        return cast(bytes, self._resp.read(n))
+
+    def close(self) -> None:
+        self._resp.close()
+        if self._conn is not None:
+            self._conn.close()
+
+    def __enter__(self) -> _Stream:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _uses_proxy(base: str) -> bool:
+    """Whether the environment (``https_proxy``, ``no_proxy``, ...) sends requests to this node
+    through a proxy: ``urllib`` honours that, ``http.client`` does not, so such a node is reached
+    through ``urllib`` (a connection per request) as before."""
+    u = urllib.parse.urlsplit(base)
+    return bool(u.scheme in urllib.request.getproxies() and u.hostname and not urllib.request.proxy_bypass(u.hostname))
+
+
 class OliviaDbClient:
     """Client of the network API over HTTPS.
 
-    Thread-safe: create one per process (per installation) and share it across threads. Each
-    request opens its own HTTPS connection (``urllib``), so there is nothing to close and nothing to
-    pool; the next request after a server restart connects again, and with several nodes a refused
-    connection or a retryable 503 moves the client to the primary (failover). Calls block the
-    calling thread; from asyncio use ``asyncio.to_thread``."""
+    Thread-safe: create one per process (per installation) and share it across threads. It keeps
+    up to ``pool_size`` idle connections per node open (HTTP keep-alive, ``http.client``), so a
+    request does not pay a TCP and TLS handshake each time and the server sees few connections;
+    a connection that was idle for more than 30 s or that the server closed is not reused, and a
+    request that never left is not counted as sent. ``close()`` (or ``with``) closes them; the
+    next request after a server restart connects again, and with several nodes a refused
+    connection or a retryable 503 moves the client to the primary (failover). A node that the
+    environment's proxy settings (``https_proxy``) route through a proxy is reached through
+    ``urllib``, one connection per request, as before. Redirects are not followed. Calls block the
+    calling thread; from asyncio use ``asyncio.to_thread``. Under a web framework, one client per
+    process is enough; for a service that makes many small requests the native protocol
+    (``oliviadb.native``) is still faster, since it multiplexes requests on one connection."""
 
     def __init__(
         self,
@@ -260,11 +582,27 @@ class OliviaDbClient:
         ca_file: str | None = None,
         timeout: float = 30.0,
         retries: int = 3,
-        traceparent: str | None = None,
+        retry_for: float = RETRY_FOR,
+        traceparent: str | TraceparentSource | None = None,
+        pool_size: int = POOL_SIZE,
+        on_request: RequestHooks = None,
+        on_retry: Callable[[RetryEvent], None] | Sequence[Callable[[RetryEvent], None]] | None = None,
     ):
         """``base_url``: the server, or the nodes of a high-availability pair (all of them):
         a refused connection or a retryable 503 moves the client to the node the answer
-        names as primary (``oliviadb-primary``), else to the next one."""
+        names as primary (``oliviadb-primary``), else to the next one. ``pool_size``: idle
+        connections kept per node (0: a connection per request).
+
+        A request that was not done is tried again for at least ``retry_for`` seconds (default
+        15, longer than the 5.7 s a failover takes with the server's defaults: ``oliviadb-spec``
+        and the server's ``ha.md``) and for at least ``retries`` rounds of the nodes, whichever
+        ends later. ``retry_for=0`` leaves the count alone.
+
+        ``traceparent``: a W3C ``traceparent`` string sent on every request, or a function asked
+        for each request (``lambda: current_span_traceparent()``; ``None`` sends none), so that the
+        server's spans are children of the caller's. ``on_request(RequestEvent)`` is called when
+        each request ends (method, path, status, duration, the traceparent sent, the error).
+        ``on_retry(RetryEvent)`` is called each time a request is sent again, before the wait."""
         if (token is None) == (api_key is None):
             raise ValueError("give either token or api_key")
         urls = [base_url] if isinstance(base_url, str) else list(base_url)
@@ -275,9 +613,37 @@ class OliviaDbClient:
         self.auth = f"Bearer {token}" if token is not None else f"Token {api_key}"
         self.timeout = timeout
         self.retries = retries
+        self.retry_for = retry_for
         self.traceparent = traceparent
+        self.on_request = on_request
+        self.on_retry = on_retry
+        self._tl = threading.local()
         self.ctx = client_context(ca_file) if ca_file else None
         self._closed = False
+        self._pools: list[_Pool | None] = [
+            None if pool_size <= 0 or _uses_proxy(b) else _Pool(b, pool_size, timeout, self.ctx) for b in self.bases
+        ]
+
+    def add_retry_listener(self, fn: Callable[[RetryEvent], None]) -> OliviaDbClient:
+        """Another ``RetryEvent`` hook next to ``on_retry`` (OliviaDB/oliviadb#111)."""
+        self.on_retry = _add_listener(self.on_retry, fn)  # type: ignore[arg-type,assignment]
+        return self
+
+    def remove_retry_listener(self, fn: Callable[[RetryEvent], None]) -> OliviaDbClient:
+        self.on_retry = _remove_listener(self.on_retry, fn)  # type: ignore[arg-type]
+        return self
+
+    def add_listener(self, fn: Callable[[RequestEvent], None]) -> OliviaDbClient:
+        """Another hook for ``RequestEvent``s next to ``on_request`` (OliviaDB/oliviadb#111): several
+        listeners (a logger, a metrics counter, a tracer) each hear every request, in the order
+        added; one that raises does not keep the others from hearing it. Returns the client."""
+        self.on_request = _add_listener(self.on_request, fn)
+        return self
+
+    def remove_listener(self, fn: Callable[[RequestEvent], None]) -> OliviaDbClient:
+        """Removes a hook added with ``add_listener`` (or the ``on_request`` one itself)."""
+        self.on_request = _remove_listener(self.on_request, fn)
+        return self
 
     # ---- transport ---------------------------------------------------------------
 
@@ -302,7 +668,7 @@ class OliviaDbClient:
         *,
         stream: Literal[True],
         resend: bool | None = None,
-    ) -> http.client.HTTPResponse: ...
+    ) -> _Stream: ...
 
     def _request(
         self,
@@ -312,7 +678,47 @@ class OliviaDbClient:
         headers: dict[str, str] | None = None,
         stream: bool = False,
         resend: bool | None = None,
-    ) -> tuple[int, dict[str, Any]] | http.client.HTTPResponse:
+    ) -> tuple[int, dict[str, Any]] | _Stream:
+        """One request (see ``_request_inner``), reported to ``on_request`` when it ends."""
+        if self.on_request is None and not _logging():
+            return self._request_inner(method, path, body, headers, stream, resend)
+        t0 = time.monotonic()
+        # The source is asked once per request: the header is the one it gave, passed down.
+        sent = headers["traceparent"] if headers and "traceparent" in headers else _traceparent_of(self.traceparent)
+        if sent and not (headers and "traceparent" in headers):
+            headers = {**(headers or {}), "traceparent": sent}
+        status, err = 0, None
+        try:
+            r = self._request_inner(method, path, body, headers, stream, resend)
+            status = 200 if isinstance(r, _Stream) else r[0]
+            return r
+        except OliviaDbError as e:
+            status, err = e.status, e
+            raise
+        finally:
+            _emit(
+                self.on_request,
+                RequestEvent(
+                    "http",
+                    method,
+                    path,
+                    status,
+                    time.monotonic() - t0,
+                    sent,
+                    err,
+                    getattr(self._tl, "attempts", 1),
+                ),
+            )
+
+    def _request_inner(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        stream: bool = False,
+        resend: bool | None = None,
+    ) -> tuple[int, dict[str, Any]] | _Stream:
         """One request with the retry contract of the network API: an answer with ``retryable``
         was not done and goes again (at once to the node a 503 names as primary, else the next
         one, the same node after Retry-After); a request that could not be sent (no connection)
@@ -327,37 +733,47 @@ class OliviaDbClient:
         h = {"Authorization": self.auth, "Accept": "application/json"}
         if data is not None:
             h["Content-Type"] = "application/json"
-        if self.traceparent:
-            h["traceparent"] = self.traceparent
+        tp = None if headers and "traceparent" in headers else _traceparent_of(self.traceparent)
+        if tp:
+            h["traceparent"] = tp
         h.update(headers or {})
         attempt = 0
+        self._tl.attempts = 1
         # With several nodes every one gets its turn before the retries run out.
         budget = self.retries * len(self.bases)
+        deadline = time.monotonic() + self.retry_for
+
+        def may_retry() -> bool:
+            # Failing over takes seconds: a count of attempts alone gave up before it was done.
+            return attempt < budget or time.monotonic() < deadline
+
         while True:
-            req = urllib.request.Request(self.bases[self.cur] + path, data=data, method=method, headers=h)
             try:
-                resp = cast(
-                    http.client.HTTPResponse,
-                    urllib.request.urlopen(req, timeout=None if stream else self.timeout, context=self.ctx),
-                )
+                status, rh, raw = self._exchange(self.cur, method, path, data, h, stream, again)
+                if stream and status < 400:
+                    return cast(_Stream, raw)
+                if status < 400:
+                    return status, _object(cast(bytes, raw))
+                body_bytes = cast(bytes, raw) if not stream else b""
                 if stream:
-                    return resp
-                with resp:
-                    return resp.status, _object(resp.read())
-            except urllib.error.HTTPError as e:
-                raw = e.read()
-                e.close()
+                    body_bytes = cast(_Stream, raw).read()
+                    cast(_Stream, raw).close()
                 try:
-                    problem = _object(raw)
+                    problem = _object(body_bytes)
                 except ValueError:
-                    problem = {"type": "about:blank", "detail": raw.decode(errors="replace"), "retryable": False}
-                err = OliviaDbError.of(e.code, problem)
-                if err.retryable and attempt < budget:
+                    problem = {"type": "about:blank", "detail": body_bytes.decode(errors="replace"), "retryable": False}
+                err = OliviaDbError.of(status, problem)
+                if err.retryable and may_retry():
                     attempt += 1
-                    self._next(e.headers.get("oliviadb-primary"))
+                    self._tl.attempts = attempt + 1
+                    self._next(rh.get("oliviadb-primary"))
                     # A move to another node is tried at once; the same node after its Retry-After.
+                    wait = 0.0
                     if len(self.bases) == 1 or attempt % len(self.bases) == 0:
-                        time.sleep(float(e.headers.get("Retry-After", "1") or 1) * max(1, attempt // len(self.bases)))
+                        wait = float(rh.get("Retry-After", "1") or 1) * max(1, attempt // len(self.bases))
+                    _call_hooks(self.on_retry, RetryEvent("http", method, path, attempt, err, wait))
+                    if wait:
+                        time.sleep(wait)
                     continue
                 raise err from None
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
@@ -366,17 +782,99 @@ class OliviaDbClient:
                     raise _outcome_unknown(f"{method} {path}: no answer ({e})") from e
                 # A node that is down, or a read that got no answer: the next node (only when
                 # there is another).
-                if len(self.bases) == 1 or attempt >= budget:
+                if len(self.bases) == 1 or not may_retry():
                     raise _unavailable(f"{method} {path}: {e}") from e
                 attempt += 1
+                self._tl.attempts = attempt + 1
                 self._next(None)
-                if attempt % len(self.bases) == 0:
-                    time.sleep(0.2 * attempt)
+                wait = 0.2 * attempt if attempt % len(self.bases) == 0 else 0.0
+                _call_hooks(self.on_retry, RetryEvent("http", method, path, attempt, e, wait))
+                if wait:
+                    time.sleep(wait)
+
+    def _exchange(
+        self,
+        node: int,
+        method: str,
+        path: str,
+        data: bytes | None,
+        h: dict[str, str],
+        stream: bool,
+        again: bool,
+    ) -> tuple[int, Any, bytes | _Stream]:
+        """One HTTP exchange with node ``node``: the status, the headers and the body (read to its
+        end, or for ``stream`` the open answer). A connection that is not new may have been closed
+        by the server since it was last used: when that shows before any byte of the answer came
+        and the request may be sent again (``again``: a read, or a write with an idempotency key),
+        it goes once more on a new connection; any other write is never sent again here (it may
+        have been applied: the caller's ``OutcomeUnknownError``)."""
+        pool = self._pools[node]
+        if pool is None:
+            return self._exchange_urllib(self.bases[node], method, path, data, h, stream)
+        while True:
+            conn, reused = pool.take()
+            try:
+                if conn.sock is None:
+                    try:
+                        conn.connect()
+                    except (OSError, http.client.HTTPException) as e:
+                        raise _ConnectFailed(f"{pool.host}: {e}") from e
+                if stream and conn.sock is not None:
+                    conn.sock.settimeout(None)
+                try:
+                    conn.request(method, pool.prefix + path, body=data, headers=h)
+                except (BrokenPipeError, ConnectionResetError) as sent_failed:
+                    # A server that refuses a large body (413) answers and closes before the
+                    # body is sent: the answer is there to read, and it says nothing was
+                    # applied. Without one the failure stands (the request may have been applied).
+                    if data is None:
+                        raise
+                    try:
+                        resp = conn.getresponse()
+                    except (OSError, http.client.HTTPException):
+                        raise sent_failed from None
+                else:
+                    resp = conn.getresponse()
+                if stream:
+                    return resp.status, resp.headers, _Stream(resp, conn)
+                body = resp.read()
+            except BaseException as e:
+                conn.close()
+                stale = reused and isinstance(
+                    e, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
+                )
+                if stale and again:
+                    continue
+                raise
+            pool.give(conn)
+            return resp.status, resp.headers, body
+
+    def _exchange_urllib(
+        self, base: str, method: str, path: str, data: bytes | None, h: dict[str, str], stream: bool
+    ) -> tuple[int, Any, bytes | _Stream]:
+        """``_exchange`` through ``urllib``: a connection per request, the environment's proxies."""
+        req = urllib.request.Request(base + path, data=data, method=method, headers=h)
+        try:
+            resp = cast(
+                http.client.HTTPResponse,
+                urllib.request.urlopen(req, timeout=None if stream else self.timeout, context=self.ctx),
+            )
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            e.close()
+            return e.code, e.headers, raw
+        if stream:
+            return resp.status, resp.headers, _Stream(resp)
+        with resp:
+            return resp.status, resp.headers, resp.read()
 
     def close(self) -> None:
-        """Ends the client: later requests raise ``UnavailableError``. Nothing else needs closing
-        (each request has its connection); also ``with OliviaDbClient(..) as c``."""
+        """Ends the client: its idle connections are closed and later requests raise
+        ``UnavailableError``. Also ``with OliviaDbClient(..) as c``."""
         self._closed = True
+        for pool in self._pools:
+            if pool is not None:
+                pool.close()
 
     def __enter__(self) -> OliviaDbClient:
         return self
@@ -729,8 +1227,11 @@ class OliviaDbClient:
     def watch_read(self, watch_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/watches/{urllib.parse.quote(watch_id)}")[1]
 
-    def events(self, watch_id: str, last_event_id: str | None = None) -> Iterator[Event]:
-        """Server-sent events of a watch, as they come (blocking iterator)."""
+    def events(self, watch_id: str, last_event_id: str | None = None) -> Generator[Event, None, None]:
+        """Server-sent events of a watch, as they come (a blocking generator: ``close()`` it to
+        end the stream). It waits for the next event without a time limit and does not connect
+        again after a dropped connection: call ``events`` again with ``last_event_id`` set to the
+        id of the last event you handled."""
         h = {"Accept": "text/event-stream"}
         if last_event_id is not None:
             h["Last-Event-ID"] = last_event_id

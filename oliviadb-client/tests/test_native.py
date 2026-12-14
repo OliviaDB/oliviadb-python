@@ -171,6 +171,28 @@ class AdminWireTest(unittest.TestCase):
 
 class NativeTest(unittest.TestCase):
     @unittest.skipUnless(ADDR, "OLIVIADB_NATIVE_ADDR not set")
+    def test_a_tree_read_that_each_cuts_is_the_http_answer_with_its_next(self):
+        # Core issue 84: the last ROWS frame sets flag bit 5 and carries the cut listings (spec
+        # native-protocol.md section 6); a client that did not read it failed with P13.
+        host, port = ADDR.rsplit(":", 1)
+        with connect(host, port) as n:
+            shelf = f"Shelf/c{os.getpid()}"
+            http("POST", f"/v1/aggregates/{shelf}", {"fields": {"label": "Cut shelf", "count": 1}})
+            for i in range(1, 4):
+                http("POST", f"/v1/aggregates/{shelf}/Log", {"fields": {"note": f"note {i}"}})
+            http("POST", f"/v1/aggregates/{shelf}/Book/1", {"fields": {"title": "Book", "price": "1.00"}})
+            rows = n.get(shelf, {"tree": "true", "each": "2"})
+            via_http = http("GET", f"/v1/aggregates/{shelf}?tree=true&each=2")
+            self.assertEqual(set(rows.cuts), {f"{shelf}/Log"})
+            self.assertEqual(rows.to_json(False)["next"], via_http["next"])
+            self.assertEqual(rows.to_json(False), via_http)
+            self.assertEqual(len(rows.to_json(False)["children"]["Log"]), 2)
+            # No cut: the bit is clear and there is no next.
+            whole = n.get(shelf, {"tree": "true", "each": "3"})
+            self.assertEqual(whole.cuts, {})
+            self.assertNotIn("next", whole.to_json(False))
+
+    @unittest.skipUnless(ADDR, "OLIVIADB_NATIVE_ADDR not set")
     def test_rows_are_the_http_answer_and_fields_read_without_json(self):
         host, port = ADDR.rsplit(":", 1)
         with connect(host, port) as n:

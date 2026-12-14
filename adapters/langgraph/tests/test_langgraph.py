@@ -111,6 +111,101 @@ class Store(unittest.TestCase):
 
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class LargeValues(unittest.TestCase):
+    """OliviaDB/oliviadb#167: a state document is limited to 1 MiB, a channel is not."""
+
+    def setUp(self):
+        from oliviadb_langgraph import OliviaDBSaver
+
+        self.root = ("lglarge", uuid.uuid4().hex)
+        self.saver = OliviaDBSaver(client(), root=self.root)
+
+    def _put(self, big, thread="big"):
+        from langgraph.checkpoint.base import empty_checkpoint
+
+        cfg = {"configurable": {"thread_id": thread, "checkpoint_ns": ""}}
+        ck = empty_checkpoint()
+        ck["channel_values"] = {"msgs": big}
+        ck["channel_versions"] = {"msgs": "1"}
+        out = self.saver.put(cfg, ck, {"source": "input", "step": 0}, {"msgs": "1"})
+        return ck, out
+
+    def test_channel_over_the_body_limit(self):
+        big = "x" * 3_000_000  # 4 MB of base64: 413 in one document
+        _, cfg = self._put(big)
+        got = self.saver.get_tuple(cfg)
+        self.assertEqual(got.checkpoint["channel_values"]["msgs"], big)
+        self.assertEqual(
+            self.saver.get_tuple({"configurable": {"thread_id": "big"}}).checkpoint["channel_values"], {"msgs": big}
+        )
+
+    def test_pending_write_over_the_limit_keeps_the_first(self):
+        _, cfg = self._put("small")
+        first, second = "a" * 1_500_000, "b" * 1_500_000
+        self.saver.put_writes(cfg, [("msgs", first)], "task1")
+        self.saver.put_writes(cfg, [("msgs", second)], "task1")  # a retried task
+        self.assertEqual(self.saver.get_tuple(cfg).pending_writes, [("task1", "msgs", first)])
+
+    def test_metadata_in_pieces_and_filter(self):
+        from langgraph.checkpoint.base import empty_checkpoint
+
+        self.saver.chunk = 64  # a metadata too long for a piece
+        cfg = {"configurable": {"thread_id": "m", "checkpoint_ns": ""}}
+        out = self.saver.put(cfg, empty_checkpoint(), {"source": "input", "step": 0, "note": "n" * 1000}, {})
+        got = self.saver.get_tuple(out)
+        self.assertEqual(got.metadata["note"], "n" * 1000)
+        self.assertEqual(len(list(self.saver.list(cfg, filter={"note": "n" * 1000}))), 1)
+
+    def test_delete_thread_removes_the_pieces(self):
+        self._put("y" * 1_000_000)
+        self.saver.delete_thread("big")
+        left = list(client().iter_state_namespaces(prefix=list(self.root)))
+        self.assertEqual(left, [])
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class ConcurrentRuns(unittest.TestCase):
+    """OliviaDB/oliviadb#167: two runs of one thread from the same checkpoint lose inputs."""
+
+    def _put(self, saver, parent=None):
+        from langgraph.checkpoint.base import empty_checkpoint
+
+        cfg = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        if parent:
+            cfg["configurable"]["checkpoint_id"] = parent
+        ck = empty_checkpoint()
+        return saver.put(cfg, ck, {"source": "loop", "step": 0}, {}), ck["id"]
+
+    def test_second_run_from_the_same_checkpoint_is_refused(self):
+        from oliviadb_langgraph import ConcurrentRunError, OliviaDBSaver
+
+        saver = OliviaDBSaver(client(), root=("lgconc", uuid.uuid4().hex), single_writer=True)
+        _, first = self._put(saver)
+        self._put(saver, first)  # run A continues the thread
+        with self.assertRaises(ConcurrentRunError):
+            self._put(saver, first)  # run B started from the same checkpoint
+        self.assertEqual(len(list(saver.list({"configurable": {"thread_id": "t"}}))), 2)
+
+    def test_a_retried_put_is_not_a_second_run(self):
+        from langgraph.checkpoint.base import empty_checkpoint
+        from oliviadb_langgraph import OliviaDBSaver
+
+        saver = OliviaDBSaver(client(), root=("lgconc", uuid.uuid4().hex), single_writer=True)
+        cfg = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        ck = empty_checkpoint()
+        saver.put(cfg, ck, {"source": "input", "step": 0}, {})
+        saver.put(cfg, ck, {"source": "input", "step": 0}, {})
+
+    def test_forks_are_allowed_by_default(self):
+        from oliviadb_langgraph import OliviaDBSaver
+
+        saver = OliviaDBSaver(client(), root=("lgconc", uuid.uuid4().hex))
+        _, first = self._put(saver)
+        self._put(saver, first)
+        self._put(saver, first)
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class ExampleAgent(unittest.TestCase):
     def test_state_and_memory_persist(self):
         from support_agent import build

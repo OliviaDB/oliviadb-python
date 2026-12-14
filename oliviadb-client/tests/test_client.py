@@ -119,6 +119,12 @@ class ClientTest(unittest.TestCase):
 
     def test_erasure_needs_confirmation(self):
         admin = OliviaDbClient(URL, api_key=os.environ["OLIVIADB_ADMIN_KEY"])
+        # The subject must be one the store holds: an unknown one is a 404 at this first step,
+        # before another administrator is asked (core issue 161; spec/memory-index.md, Erasure).
+        with self.assertRaises(OliviaDbError) as nf:
+            admin.erase_subject("Nobody")
+        self.assertEqual(nf.exception.status, 404)
+        self.oliviadb.remember("py", "Nobody was here.", step_id="py-erase", entities=["Nobody"])
         r = admin.erase_subject("Nobody")
         self.assertIn("url", r["input_required"]["confirm"]["params"])
         with self.assertRaises(OliviaDbError) as e:

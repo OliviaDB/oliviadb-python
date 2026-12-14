@@ -26,6 +26,9 @@ OLIVIADB_SERVER_URL=http://127.0.0.1:8080 OLIVIADB_API_KEY=... OLIVIADB_ADMIN_KE
 | `ai-sdk` (`@olivia-db/ai-sdk`) | AI SDK 7.0.185: tools (`tool`), language model middleware v4 (`wrapLanguageModel`), chat persistence (the SDK has no memory interface; its "Memory" docs describe tools and model wrappers) | agent memory: recall and remember as tools and around every call; agent state: UI messages per chat | with the SDK's `MockLanguageModelV4`: a fact remembered through a tool and recalled through another; an earlier exchange recalled into the system prompt; chats saved and loaded |
 | `mem0-compat` (tests only) | Mem0's REST API as its own client `mem0ai` 2.2.1 calls it (no package: applications point `MemoryClient(host=...)` at OliviaDB) | `oliviadb-server`'s Mem0 routes over agent state | the official client's calls with Mem0's response shapes (see `docs/network-api.md`) |
 
+The adapters are installed one per environment: `crewai` (crewai 1.15 requires `openai<3`) and
+`openai-agents` (0.26 requires `openai>=3`) cannot be resolved by pip together.
+
 Interfaces are read from the installed packages of the versions named (signatures and the
 reference implementations they ship, such as LangGraph's `InMemorySaver`), not from memory;
 the packages pin the tested major versions.

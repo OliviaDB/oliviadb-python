@@ -47,6 +47,14 @@ app = graph.compile(
 print(app.invoke({"text": "hello"}, {"configurable": {"thread_id": "demo"}})["reply"])
 ```
 
+## Concurrent runs of one thread
+
+LangGraph does not serialize the runs of a thread: two runs that start from the same checkpoint
+both save a child of it, and one run's inputs are lost from the history. `OliviaDBSaver(client,
+single_writer=True)` lets a checkpoint take one child: a second run raises `ConcurrentRunError`
+before it writes. It also refuses forking a thread from an older checkpoint (time travel), so it
+is off by default.
+
 ## Links
 
 * Documentation: <https://docs.olivia-db.com/>

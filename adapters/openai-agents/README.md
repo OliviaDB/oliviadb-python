@@ -14,6 +14,9 @@ pip install oliviadb-openai-agents
 
 Python 3.10 or later.
 
+Install it in its own environment, apart from `oliviadb-crewai`: openai-agents 0.26 requires
+`openai>=3` and crewai 1.15 requires `openai<3`, so pip cannot resolve both together.
+
 ## Example
 
 A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data

@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Any
 
 from crewai.memory.types import MemoryRecord, ScopeInfo
-from oliviadb import OliviaDbClient
+from oliviadb import OliviaDbClient, OliviaDbError
 
 __all__ = ["OliviaDBStorage"]
 
@@ -33,6 +33,32 @@ class OliviaDBStorage:
     def __init__(self, client: OliviaDbClient, *, root: Sequence[str] = ("crewai", "memory")):
         self.c = client
         self.root = list(root)
+        self._dim: int | None = None
+
+    def _check_dimension(self, dims: set[int], *, write: bool) -> None:
+        """OliviaDB takes vectors of any length, and a search over a mixed set silently ranks
+        them wrongly: the first vector length written is kept under the root, and every later
+        write and search must have it (`ValueError`)."""
+        if len(dims) > 1:
+            raise ValueError(f"embeddings of different lengths: {sorted(dims)}")
+        if not dims:
+            return
+        (n,) = dims
+        if self._dim is None:
+            where = [*self.root, "~meta"]
+            got = self.c.state_get(where, "dimension")
+            if got is None and write:
+                try:
+                    self.c.state_put(where, "dimension", {"n": n}, index=False, expected_version=0)
+                    got = {"value": {"n": n}}
+                except OliviaDbError as e:
+                    if e.status not in (409, 412):
+                        raise
+                    got = self.c.state_get(where, "dimension")
+            if got is not None:
+                self._dim = int(got["value"]["n"])
+        if self._dim is not None and self._dim != n:
+            raise ValueError(f"embedding of length {n}, but this memory holds embeddings of length {self._dim}")
 
     def _ns(self, scope: str | None) -> list[str]:
         return self.root + _parts(scope) + ["~records"]
@@ -66,10 +92,12 @@ class OliviaDBStorage:
     # ---- StorageBackend -----------------------------------------------------------
 
     def save(self, records: list[MemoryRecord]) -> None:
+        self._check_dimension({len(r.embedding) for r in records if r.embedding}, write=True)
         for r in records:
             self.c.state_put(self._ns(r.scope), r.id, self._doc(r), index=["content"], vector=r.embedding)
 
     def update(self, record: MemoryRecord) -> None:
+        self._check_dimension({len(record.embedding)} if record.embedding else set(), write=True)
         for ns in self._where(record.id):
             if ns != self._ns(record.scope):
                 self.c.state_delete(ns, record.id)
@@ -93,6 +121,7 @@ class OliviaDBStorage:
         limit: int = 10,
         min_score: float = 0.0,
     ) -> list[tuple[MemoryRecord, float]]:
+        self._check_dimension({len(query_embedding)} if query_embedding else set(), write=False)
         want = limit * 3 if (categories or metadata_filter) else limit
         # Any limit: pages of at most 1000 followed by the server's cursors, read as far as needed.
         pages = self.c.iter_state_search(self._prefix(scope_prefix), vector=list(query_embedding), page=min(want, 1000))
@@ -154,6 +183,8 @@ class OliviaDBStorage:
         return len(self._all(scope_prefix))
 
     def reset(self, scope_prefix: str | None = None) -> None:
+        if not _parts(scope_prefix):
+            self._dim = None
         self.c.state_delete(self._prefix(scope_prefix), None, True)
 
     # ---- async variants ---------------------------------------------------------------

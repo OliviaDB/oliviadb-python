@@ -8,16 +8,126 @@ server releases).
 
 ## [Unreleased]
 
-### Fixed
+## [0.5.0] - 2026-12-14
 
-- `ReconnectingNativeClient` sent a write again when the server refused it (503, `retryable` false)
-  and then closed the connection. It now sends again only what the client itself reports as not
-  sent, or a refusal the server marks `retryable`.
+### Breaking
+
+- Generated `Patch` fields default to `UNSET` (exported from `oliviadb.dsl`) instead of `None`; passing `None`
+  for a required field raises `ValueError` naming the field (`Patch(x=None)` clears only an `optional` field;
+  an empty `Patch` raises `ValueError` instead of sending a no-op update). Migration: omit fields that are not
+  being updated instead of passing `None`. Refs OliviaDB/oliviadb#110.
+- A unique `lookup` returns `LookupHit[R] | None` (`path`, `record`, `root`) instead of `R | None`. Migration:
+  read `hit.root` (or `hit.record`). Refs OliviaDB/oliviadb#150.
+- `NativeClient.agg_erase_subject` takes `request_state` for second-admin confirmation (the first call answers
+  202 with the `request_state` to send back). Migration: pass `None` first, then send the returned state after
+  another admin confirms.
+- Regenerate typed code with the 0.5.0 generator (`oliviadb codegen --lang python`).
+
+### Added
+
+- Typed listing aggregates `db.sum`, `db.min`, and `db.max` (and `AsyncDb` equivalents;
+  `db.sum(Note.all(), Note.Fields.amount)`): `Field` and `SumField` handles generated per stored field the
+  profile shows (`sum` only for integer `int` and exact `Decimal` fields, `None` when empty, pages combined at
+  one `as_of` version). Refs OliviaDB/oliviadb#114.
+- Asyncio native protocol and thread-free typed `AsyncDb` (Refs OliviaDB/oliviadb#105, #104):
+  - `oliviadb.native_async.AsyncNativeClient`, `AsyncChanges`, and `ReconnectingAsyncNativeClient` (`.tcp(...)`,
+    `.tls(...)`, `asyncio.sleep` back-off, `observe(...)`, `CANCEL` on task cancellation or stream close).
+  - `oliviadb.aio.AsyncDb.native(client)`: every typed method (`get`, `list`, `insert`, `put`, `update`,
+    `delete`, `lookup`, `search`, `get_many`, `count`, `insert_many`, `list_include`, `list_all`,
+    `watch_stream`, `txn` with `Txn.get_async` / `update_checked_async`, and `run_txn` with `async def`) runs
+    directly on the event loop without executor threads, cancelling in-flight server requests when the task is
+    cancelled (`AsyncDb(blocking_db)` remains available for HTTP on worker threads).
+- Observability, OpenTelemetry, logging, and lifecycle hooks (Refs OliviaDB/oliviadb#111):
+  - `OliviaDbClient(traceparent=...)` callback, `new_traceparent()`, `oliviadb.otel_traceparent` reading the
+    active `opentelemetry-api` context, `on_request(RequestEvent)` and `add_listener` / `remove_listener` across
+    `OliviaDbClient`, `NativeClient`, `AsyncNativeClient`, and reconnecting clients, `RequestEvent.attempts`,
+    `.outcome_unknown`, and `.path_template` / `path_template(path)`.
+  - `OliviaDbClient(on_retry=fn)` / `add_retry_listener` (`RetryEvent`) and `add_reconnect_listener`
+    (`ReconnectEvent`) on `ReconnectingNativeClient` and `ReconnectingAsyncNativeClient`.
+  - `logging.getLogger("oliviadb")` (`oliviadb.LOG`): logs each completed request at `DEBUG` (`WARNING` on
+    failure) with `record.oliviadb` when enabled (keep `DEBUG` logs restricted where record keys are sensitive).
+- Schema constraints as `typing.Annotated` metadata (`oliviadb.constraints`: `MaxLen`, `MinLen`, `Ge`, `Le`
+  using `annotated-types` when installed for Pydantic support, and `Digits`) and client-side write validation in
+  `encode_fields` (`F.limit`, `check_limit`, raising `InvalidRequestError`). Refs OliviaDB/oliviadb#120.
+- Optional fields: native protocol descriptor `presence` section (absent fields decode as `None`), `T | None`
+  models, and `Patch(x=None)` clearing optional fields. Refs OliviaDB/oliviadb#148.
+- Code-first schemas: `oliviadb.schema` (dataclasses with metadata) emits `.olv` text; `oliviadb-schema` and
+  `python -m oliviadb.schema` write and plan it with `oliviadb schema plan`; `Schema.deploy_dev` provides opt-in
+  (`OLIVIADB_DEV_AUTO_DEPLOY=1`) development-only deploy refusing incompatible changes.
+- Typed queries beyond keys (`native-protocol.md` 4.5, 4.6): `Filterable`, typed `where` and `count` on `Db.list`
+  and `Db.count`, and `Index.name_range(..)` with `lookup_page` and `lookup_count` (sync and `AsyncDb`). Refs
+  OliviaDB/oliviadb#114.
+- `db.get_many(paths, tree=, each=, as_of=)` (`POST /v1/aggregates:batchGet`, native `BATCH_GET`, returning
+  `Batch` / `BatchItem`) and `db.list_include(Account.all(), lambda a: a.customer, Customer.of)` (`Included`:
+  `page`, `targets`, `failed`, `get(ref)`, with generated `of(ref)`). Refs OliviaDB/oliviadb#116.
+- `db.insert_many(coll, items, chunk=100, concurrency=1)` (and `AsyncDb.insert_many`): chunked inserts (one
+  transaction per chunk) with per-node outcomes (`InsertedMany`, `ItemOutcome`). Refs OliviaDB/oliviadb#117.
+- Paging and resumable backfills: `Db.list_all`, `db.next(page)` / `Page.following()` at one snapshot (Refs
+  OliviaDB/oliviadb#104); `Db.list_pages(..., resume=token, snapshot=False)` and `examples/backfill.py` for
+  unpinned resumable backfills (Refs OliviaDB/oliviadb#118).
+- `oliviadb.testing.OliviaDbContainer` for tests (schema, keys, TLS, `restart_with`, `cli`). Refs
+  OliviaDB/oliviadb#119.
+- `OliviaDbContainer.fresh_tenant()` (a tenant of its own per test: a bearer JWT of the container's test issuer, no
+  restart or new key) and an NDJSON fixture loader (`load_ndjson`, atomic batches through `POST /v1/txn`). Refs
+  OliviaDB/oliviadb#119.
+- `db.put(coll, new)` and `t.put`: upsert in one transaction gated by `Puttable`, with `Written.op` and
+  `Written.ops` reporting `insert` or `update`. Refs OliviaDB/oliviadb#115.
+- `json_default` for `json.dumps(model, default=json_default)` (models, pages, decimals, timestamps, enums,
+  references, large integers; works out of the box with FastAPI and Flask). Refs OliviaDB/oliviadb#112.
+- `Written.results_omitted` for committed writes whose native reply exceeded `max_frame`. Refs
+  OliviaDB/oliviadb#171.
+- Typed tree reads (`Db.get_cuts`, `Cut`, `cuts_of`, empty `after` continuation). Refs OliviaDB/oliviadb#15.
+- Typed DSL parity and conformance: model `path` and `model.node()`, `CollPath.grant_limit` client-side check,
+  `Txn.check`, `Txn.update_as` / `Txn.insert_bound`, `Bound.value_in(written)`, `Written.values`, and the
+  specification's cross-language conformance cases (`conformance/value-text.json`). Refs OliviaDB/oliviadb#150.
+- `ReconnectingNativeClient.tls(...)` next to `.tcp(...)`, exponential reconnect back-off (50 ms doubling to
+  2 s) without holding the lock while connecting, and send timeouts (`SO_SNDTIMEO`) inherited from
+  `connect_tcp` / `connect_tls`. Refs OliviaDB/oliviadb#106.
+- Adapters: LangGraph `OliviaDBSaver` splits values/writes/checkpoints/metadata over 256 K characters into
+  pieces and adds opt-in `single_writer=True` raising `ConcurrentRunError` on concurrent thread runs from the
+  same checkpoint; CrewAI `OliviaDBStorage` enforces a consistent embedding length per memory (checking before
+  moving records on update); documented separate installation of `crewai` and `openai-agents`. Refs
+  OliviaDB/oliviadb#167.
+- Python 3.13 added to the CI matrix.
 
 ### Changed
 
-- `NativeClient.agg_erase_subject` takes `request_state`: erasing a data subject needs another
-  admin principal's confirmation (the first call answers 202 with the state to send back).
+- `OliviaDbClient` reuses HTTP keep-alive connections (up to `pool_size = 8` idle per node via `http.client`,
+  discarding connections idle over 30 s or closed by the server; proxied nodes continue to use `urllib`,
+  redirects not followed). Refs OliviaDB/oliviadb#110, #152.
+- `SchemaMismatchError` on a node read with older generated code names the node
+  (`node Customer/C1/Account/A2: ...`), not only the type. Refs OliviaDB/oliviadb#85.
+- Dependency updates: updated `setuptools` requirement in `adapters/mem0-compat` to permit `84.2.1`.
+
+### Fixed
+
+- `where` conditions passed as a `Ref`, `Cmp`, or enum member serialise correctly (previously `Ref`/`Cmp` raised
+  `TypeError` and enums used their Python name instead of schema name). Refs OliviaDB/oliviadb#114.
+- Oversized HTTP bodies refused with 413 raise `OliviaDbError` (status 413) instead of `OutcomeUnknownError`,
+  reading the server response even after `EPIPE` or reset on multi-MiB bodies. Refs OliviaDB/oliviadb#175.
+- `ReconnectingNativeClient` retries on a new connection whenever the server returns a retryable refusal
+  (instead of waiting for the reader to observe EOF) and no longer retries non-retryable 503 writes when the
+  server closes the connection.
+- Native connection failures (handshake timeout, TLS failure, missing `oliviadb/1` ALPN) raise
+  `NativeConnectError` (an `UnavailableError` / `OliviaDbError` subclass and still a `ConnectionError`). Refs
+  OliviaDB/oliviadb#106, #110.
+- `Changes.close()` wakes a blocked `next()` in another thread (`StopIteration`) instead of hanging;
+  `NativeProtocolError` inherits from `OliviaDbError`; `events()` is typed as a generator and documents that it
+  does not reconnect; module docs clarify masked text fields and empty child lists on non-tree reads. Refs
+  OliviaDB/oliviadb#110, #153.
+- Transactions are sealed when sent (`with db.txn()`, `run_txn`): operations added afterwards raise
+  `TxnClosedError`. Refs OliviaDB/oliviadb#107.
+- Native tree reads cut by `each` or tree limit no longer fail with protocol error P13 (`Rows.cuts` reads flag
+  bit 5 and populates tree JSON `next`). Refs OliviaDB/oliviadb#15, #84.
+- Code generated before an enum was widened reads known members and raises `SchemaMismatchError` (naming node,
+  field, member, and layout) only on nodes holding a new member. Refs OliviaDB/oliviadb#85.
+- `NativeClient.connect_tcp`, `connect_tls`, and `ReconnectingNativeClient.tcp` enforce a connect/handshake
+  timeout (default `CONNECT_TIMEOUT`, 30 s) so silent nodes fail over instead of hanging. Refs
+  OliviaDB/oliviadb#106, #159.
+- `NativeClient` honours `max_frame` (local 413 without closing the shared connection) and `max_streams` (queues
+  in-flight requests instead of receiving 429) from `READY`. Refs OliviaDB/oliviadb#175, #176.
+- `OliviaDbClient` retries unfinished requests for `retry_for` seconds (default 15) as well as `retries` rounds,
+  whichever ends later, to cover failovers. Refs OliviaDB/oliviadb#158.
 
 ## [0.4.0] - 2026-12-10
 

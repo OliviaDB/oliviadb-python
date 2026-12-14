@@ -98,8 +98,11 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
 else
   OLIVIADB_CORE=${OLIVIADB_CORE:-../oliviadb}
   OLIVIADB_TARGET=${OLIVIADB_TARGET:-$OLIVIADB_CORE/target}
-  cargo build -q --release --manifest-path "$OLIVIADB_CORE/Cargo.toml" --target-dir "$OLIVIADB_TARGET" -p oliviadb-server
+  cargo build -q --release --manifest-path "$OLIVIADB_CORE/Cargo.toml" --target-dir "$OLIVIADB_TARGET" -p oliviadb-server -p oliviadb-ops
+  # The schema tools of the code-first tests (oliviadb schema check|plan, oliviadb codegen) and a server to start.
+  export OLIVIADB_CLI="$OLIVIADB_TARGET/release/oliviadb" OLIVIADB_SERVER_BIN="$OLIVIADB_TARGET/release/oliviadb-server"
   OLIVIADB_TEST_DIR=$(mktemp -d)
+  export OLIVIADB_TEST_DIR  # tools/spawn-server.py copies its configuration
   _port=$(oliviadb_free_port)
   _nport=$(oliviadb_free_port)
   # The schema of the native protocol's contract tests (tools/sdk.olv); HTTP and the native

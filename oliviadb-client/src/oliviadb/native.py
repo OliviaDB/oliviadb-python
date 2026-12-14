@@ -24,19 +24,37 @@ status and problem document), ``NativeProtocolError`` or ``OSError``.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import queue
 import socket
 import ssl
 import struct
+import sys
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, TypeVar
 
-from . import OliviaDbError, UnavailableError, _outcome_unknown, _unavailable
+from . import (
+    OliviaDbError,
+    ReconnectEvent,
+    RequestEvent,
+    RequestHooks,
+    TraceparentSource,
+    UnavailableError,
+    _add_listener,
+    _call_hooks,
+    _emit,
+    _logging,
+    _outcome_unknown,
+    _remove_listener,
+    _traceparent_of,
+    _unavailable,
+)
 from ._tls import client_context
 
 _T = TypeVar("_T")
@@ -69,8 +87,28 @@ _Str = str
 _Int = int
 
 
-class NativeProtocolError(Exception):
-    """A frame the server sent that this client cannot read (a protocol error)."""
+class NativeProtocolError(OliviaDbError):
+    """A frame the server sent that this client cannot read (a protocol error). It is an
+    ``OliviaDbError`` (status 0: no HTTP status), so one ``except OliviaDbError`` covers it."""
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(0, {"type": "native-protocol-error", "detail": detail})
+
+    def __str__(self) -> str:
+        return str(self.detail)
+
+
+class NativeConnectError(UnavailableError, ConnectionError):
+    """The connection could not be made: no answer to the handshake, a TLS handshake that failed
+    (a certificate the CA does not vouch for) or a server that did not select ALPN ``oliviadb/1``.
+    Nothing was sent, so nothing was applied. It is an ``OliviaDbError`` (``UnavailableError``,
+    status 503) and still a ``ConnectionError`` (an ``OSError``), so either ``except`` sees it."""
+
+    def __init__(self, detail: str) -> None:
+        UnavailableError.__init__(self, 503, {"type": "unavailable", "detail": detail, "retryable": True})
+
+    def __str__(self) -> str:
+        return str(self.detail)
 
 
 def _text(b: bytes) -> str:
@@ -207,6 +245,9 @@ class Field:
     #: The type as the descriptor writes it (``string(80)``, ``decimal(18,2)``, the canonical
     #: JSON of an enum or a reference).
     type_text: str = ""
+    #: An optional field: the byte of the presence bytes in the fixed area and the bit in it
+    #: (spec section 5, ``presence``); a set bit means the field has a value.
+    presence: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -298,6 +339,12 @@ def _describe(body: bytes) -> tuple[int, Desc]:
     for _ in range(r.varint()):
         c = r.u16()
         children[c] = r.str()
+    # The optional trailing ``presence`` section: a descriptor of a layout without optional fields
+    # ends after ``children``.
+    if r.p < len(r.b):
+        for _ in range(r.varint()):
+            number, byte, bit = r.varint(), r.varint(), r.u8()
+            fields = [replace(f, presence=(byte, bit)) if f.number == number else f for f in fields]
     return id_, Desc(layout, type_path, bucket, ordinal, key, fixed, fields, defaults, children)
 
 
@@ -466,8 +513,15 @@ class Node:
         except UnicodeDecodeError:
             return False
 
+    def _absent(self, f: Field) -> bool:
+        """An optional field without a value in this node."""
+        if f.presence is None:
+            return False
+        b = self._span(f.presence[0], 1)
+        return b is None or (b[0] >> f.presence[1]) & 1 == 0
+
     def _bytes_of(self, f: Field) -> bytes | None:
-        if f.shown != 1 or not self._present(f):
+        if f.shown != 1 or not self._present(f) or self._absent(f):
             return None
         if f.tail:
             t = self._tails()
@@ -586,12 +640,19 @@ class Node:
         for f in self.desc.fields:
             v = self.json(f)
             # A float64 that is not finite shows as null; any other None is a field not shown.
-            if v is not None or (f.type.kind == "float64" and f.shown == 1 and self._bytes_of(f) is not None):
+            if (
+                v is not None
+                or (f.type.kind == "float64" and f.shown == 1 and self._bytes_of(f) is not None)
+                or (f.shown == 1 and self._present(f) and self._absent(f))
+            ):
                 fields[f.name] = v
         if defaults:
             for f, b in self.desc.defaults:
                 if f.shown == 1:
-                    if f.tail:
+                    if not b:
+                        # An empty default of a shown field: it is optional, and absent.
+                        fields[f.name] = None
+                    elif f.tail:
                         fields[f.name] = ""
                     else:
                         n = Node(self.desc, 0, b"", b, [], [], None, None, None, None)
@@ -767,7 +828,9 @@ def trimmed(desc: Desc, data: bytes) -> list[tuple[int, int, int, int]]:
 # ---- results ----
 
 
-def _head(b: bytes) -> tuple[int, int | None, str | None, str | None, tuple[int, bool] | None, int | None]:
+def _head(
+    b: bytes,
+) -> tuple[int, int | None, str | None, str | None, tuple[int, bool] | None, int | None, dict[str, str]]:
     r = _Rd(b)
     f = r.u8()
     version = r.u64() if f & 1 else None
@@ -775,7 +838,14 @@ def _head(b: bytes) -> tuple[int, int | None, str | None, str | None, tuple[int,
     base = r.str() if f & 4 else None
     applied = (r.u64(), r.u8() == 1) if f & 8 else None
     tokens = r.u64() if f & 16 else None
-    return r.p, version, nxt, base, applied, tokens
+    # Bit 5: the listings a tree read's ``each`` cut, each with the ``next`` that continues it
+    # (spec native-protocol.md section 6, "cuts").
+    cuts: dict[str, str] = {}
+    if f & 32:
+        for _ in range(r.varint()):
+            listing = r.str()
+            cuts[listing] = r.str()
+    return r.p, version, nxt, base, applied, tokens, cuts
 
 
 @dataclass
@@ -790,6 +860,9 @@ class Rows:
     base: str = ""
     applied_through: tuple[int, bool] | None = None
     tokens: int | None = None
+    #: The listings a tree read's ``each`` cut, by canonical path, with the ``next`` that continues
+    #: each; empty: nothing was cut.
+    cuts: dict[str, str] = field(default_factory=dict)
 
     def entries(self) -> Iterator[Node | PathEntry]:
         """Every entry (node, or LOOKUP's path-only entry) in order."""
@@ -840,6 +913,9 @@ class Rows:
             raise NativeProtocolError("a node read without its node")
         v = tops.pop()
         v["version"] = version
+        if self.cuts:
+            # The HTTP form: "next": {"<listing path>": "<next>"}, one member per cut listing.
+            v["next"] = dict(self.cuts)
         return v
 
 
@@ -892,7 +968,14 @@ def _problem(body: bytes) -> OliviaDbError:
     except ValueError as e:
         raise NativeProtocolError(str(e)) from None
     s = p.get("status") if isinstance(p, dict) else None
-    return OliviaDbError.of(s if isinstance(s, int) and s != 0 else st, p if isinstance(p, dict) else {})
+    return _answered(OliviaDbError.of(s if isinstance(s, int) and s != 0 else st, p if isinstance(p, dict) else {}))
+
+
+def _answered(e: OliviaDbError) -> OliviaDbError:
+    """Marks an error the server answered with (as against one the client made for a connection
+    that ended): ``ReconnectingNativeClient`` sends a retryable refusal again on another connection."""
+    e.answered = True
+    return e
 
 
 class _Closed:
@@ -907,8 +990,16 @@ class _Closed:
 
 _Received = tuple[int, int, bytes, Mapping[int, Desc]] | _Closed
 
+#: Put in a stream's queue by ``Changes.close()`` to wake a reader that is waiting on it.
+_STOP: Any = object()
+
 #: The default time a request waits for its answer, in seconds.
 REQUEST_TIMEOUT = 30.0
+
+#: How long the connection and the handshake of a native connection may take, in seconds: a node that
+#: accepts the connection and never answers fails after this (``NativeConnectError``) instead of hanging,
+#: and ``ReconnectingNativeClient.tcp`` goes on to the next node.
+CONNECT_TIMEOUT = 30.0
 
 
 def _lost(r: _Closed, mutating: bool) -> OliviaDbError:
@@ -925,7 +1016,7 @@ def _lost(r: _Closed, mutating: bool) -> OliviaDbError:
 def _mutating(route: int, params: Mapping[str, str]) -> bool:
     """Whether a request on this route can change data (and so may have been applied when no
     answer came)."""
-    if route in (0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0D, 0x0E):
+    if route in (0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0D, 0x0E, 0x12):
         return False
     if route == 0x08:
         return params.get("method") != "GET"
@@ -933,6 +1024,51 @@ def _mutating(route: int, params: Mapping[str, str]) -> bool:
 
 
 _ALPN = "oliviadb/1"
+
+
+def _observed(f: Callable[..., _T]) -> Callable[..., _T]:
+    """Gives a request method (``self, route, path, params, body``) the client's tracing: the
+    ``traceparent`` parameter and the ``on_request`` event."""
+
+    @functools.wraps(f)
+    def run(self: NativeClient, route: int, path: str, params: Mapping[str, str], body: Any) -> _T:
+        if self.on_request is None and self.traceparent is None and not _logging():
+            return f(self, route, path, params, body)
+        tp = _traceparent_of(self.traceparent)
+        if tp:
+            params = {**params, "traceparent": tp}
+        t0 = time.monotonic()
+        status, err = 0, None
+        try:
+            r = f(self, route, path, params, body)
+            status = r[0] if isinstance(r, tuple) and r and isinstance(r[0], int) else 200
+            return r
+        except OliviaDbError as e:
+            status, err = e.status, e
+            raise
+        finally:
+            _emit(
+                self.on_request,
+                RequestEvent(
+                    "native", _ROUTES.get(route, f"{route:#04x}"), path, status, time.monotonic() - t0, tp, err
+                ),
+            )
+
+    return run
+
+
+#: The route bytes' names (spec native-protocol.md section 4), for ``RequestEvent.method``.
+_ROUTES = {
+    0x01: "GET",
+    0x02: "LOOKUP",
+    0x03: "SEARCH",
+    0x04: "TXN",
+    0x05: "WRITE",
+    0x08: "PROPOSAL",
+    0x09: "VECTOR_SEARCH",
+    0x0A: "LAYOUT_GET",
+    0x12: "BATCH_GET",
+}
 
 
 class _Link:
@@ -954,6 +1090,12 @@ class _Link:
         self.rfile = sock.makefile("rb")
         self.keepalive = KEEPALIVE
         self.wake = threading.Event()
+        #: From READY: the largest frame the server accepts, and the requests in flight it
+        #: accepts on a connection (defaults of spec ``native-protocol.md`` section 3).
+        self.max_frame = 1 << 20
+        self.max_streams = 1024
+        #: Signalled when a stream ends or the connection does; shares ``slock``.
+        self.slots = threading.Condition(self.slock)
 
     def read_frame(self) -> tuple[int, int, bytes] | None:
         h = self.rfile.read(4)
@@ -1004,6 +1146,7 @@ class _Link:
                 self.closed = why
             why = self.closed
             qs = list(self.streams.values())
+            self.slots.notify_all()
         for q in qs:
             q.put(_Closed(why, True))
         with contextlib.suppress(OSError):
@@ -1026,6 +1169,18 @@ class _Link:
                     self.sock.sendall(ping)
             except OSError:
                 return
+
+
+def _send_timeout(sock: socket.socket, seconds: float) -> None:
+    """Limits each send on a blocking socket (SO_SNDTIMEO) without limiting reads, which a socket's
+    ``settimeout`` would."""
+    if sys.platform == "win32":
+        packed = struct.pack("I", int(seconds * 1000))
+    else:
+        whole = int(seconds)
+        packed = struct.pack("ll", whole, int((seconds - whole) * 1_000_000))
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, packed)
 
 
 def _close_link(link: _Link, why: str) -> None:
@@ -1057,6 +1212,8 @@ class NativeClient:
     read before you write again. A ``Changes`` stream is read by one thread at a time."""
 
     def __init__(self, sock: socket.socket, scheme: str, credential: str) -> None:
+        # The socket's timeout (set by the connect methods) limits the handshake; the connection is
+        # blocking afterwards (a request has its own timeout, ``timeout()``).
         link = _Link(sock)
         self._link = link
         self._sock = sock
@@ -1065,7 +1222,7 @@ class NativeClient:
         self._streams = link.streams
         self._layouts = link.layouts
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.4.0")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.0")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
@@ -1078,11 +1235,29 @@ class NativeClient:
                     raise _problem(body[4:])
                 if o != want:
                     raise NativeProtocolError(f"opcode {o:#04x} in the handshake")
-        except BaseException:
+                if o == _READY:
+                    # stream id, then `version u16; server str; max_frame u32; options`.
+                    r = _Rd(body, 4)
+                    r.u16()
+                    r.lp()
+                    link.max_frame = r.u32()
+                    for _ in range(r.varint()):
+                        k, v = r.str(), r.str()
+                        if k == "max_streams" and v.isdigit() and int(v) > 0:
+                            link.max_streams = int(v)
+        except BaseException as e:
             # A failed handshake leaves no open socket behind.
             link.rfile.close()
             sock.close()
+            if isinstance(e, TimeoutError):
+                raise NativeConnectError(f"no answer to the handshake within {sock.gettimeout() or 0:g} s") from e
             raise
+        limit = sock.gettimeout()
+        sock.settimeout(None)
+        # Reads wait for frames without a limit, but a write keeps the limit of the connect (OliviaDB/oliviadb#106):
+        # a peer that stopped reading cannot hold a request, and the write lock, for ever.
+        if limit:
+            _send_timeout(sock, limit)
         threading.Thread(target=link.reader, name="oliviadb-native-reader", daemon=True).start()
         threading.Thread(target=link.pinger, name="oliviadb-native-keepalive", daemon=True).start()
         self._finalizer = weakref.finalize(self, _close_link, link, "the client was garbage-collected")
@@ -1101,11 +1276,16 @@ class NativeClient:
         return self
 
     @classmethod
-    def connect_tcp(cls, host: str, port: int, scheme: str, credential: str) -> NativeClient:
+    def connect_tcp(
+        cls, host: str, port: int, scheme: str, credential: str, timeout: float | None = CONNECT_TIMEOUT
+    ) -> NativeClient:
         """Connects over plain TCP (the server serves plain text on loopback only, unless
         configured otherwise) and authenticates with ``scheme`` (``token`` or ``bearer``) and
-        the credential the HTTP ``Authorization`` header would carry."""
-        s = socket.create_connection((host, port))
+        the credential the HTTP ``Authorization`` header would carry. The connection and the
+        handshake take at most ``timeout`` seconds (default ``CONNECT_TIMEOUT``, 30; ``None``:
+        without a limit): a node that accepts and never answers raises ``NativeConnectError`` (an
+        ``OliviaDbError`` and a ``ConnectionError``)."""
+        s = socket.create_connection((host, port), timeout)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return cls(s, scheme, credential)
 
@@ -1120,26 +1300,32 @@ class NativeClient:
         *,
         ca_file: str | None = None,
         server_name: str | None = None,
+        timeout: float | None = CONNECT_TIMEOUT,
     ) -> NativeClient:
         """Connects over TLS (spec ``native-protocol.md`` section 1): TLS from the first byte,
         ALPN ``oliviadb/1`` offered and required, the certificate chain verified against the
         platform's roots or ``ca_file``, TLS 1.2 or 1.3 only, and the server name
         (``server_name``, else ``host``) verified against the certificate. A ``context`` of your
-        own is used as given, with ALPN set on it. A failed handshake raises ``ConnectionError``
-        naming it."""
+        own is used as given, with ALPN set on it. A failed handshake raises
+        ``NativeConnectError`` (an ``OliviaDbError`` and a ``ConnectionError``) naming it. The
+        connection, the TLS handshake and the native handshake take at most ``timeout`` seconds
+        (default ``CONNECT_TIMEOUT``)."""
         ctx = context or client_context(ca_file)
         ctx.set_alpn_protocols([_ALPN])
         name = server_name or host
-        raw = socket.create_connection((host, port))
+        raw = socket.create_connection((host, port), timeout)
         try:
             s = ctx.wrap_socket(raw, server_hostname=name)
+        except TimeoutError as e:
+            raw.close()
+            raise NativeConnectError(f"{host}:{port}: TLS handshake: no answer within {timeout or 0:g} s") from e
         except (ssl.SSLError, ssl.CertificateError) as e:
             raw.close()
-            raise ConnectionError(f"{host}:{port}: TLS handshake: {e}") from e
+            raise NativeConnectError(f"{host}:{port}: TLS handshake: {e}") from e
         got = s.selected_alpn_protocol()
         if got != _ALPN:
             s.close()
-            raise ConnectionError(f"{host}:{port}: the server selected ALPN {got or 'none'}, not {_ALPN}")
+            raise NativeConnectError(f"{host}:{port}: the server selected ALPN {got or 'none'}, not {_ALPN}")
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return cls(s, scheme, credential)
 
@@ -1153,8 +1339,30 @@ class NativeClient:
     def _send(
         self, route: int, path: str, params: Mapping[str, str], body: bytes
     ) -> tuple[int, queue.Queue[_Received]]:
+        b = bytes([route]) + _lp(path.encode()) + _varint(len(params))
+        for k in sorted(params):
+            b += _lp(k.encode()) + _lp(params[k].encode())
+        b += _lp(body)
+        # A request the server would refuse as too large is refused here, before anything is
+        # sent: nothing was applied and the connection, shared by every thread, is untouched.
+        size = _HEADER + len(b)
+        if size > self._link.max_frame:
+            raise OliviaDbError.of(
+                413,
+                {
+                    "type": "https://olivia-db.com/problems/frame-too-large",
+                    "title": "frame too large",
+                    "detail": f"the request is {size} bytes; the server accepts frames of at most "
+                    f"{self._link.max_frame} bytes (max_frame of READY)",
+                    "retryable": False,
+                },
+            )
         q: queue.Queue[_Received] = queue.Queue()
         with self._slock:
+            # At most `max_streams` requests in flight: wait for a slot (the wait ends with the
+            # connection) rather than have the server answer 429.
+            while self._link.closed is None and len(self._streams) >= self._link.max_streams:
+                self._link.slots.wait()
             s = self._link.next
             self._link.next += 2
             self._streams[s] = q
@@ -1162,16 +1370,14 @@ class NativeClient:
         if closed is not None:
             q.put(_Closed(closed, False))
             return s, q
-        b = bytes([route]) + _lp(path.encode()) + _varint(len(params))
-        for k in sorted(params):
-            b += _lp(k.encode()) + _lp(params[k].encode())
-        b += _lp(body)
         try:
             with self._wlock:
                 self._sock.sendall(_frame(_REQUEST, s, b))
         except OSError as e:
             self._done(s)
-            # Part of the frame may have reached the server.
+            # Part of the frame may have reached the server, and the next frame would follow a
+            # partial one (a send that timed out): the connection is no longer usable.
+            self._link.shut(f"write: {e}")
             if _mutating(route, params):
                 raise _outcome_unknown(f"the request could not be sent: {e}") from e
             raise _unavailable(f"the request could not be sent: {e}") from e
@@ -1180,9 +1386,36 @@ class NativeClient:
     def _done(self, s: int) -> None:
         with self._slock:
             self._streams.pop(s, None)
+            self._link.slots.notify()
 
     #: How long a request waits for its answer (``None``: without a limit); see ``timeout``.
     _timeout: float | None = REQUEST_TIMEOUT
+    #: See ``observe``.
+    on_request: RequestHooks = None
+    traceparent: str | TraceparentSource | None = None
+
+    def observe(
+        self,
+        on_request: RequestHooks = None,
+        traceparent: str | TraceparentSource | None = None,
+    ) -> NativeClient:
+        """Tracing hooks (OliviaDB/oliviadb#111): ``traceparent`` is a W3C ``traceparent`` string or a
+        function asked for each request (``None`` sends none); it travels as the request's
+        ``traceparent`` parameter, so the server's spans are children of the caller's.
+        ``on_request(RequestEvent)`` is called when each request ends. Returns the client."""
+        self.on_request, self.traceparent = on_request, traceparent
+        return self
+
+    def add_listener(self, fn: Callable[[RequestEvent], None]) -> NativeClient:
+        """Another ``RequestEvent`` hook next to ``on_request``: several listeners each hear every
+        request, in the order added (OliviaDB/oliviadb#111). Returns the client."""
+        self.on_request = _add_listener(self.on_request, fn)
+        return self
+
+    def remove_listener(self, fn: Callable[[RequestEvent], None]) -> NativeClient:
+        """Removes a hook added with ``add_listener``."""
+        self.on_request = _remove_listener(self.on_request, fn)
+        return self
 
     def timeout(self, seconds: float | None) -> NativeClient:
         """How long a request waits for its answer (``REQUEST_TIMEOUT``, 30 s, by default; ``None``
@@ -1205,6 +1438,7 @@ class NativeClient:
             raise _lost(r, mutating)
         return r
 
+    @_observed
     def _rows(self, route: int, path: str, params: Mapping[str, str], body: bytes) -> Rows:
         s, q = self._send(route, path, params, body)
         try:
@@ -1212,12 +1446,13 @@ class NativeClient:
             while True:
                 o, flags, b, d = self._take(q, s, False)
                 if o == _ROWS:
-                    _, v, n, base, a, t = _head(b)
+                    _, v, n, base, a, t, c = _head(b)
                     if base is not None:
                         rows.base = base
                     rows.frames.append((b, d))
                     if flags & _MORE == 0:
                         rows.version, rows.next, rows.applied_through, rows.tokens = v, n, a, t
+                        rows.cuts = c
                         return rows
                 elif o == _ERROR:
                     raise _problem(b)
@@ -1238,6 +1473,7 @@ class NativeClient:
         """``POST /v1/search/{aggregate}`` with the HTTP body."""
         return self._rows(0x03, aggregate, {}, json.dumps(body).encode())
 
+    @_observed
     def _json(self, route: int, path: str, params: Mapping[str, str], body: Any) -> tuple[int, Any]:
         s, q = self._send(route, path, params, b"" if body is None else json.dumps(body).encode())
         try:
@@ -1248,7 +1484,7 @@ class NativeClient:
                 v = json.loads(d.lp())
                 # A JSON frame with an error status is a refusal like an ERROR frame: one error path.
                 if not 200 <= st < 300:
-                    raise OliviaDbError.of(st, v if isinstance(v, dict) else {"detail": str(v)})
+                    raise _answered(OliviaDbError.of(st, v if isinstance(v, dict) else {"detail": str(v)}))
                 return st, v
             if o == _ERROR:
                 raise _problem(b)
@@ -1259,6 +1495,11 @@ class NativeClient:
     def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/txn``: the HTTP route's status and answer."""
         return self._json(0x04, "", {}, body)
+
+    def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """``POST /v1/aggregates:batchGet`` (route ``BATCH_GET``): several nodes in one snapshot.
+        A read: it is sent again after a lost connection."""
+        return self._json(0x12, "", {}, body)
 
     def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST``, ``PATCH`` or ``DELETE /v1/aggregates/{path}``: the status and JSON answer."""
@@ -1417,14 +1658,19 @@ class Changes:
         self._stream = stream
         self._q = q
         self._ended = False
+        self._closed = False
 
     def __iter__(self) -> Iterator[Change]:
         return self
 
     def __next__(self) -> Change:
-        if self._ended:
+        if self._ended or self._closed:
             raise StopIteration
         r = self._q.get()
+        if r is _STOP:
+            # ``close()`` woke this wait (possibly from another thread): the stream ended.
+            self._ended = True
+            raise StopIteration
         if isinstance(r, _Closed):
             self._ended = True
             raise _lost(r, False)
@@ -1439,8 +1685,14 @@ class Changes:
         raise NativeProtocolError(f"opcode {o:#04x} in a change stream")
 
     def close(self) -> None:
+        """Cancel the stream. A ``next()`` that is waiting (in another thread) wakes and raises
+        ``StopIteration``, and so does every later one. Safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
         self._conn._cancel(self._stream)
         self._conn._done(self._stream)
+        self._q.put(_STOP)
 
     def __enter__(self) -> Changes:
         return self
@@ -1464,14 +1716,29 @@ class ReconnectingNativeClient:
         """``connector`` makes a connection: ``lambda: NativeClient.connect_tcp(host, port,
         "token", key)``, or one that tries the nodes of an HA pair in order."""
         self._connector = connector
-        self._lock = threading.Lock()
+        self._observe: tuple[RequestHooks, str | TraceparentSource | None] = (None, None)
+        self._lock = threading.Lock()  # the state below; never held while connecting
+        self._connect_lock = threading.Lock()  # one connect at a time
+        self._failures = 0  # consecutive failed connects (back-off)
+        self._on_reconnect: list[Callable[[ReconnectEvent], None]] = []
         self._cur: NativeClient | None = None
         self._closed = False
 
     @classmethod
-    def tcp(cls, nodes: Sequence[str], scheme: str, credential: str) -> ReconnectingNativeClient:
-        """Plain TCP to ``nodes`` (``host:port`` each), tried in order, the one that answered last
-        first."""
+    def tls(
+        cls,
+        nodes: Sequence[str],
+        scheme: str,
+        credential: str,
+        *,
+        context: ssl.SSLContext | None = None,
+        ca_file: str | None = None,
+        server_name: str | None = None,
+        timeout: float | None = CONNECT_TIMEOUT,
+    ) -> ReconnectingNativeClient:
+        """:meth:`tcp` over TLS (:meth:`NativeClient.connect_tls`): ``nodes`` (``host:port`` each)
+        tried in order, the one that answered last first; a node that does not connect, finish the
+        TLS handshake and answer the native handshake within ``timeout`` seconds is given up."""
         if not nodes:
             raise ValueError("no nodes")
         good = [0]
@@ -1482,7 +1749,44 @@ class ReconnectingNativeClient:
                 i = (good[0] + k) % len(nodes)
                 host, _, port = nodes[i].rpartition(":")
                 try:
-                    c = NativeClient.connect_tcp(host, int(port), scheme, credential)
+                    c = NativeClient.connect_tls(
+                        host,
+                        int(port),
+                        scheme,
+                        credential,
+                        context,
+                        ca_file=ca_file,
+                        server_name=server_name,
+                        timeout=timeout,
+                    )
+                except (OSError, OliviaDbError) as e:
+                    last = e
+                    continue
+                good[0] = i
+                return c
+            assert last is not None
+            raise last
+
+        return cls(connect)
+
+    @classmethod
+    def tcp(
+        cls, nodes: Sequence[str], scheme: str, credential: str, timeout: float | None = CONNECT_TIMEOUT
+    ) -> ReconnectingNativeClient:
+        """Plain TCP to ``nodes`` (``host:port`` each), tried in order, the one that answered last
+        first. A node that does not connect and answer the handshake within ``timeout`` seconds is
+        given up and the next one tried."""
+        if not nodes:
+            raise ValueError("no nodes")
+        good = [0]
+
+        def connect() -> NativeClient:
+            last: BaseException | None = None
+            for k in range(len(nodes)):
+                i = (good[0] + k) % len(nodes)
+                host, _, port = nodes[i].rpartition(":")
+                try:
+                    c = NativeClient.connect_tcp(host, int(port), scheme, credential, timeout)
                 except (OSError, OliviaDbError) as e:
                     last = e
                     continue
@@ -1499,28 +1803,93 @@ class ReconnectingNativeClient:
         return self._closed
 
     def connection(self) -> NativeClient:
-        """The connection requests go through now, made when there is none or it has ended."""
+        """The connection requests go through now, made when there is none or it has ended. The
+        connector runs without the client's lock (callers that need no new connection never wait
+        for it), one connect at a time; after failed connects the next waits a little longer each
+        time (50 ms, doubling, at most 2 s)."""
         with self._lock:
             if self._closed:
                 raise _unavailable("the client is closed")
-            if self._cur is None or self._cur.closed:
-                try:
-                    self._cur = self._connector()
-                except OSError as e:
-                    raise _unavailable(f"no connection: {e}") from e
-            return self._cur
+            if self._cur is not None and not self._cur.closed:
+                return self._cur
+        with self._connect_lock:
+            with self._lock:
+                if self._closed:
+                    raise _unavailable("the client is closed")
+                if self._cur is not None and not self._cur.closed:
+                    return self._cur  # another thread connected while this one waited
+                observe = self._observe
+                failures = self._failures
+            if failures:
+                time.sleep(min(0.05 * (1 << min(failures - 1, 6)), 2.0))
+            try:
+                c = self._connector().observe(*observe)
+            except (OSError, OliviaDbError) as e:
+                with self._lock:
+                    self._failures += 1
+                _call_hooks(self._on_reconnect, ReconnectEvent(failures, e))
+                if isinstance(e, OliviaDbError):
+                    raise
+                raise _unavailable(f"no connection: {e}") from e
+            _call_hooks(self._on_reconnect, ReconnectEvent(failures, None))
+            with self._lock:
+                self._failures = 0
+                if self._closed:
+                    c.close()
+                    raise _unavailable("the client is closed")
+                self._cur = c
+                if self._observe != observe:
+                    c.observe(*self._observe)
+            return c
+
+    def observe(
+        self,
+        on_request: RequestHooks = None,
+        traceparent: str | TraceparentSource | None = None,
+    ) -> ReconnectingNativeClient:
+        """``NativeClient.observe`` for this connection and every one it makes later."""
+        with self._lock:
+            self._observe = (on_request, traceparent)
+            if self._cur is not None:
+                self._cur.observe(on_request, traceparent)
+        return self
+
+    def add_reconnect_listener(self, fn: Callable[[ReconnectEvent], None]) -> ReconnectingNativeClient:
+        """``fn(ReconnectEvent)`` is called each time this client connects (again) or fails to
+        (OliviaDB/oliviadb#111): the first connect, one after the connection ended, one that failed."""
+        with self._lock:
+            self._on_reconnect = [*self._on_reconnect, fn]
+        return self
+
+    def add_listener(self, fn: Callable[[RequestEvent], None]) -> ReconnectingNativeClient:
+        """``NativeClient.add_listener`` for this connection and every one it makes later."""
+        return self.observe(_add_listener(self._observe[0], fn), self._observe[1])
+
+    def remove_listener(self, fn: Callable[[RequestEvent], None]) -> ReconnectingNativeClient:
+        """Removes a hook added with ``add_listener``."""
+        return self.observe(_remove_listener(self._observe[0], fn), self._observe[1])
 
     def _call(self, f: Callable[[NativeClient], _T]) -> _T:
         c = self.connection()
         try:
             return f(c)
         except UnavailableError as e:
-            # Unavailable on a connection that ended: a request that never left, or a read that
-            # got no answer (the client's own errors, marked retryable), or a refusal the server
-            # marked retryable. A refusal without that mark (503 retryable:false) was answered:
-            # it is raised even when the server then closed the connection. A write that was
-            # sent is OutcomeUnknownError and is not sent again.
-            if not c.closed or self._closed or e.problem.get("retryable") is not True:
+            # Unavailable is sent again only where that is safe: a request that never left, or a
+            # read that got no answer (the client's own errors, marked retryable, on a connection
+            # that ended), or a refusal the server marked retryable. A refusal without that mark
+            # (503 retryable:false) was answered: it is raised even when the server then closed the
+            # connection. A write that was sent is OutcomeUnknownError and is not sent again.
+            if self._closed or e.problem.get("retryable") is not True:
+                raise
+            if e.answered:
+                # The server answered, and a node that refuses (shutting down) ends the connection
+                # right after: whether the reader has seen that yet is a race, and a request sent
+                # into the ending connection would be lost. Leave this connection to the requests
+                # that are in flight on it and go on with a new one (another node, if there is one).
+                with self._lock:
+                    if self._cur is c:
+                        self._cur = None
+            elif not c.closed:
                 raise
             return f(self.connection())
 
@@ -1535,6 +1904,9 @@ class ReconnectingNativeClient:
 
     def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return self._call(lambda c: c.txn(body))
+
+    def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+        return self._call(lambda c: c.batch_get(body))
 
     def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
         return self._call(lambda c: c.write(method, path, body))

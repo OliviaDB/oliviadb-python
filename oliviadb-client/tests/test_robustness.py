@@ -5,6 +5,7 @@ cases), against in-process servers: HTTP nodes written here so that each answer 
 API's retry contract can be given on purpose, and a native server that speaks the handshake of spec
 native-protocol.md section 3 and answers as the test says."""
 
+import concurrent.futures
 import contextlib
 import http.server
 import json
@@ -64,9 +65,11 @@ class Node:
                 if r == "silent":
                     time.sleep(3)
                     return
-                status, body = r
+                status, body, *more = r
                 data = json.dumps(body).encode()
                 self.send_response(status)
+                for k, v in (more[0] if more else {}).items():
+                    self.send_header(k, v)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
@@ -198,6 +201,29 @@ class HttpTest(unittest.TestCase):
             client(dead_url()).request("GET", "/v1/aggregates/Shelf/s1")
         self.assertIsInstance(c.exception.__cause__, OSError)
 
+    def test_a_failover_that_takes_longer_than_a_few_attempts_is_waited_for(self):
+        # Issue 158: with the primary dead and the standby answering 503 retryable (naming the dead
+        # primary) until it is promoted, three retries gave up before the promotion.
+        dead = dead_url()
+        t_ok = time.monotonic() + 1.5
+
+        def standby(_n, _r):
+            if time.monotonic() < t_ok:
+                return (
+                    503,
+                    problem(503, "unavailable", retryable=True),
+                    {"oliviadb-primary": dead, "Retry-After": "0.1"},
+                )
+            return 200, {"ok": True}
+
+        b = Node(standby)
+        self.addCleanup(b.close)
+        self.assertEqual(client([dead, b.url], retry_for=15).request("GET", "/v1/x"), {"ok": True})
+        # `retry_for=0` is the count alone, which gives up first.
+        t_ok = time.monotonic() + 1.5
+        with self.assertRaises(UnavailableError):
+            client([dead, b.url], retry_for=0).request("GET", "/v1/x")
+
     def test_a_request_that_waits_too_long_ends_at_the_timeout(self):
         a = Node(lambda _n, _r: "silent")
         self.addCleanup(a.close)
@@ -295,8 +321,13 @@ def read_exact(s, n):
 class NativeServer:
     """The n-th connection behaves as ``mode(n)`` says: ok, json409, error404, silent or close."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, max_frame=1 << 20, max_streams=None):
         self.mode = mode
+        self.max_frame = max_frame
+        self.max_streams = max_streams
+        self.inflight = 0
+        self.peak = 0
+        self.lock = threading.Lock()
         self.connections = 0
         self.requests = 0
         self.socks = []
@@ -329,7 +360,11 @@ class NativeServer:
             for _ in range(2):
                 if read() is None:
                     return
-            ready = bytes([0, 1, 4]) + b"test" + bytes([0, 0x10, 0, 0, 0])
+            options = bytes([0])
+            if self.max_streams is not None:
+                v = str(self.max_streams).encode()
+                options = bytes([1, 11]) + b"max_streams" + bytes([len(v)]) + v
+            ready = bytes([0, 1, 4]) + b"test" + self.max_frame.to_bytes(4, "big") + options
             s.sendall(frame(0x02, 1, ready) + frame(0x04, 1, bytes([1, 0x74, 1, 0x70])))
             while True:
                 f = read()
@@ -345,9 +380,32 @@ class NativeServer:
                     s.sendall(frame(0x13, stream, status_body(409)))
                 elif mode == "error404":
                     s.sendall(frame(0x14, stream, status_body(404)))
+                elif mode == "slow":
+                    # 200 after 40 ms; 429 for a request over the READY `max_streams`.
+                    with self.lock:
+                        self.inflight += 1
+                        now = self.inflight
+                        self.peak = max(self.peak, now)
+
+                    def later(stream=stream, now=now):
+                        time.sleep(0.04)
+                        with self.lock:
+                            self.inflight -= 1
+                            s.sendall(
+                                frame(
+                                    0x13,
+                                    stream,
+                                    status_body(429 if self.max_streams and now > self.max_streams else 200),
+                                )
+                            )
+
+                    threading.Thread(target=later, daemon=True).start()
                 elif mode == "close":
                     s.shutdown(socket.SHUT_RDWR)
                     return
+                elif mode == "refuse503retry_open":
+                    # The same refusal, on a connection that stays up: the client must not wait for it to end.
+                    s.sendall(frame(0x14, stream, status_body(503, True)))
                 elif mode in ("refuse503", "refuse503retry"):
                     # A refusal by the server (nothing was applied), then the connection ends.
                     s.sendall(frame(0x14, stream, status_body(503, mode == "refuse503retry")))
@@ -373,8 +431,8 @@ def connect(srv):
 
 
 class NativeTest(unittest.TestCase):
-    def serve(self, mode):
-        srv = NativeServer(mode if callable(mode) else (lambda _n, m=mode: m))
+    def serve(self, mode, **limits):
+        srv = NativeServer(mode if callable(mode) else (lambda _n, m=mode: m), **limits)
         self.addCleanup(srv.close)
         return srv
 
@@ -387,6 +445,59 @@ class NativeTest(unittest.TestCase):
                 with self.assertRaises(cls) as e:
                     call()
                 self.assertEqual((e.exception.index, e.exception.limit), ("by_name", 50))
+
+    def test_close_wakes_a_waiting_next_of_a_change_stream(self):
+        # OliviaDB/oliviadb#110: the usual shutdown pattern, a consumer thread iterating while
+        # another thread closes the stream. The server never sends a record, so the consumer
+        # waits for one; closing must end the wait (StopIteration), not leave the thread blocked.
+        srv = self.serve("silent")
+        c = connect(srv)
+        self.addCleanup(c.close)
+        ch = c.changes(["Shelf"], "now")
+        out = []
+
+        def consume():
+            try:
+                out.append(("record", next(ch)))
+            except StopIteration:
+                out.append("stopped")
+
+        t = threading.Thread(target=consume, daemon=True)
+        t.start()
+        time.sleep(0.3)
+        self.assertTrue(t.is_alive(), "the consumer waits for a record")
+        ch.close()
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive(), "close() must wake the waiting next()")
+        self.assertEqual(out, ["stopped"])
+        with self.assertRaises(StopIteration):  # and so does every later one
+            next(ch)
+        ch.close()  # twice is fine
+
+    def test_a_request_larger_than_max_frame_is_refused_locally_and_the_connection_goes_on(self):
+        # Issue 175: the client sent it, the server closed the connection, and the caller was
+        # told "outcome unknown" (and every other thread lost its connection).
+        srv = self.serve("ok", max_frame=4096)
+        c = connect(srv)
+        self.addCleanup(c.close)
+        with self.assertRaises(OliviaDbError) as e:
+            c.write("POST", "Shelf/x", {"memo": "x" * 10_000})
+        self.assertEqual(e.exception.status, 413)
+        self.assertNotIsInstance(e.exception, OutcomeUnknownError)
+        self.assertEqual(srv.requests, 0, "nothing was sent")
+        self.assertFalse(c.closed)
+        self.assertEqual(c.write("POST", "Shelf/x", {}), (200, {"ok": True}))
+
+    def test_requests_in_flight_stay_within_the_max_streams_of_ready(self):
+        # Issue 176: 64 threads on a connection with max_streams 8 got 429s.
+        srv = self.serve("slow", max_streams=2)
+        c = connect(srv)
+        self.addCleanup(c.close)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda _: c.write("POST", "Shelf/x", {}), range(8)))
+        self.assertEqual({r[0] for r in results}, {200})
+        self.assertLessEqual(srv.peak, 2)
+        self.assertEqual(srv.requests, 8)
 
     def test_a_request_that_gets_no_answer_ends_at_the_timeout(self):
         srv = self.serve(lambda _n: "silent")
@@ -456,6 +567,16 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(rc.write("POST", "Shelf/x", {})[0], 200)
         self.assertEqual((r.connections, r.requests), (2, 2))
 
+    def test_a_retryable_refusal_is_sent_again_whether_or_not_the_client_has_seen_the_connection_end(self):
+        # The flake of the test above (1 run in 8): the refusal and the end of the connection arrive
+        # together, and the client decided on whether its reader had seen the end yet. Here the
+        # connection never ends, so the old code raised every time.
+        r = self.serve(lambda n: "refuse503retry_open" if n == 0 else "ok")
+        rc = ReconnectingNativeClient(lambda: connect(r))
+        self.addCleanup(rc.close)
+        self.assertEqual(rc.write("POST", "Shelf/x", {})[0], 200)
+        self.assertEqual((r.connections, r.requests), (2, 2))
+
     def test_nodes_are_tried_in_order_and_no_node_is_a_failure_of_the_clients_kind(self):
         up = self.serve("ok")
         dead = int(dead_url().rsplit(":", 1)[1])
@@ -466,6 +587,115 @@ class NativeTest(unittest.TestCase):
         none = ReconnectingNativeClient.tcp([f"127.0.0.1:{dead}"], "token", "k")
         with self.assertRaises(UnavailableError):
             none.write("POST", "Shelf/x", {})
+
+    def test_a_node_that_never_answers_the_handshake_is_given_up_at_the_connect_timeout(self):
+        # Issues 159 and 106: socket.create_connection had no timeout and the handshake read none, so a
+        # node that accepts and says nothing held the client for ever and the second node was never tried.
+        mute = socket.socket()
+        mute.bind(("127.0.0.1", 0))
+        mute.listen(8)
+        self.addCleanup(mute.close)
+        held: list[socket.socket] = []
+
+        def accept():
+            while True:
+                try:
+                    held.append(mute.accept()[0])
+                except OSError:
+                    return
+
+        threading.Thread(target=accept, daemon=True).start()
+        mute_port = mute.getsockname()[1]
+        t0 = time.monotonic()
+        with self.assertRaises(ConnectionError):
+            NativeClient.connect_tcp("127.0.0.1", mute_port, "token", "k", timeout=0.4)
+        # The same failure is an OliviaDbError (not done: sending again is safe), for a TLS handshake too.
+        for connect_failing in (
+            lambda: NativeClient.connect_tcp("127.0.0.1", mute_port, "token", "k", timeout=0.4),
+            lambda: NativeClient.connect_tls(
+                "127.0.0.1", mute_port, "token", "k", context=ssl.create_default_context(), timeout=0.4
+            ),
+        ):
+            with self.assertRaises(OliviaDbError) as cm:
+                connect_failing()
+            self.assertIsInstance(cm.exception, ConnectionError)
+            self.assertIsInstance(cm.exception, UnavailableError)
+            self.assertEqual(cm.exception.status, 503)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        live = self.serve("ok")
+        t0 = time.monotonic()
+        c = ReconnectingNativeClient.tcp(
+            [f"127.0.0.1:{mute_port}", f"127.0.0.1:{live.port}"], "token", "k", timeout=0.4
+        )
+        self.addCleanup(c.close)
+        self.assertEqual(c.write("POST", "Shelf/x", {})[0], 200)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        # The connection made keeps no handshake limit: it outlives the timeout idle.
+        time.sleep(0.6)
+        self.assertEqual(c.write("POST", "Shelf/y", {})[0], 200)
+        self.assertEqual(live.connections, 1)
+
+    def test_a_slow_reconnect_does_not_hold_the_lock_other_callers_need(self):
+        # OliviaDB/oliviadb#106, part 2: the connector runs without the client's lock.
+        srv = self.serve("ok")
+        calls = []
+
+        def connector():
+            calls.append(1)
+            if len(calls) > 1:
+                time.sleep(1.5)
+            return connect(srv)
+
+        c = ReconnectingNativeClient(connector)
+        self.addCleanup(c.close)
+        self.assertEqual(c.write("POST", "Shelf/x", {})[0], 200)
+        srv.drop_connections()
+        time.sleep(0.3)
+        t = threading.Thread(target=lambda: c.write("POST", "Shelf/y", {}), daemon=True)
+        t.start()
+        time.sleep(0.3)  # the reconnect is under way
+        t0 = time.monotonic()
+        c.observe(None, None)  # needs the client's lock
+        self.assertLess(time.monotonic() - t0, 0.5)
+        t.join(5)
+        self.assertEqual(len(calls), 2)
+
+    def test_failed_reconnects_back_off(self):
+        srv = self.serve("ok")
+        calls = []
+
+        def connector():
+            calls.append(1)
+            if len(calls) > 1:
+                raise ConnectionRefusedError("down")
+            return connect(srv)
+
+        c = ReconnectingNativeClient(connector)
+        self.addCleanup(c.close)
+        self.assertEqual(c.write("POST", "Shelf/x", {})[0], 200)
+        srv.drop_connections()
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        for _ in range(3):
+            with self.assertRaises(UnavailableError):
+                c.write("POST", "Shelf/y", {})
+        # no wait before the first failed connect, then 50 ms, then 100 ms
+        self.assertGreaterEqual(time.monotonic() - t0, 0.145)
+
+    def test_a_reconnecting_tls_client_gives_a_mute_node_up_at_the_connect_timeout(self):
+        mute = socket.socket()
+        mute.bind(("127.0.0.1", 0))
+        mute.listen(8)
+        self.addCleanup(mute.close)
+        held = []
+        threading.Thread(target=lambda: [held.append(mute.accept()[0]) for _ in range(4)], daemon=True).start()
+        c = ReconnectingNativeClient.tls(
+            [f"127.0.0.1:{mute.getsockname()[1]}"], "token", "k", context=ssl.create_default_context(), timeout=0.3
+        )
+        t0 = time.monotonic()
+        with self.assertRaises(UnavailableError):
+            c.write("POST", "Shelf/x", {})
+        self.assertLess(time.monotonic() - t0, 5.0)
 
 
 if __name__ == "__main__":

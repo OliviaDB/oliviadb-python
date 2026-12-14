@@ -14,6 +14,9 @@ pip install oliviadb-crewai
 
 Python 3.10 to 3.13 (CrewAI's range).
 
+Install it in its own environment, apart from `oliviadb-openai-agents`: crewai 1.15 requires
+`openai<3` and openai-agents 0.26 requires `openai>=3`, so pip cannot resolve both together.
+
 ## Example
 
 A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
@@ -47,6 +50,9 @@ memory.remember("The customer Acme prefers invoices in EUR.", scope="/customers/
 for match in memory.recall("which currency for Acme invoices", depth="shallow"):
     print(round(match.score, 3), match.record.content)
 ```
+
+Every embedding of a memory must have one length: the first one written is kept in OliviaDB, and a
+write or search with another length raises `ValueError`.
 
 ## Links
 

@@ -16,6 +16,14 @@ aggregate Shelf {
   child Log ordered { 1 note: text }
 }
 
+// A masked field (the profile redacts it): a sum, min or max of it is refused (403).
+aggregate Vault {
+  key id: string(16)
+  1 amount: decimal(9,2)
+  2 qty: int32
+  3 secret: decimal(9,2)
+}
+
 index book_by_isbn on Shelf/Book(isbn) unique
 
 profile sdk for service "sdk-agent" {
@@ -26,6 +34,9 @@ profile sdk for service "sdk-agent" {
   list   Shelf limit 100
   list   Shelf/{id}/Book
   list   Shelf/{id}/Log
+  list   Vault limit 100
+  insert Vault
+  mask   Vault.secret redact
   insert Shelf
   insert Shelf/{id}/Book
   insert Shelf/{id}/Log

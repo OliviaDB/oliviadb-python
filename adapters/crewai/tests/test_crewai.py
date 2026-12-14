@@ -85,6 +85,31 @@ class Backend(unittest.TestCase):
         self.s.reset("/customers")
         self.assertEqual(self.s.count(), 1)
 
+    def test_embeddings_of_another_length_are_refused(self):
+        # OliviaDB/oliviadb#167: vectors of different lengths were accepted silently.
+        from crew_memory import embed
+        from oliviadb_crewai import OliviaDBStorage
+
+        self.s.save([self.rec(1, "Acme pays in EUR", "/a")])
+        short = self.rec(2, "Globex pays in USD", "/a")
+        short.embedding = [0.1, 0.2, 0.3]
+        with self.assertRaises(ValueError):
+            self.s.save([short])
+        with self.assertRaises(ValueError):
+            self.s.search([0.1, 0.2, 0.3])
+        with self.assertRaises(ValueError):  # another process of the crew learns the length from OliviaDB
+            OliviaDBStorage(client(), root=self.s.root).save([short])
+        moved = self.rec(1, "Acme pays in EUR", "/b")
+        moved.embedding = [0.1, 0.2, 0.3]
+        with self.assertRaises(ValueError):  # moving scope with a wrong length must not delete the old record
+            self.s.update(moved)
+        self.assertEqual(self.s.count(), 1)
+        self.assertEqual(self.s.get_record("r1").scope, "/a")
+        self.assertEqual(self.s.search(embed(["Acme"])[0])[0][0].id, "r1")
+        self.s.reset()  # an empty memory takes any length again
+        self.s.save([short])
+        self.assertEqual(self.s.count(), 1)
+
     def test_more_than_a_page_of_scopes_and_records(self):
         # More scopes and records than a page of the server holds (1000, spec server-limits.md 9).
         from crew_memory import embed

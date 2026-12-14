@@ -18,6 +18,7 @@ from typing import ClassVar
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from oliviadb.dsl import (
+    Cut,
     DecodeError,
     F,
     ModelType,
@@ -31,6 +32,7 @@ from oliviadb.dsl import (
     c_ts,
     change_of,
     compatible,
+    cuts_of,
     decode,
     default_of,
     encode_fields,
@@ -184,6 +186,32 @@ class EvolutionTest(unittest.TestCase):
         m = str(e.exception)
         self.assertTrue("balance (field 1)" in m and "decimal(18,3)" in m and "decimal(18,2)" in m, m)
 
+    def test_code_a_version_behind_reads_nodes_of_a_widened_enum(self) -> None:
+        # Core issue 85: `schema plan` called the change "enum widened"; the model has one member
+        # less than the layout the nodes were written with.
+        written = (
+            (1, "balance", "decimal(18,2)"),
+            (2, "kind", '{"enum":[{"name":"a","value":"A"},{"name":"b","value":"B"},{"name":"frozen","value":"F"}]}'),
+            (3, "x_val", "string(4)"),
+        )
+
+        def layouts(i: str) -> tuple[tuple[int, str, str], ...] | None:
+            return written if i == "sha256:new" else None
+
+        ok = {
+            "type": "Account",
+            "layout": "sha256:new",
+            "key": {"number": "1"},
+            "fields": {"balance": "1.00", "kind": "b"},
+        }
+        self.assertEqual(decode(ACCOUNT, ok, layouts).kind, KindB())
+        frozen = {**ok, "path": "Customer/C1/Account/A2", "fields": {"balance": "1.00", "kind": "frozen"}}
+        with self.assertRaises(SchemaMismatchError) as e:
+            decode(ACCOUNT, frozen, layouts)
+        m = str(e.exception)
+        self.assertTrue("kind (field 2)" in m and "frozen" in m, m)
+        self.assertIn("node Customer/C1/Account/A2: ", m)
+
     def test_defaults_and_compatible_types(self) -> None:
         got = [
             default_of(t)
@@ -193,9 +221,27 @@ class EvolutionTest(unittest.TestCase):
         e1 = '{"enum":[{"name":"open","value":"O"}]}'
         e2 = '{"enum":[{"name":"open","value":"O"},{"name":"closed","value":"C"}]}'
         self.assertEqual(default_of(e2), "open")
-        # Widening an enum is compatible, narrowing is not.
-        self.assertTrue(compatible(e1, e2) and not compatible(e2, e1))
+        # An enum one side widens is compatible both ways (new code reads an older node, code a
+        # version behind a newer one); an enum whose members differ is not.
+        self.assertTrue(compatible(e1, e2) and compatible(e2, e1))
+        e3 = '{"enum":[{"name":"open","value":"X"}]}'
+        self.assertFalse(compatible(e1, e3) or compatible(e3, e1))
         self.assertFalse(compatible("string(80)", "string(120)") or compatible("int32", "int64"))
+
+
+class CutTreeTest(unittest.TestCase):
+    def test_a_cut_tree_names_its_cut_listings(self) -> None:
+        # docs/network-api.md, Reads: the tree node's `next` maps each cut listing's path to the
+        # next of a plain listing; an empty text is a listing the 1000 nodes of a tree stopped
+        # before its first child, and an empty `after` is no `after`.
+        v = {"path": "Customer/C9", "next": {"Customer/C9/Note": "b~02", "Customer/C9/Card": ""}}
+        got = sorted(cuts_of(v), key=lambda c: c.listing)
+        self.assertEqual(got, [Cut("Customer/C9/Card", ""), Cut("Customer/C9/Note", "b~02")])
+        self.assertEqual(cuts_of({"path": "Customer/C9"}), [])
+        from oliviadb.dsl import _list_params
+
+        self.assertEqual(_list_params(got[0].next, None, None, 5, None), {"limit": "5"})
+        self.assertEqual(_list_params(got[1].next, None, None, None, None), {"after": "b~02"})
 
 
 if __name__ == "__main__":
