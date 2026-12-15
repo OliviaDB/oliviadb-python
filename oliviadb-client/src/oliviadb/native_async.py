@@ -260,7 +260,7 @@ class AsyncNativeClient:
         return f[0], f[1], f[2:]
 
     async def _handshake(self, scheme: str, credential: str) -> None:
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.0")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.1")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         self._writer.write(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
         await self._writer.drain()

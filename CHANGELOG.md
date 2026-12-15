@@ -8,6 +8,12 @@ server releases).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+### Changed
+
+- The version follows the OliviaDB 0.5.1 release; the client has no other change.
+
 ## [0.5.0] - 2026-12-14
 
 ### Breaking
