@@ -187,3 +187,105 @@ class AggregateTest(unittest.TestCase):
         n = FakeNative([{"count": 1, "scanned": 1, "next": None, "version": 1}])
         with self.assertRaises(DecodeError):
             Db(n).min(Notes(Path.root("Note"), NOTE), Field("booked", c_date))  # type: ignore[arg-type]
+
+
+class _Val(str):
+    """A page's aggregate value that counts how many are alive at once."""
+
+    live = 0
+    peak = 0
+
+    def __new__(cls, s: str) -> _Val:
+        o = super().__new__(cls, s)
+        cls.live += 1
+        cls.peak = max(cls.peak, cls.live)
+        return o
+
+    def __del__(self) -> None:
+        type(self).live -= 1
+
+
+class StreamingNative:
+    """Makes the pages one by one (nothing is kept here) so that what the client retains shows."""
+
+    def __init__(self, pages: int, value: Any, fail_at: int | None = None) -> None:
+        self.pages, self.value, self.fail_at = pages, value, fail_at
+        self.sent = 0
+
+    def _json(self, route: int, path: str, params: dict[str, str], body: Any) -> tuple[int, Any]:
+        i = self.sent
+        self.sent += 1
+        if i == self.fail_at:
+            raise RuntimeError("transport failed")
+        v = self.value(i)
+        return 200, {
+            "count": 1,
+            "scanned": 1,
+            "next": f"k{i + 1}" if i + 1 < self.pages else None,
+            "version": 9,
+            "aggregate": {"op": "x", "field": "f", "value": None if v is None else _Val(v), "values": 1},
+        }
+
+
+class FoldedAggregateTest(unittest.TestCase):
+    """OliviaDB/oliviadb#233: the pages are folded as they arrive; the results are the same."""
+
+    notes = Notes(Path.root("Note"), NOTE)  # type: ignore[arg-type]
+
+    def setUp(self) -> None:
+        _Val.live = _Val.peak = 0
+
+    def test_a_many_page_sum_keeps_no_page_value(self) -> None:
+        n = StreamingNative(2000, lambda i: None if i % 7 == 0 else f"{i}.25")
+        total = Db(n).sum(self.notes, SumField("amount", c_dec), limit=1)  # type: ignore[arg-type]
+        self.assertEqual(total, sum((Decimal(f"{i}.25") for i in range(2000) if i % 7), Decimal(0)))
+        self.assertEqual(n.sent, 2000)
+        self.assertLessEqual(_Val.peak, 3)
+
+    def test_a_many_page_integer_sum_keeps_no_page_value(self) -> None:
+        n = StreamingNative(2000, lambda i: str(i))
+        self.assertEqual(Db(n).sum(self.notes, SumField("qty", c_int)), sum(range(2000)))  # type: ignore[arg-type]
+        self.assertLessEqual(_Val.peak, 3)
+
+    def test_min_and_max_over_many_pages_keep_no_page_value(self) -> None:
+        d = Field("booked", c_date)
+        days = lambda i: date.fromordinal(739000 + (i * 37) % 1999).isoformat()  # noqa: E731
+        lo = StreamingNative(2000, days)
+        self.assertEqual(Db(lo).min(self.notes, d), min(date.fromisoformat(days(i)) for i in range(2000)))  # type: ignore[arg-type]
+        self.assertLessEqual(_Val.peak, 3)
+        hi = StreamingNative(2000, days)
+        self.assertEqual(Db(hi).max(self.notes, d), max(date.fromisoformat(days(i)) for i in range(2000)))  # type: ignore[arg-type]
+        self.assertLessEqual(_Val.peak, 3)
+
+    def test_text_extremes_are_in_utf8_byte_order(self) -> None:
+        # U+FF5E (UTF-8 EF BD 9E) sorts before U+1F600 (F0 9F 98 80) by bytes and by code point,
+        # while UTF-16 order would put the emoji first.
+        words = ["\U0001f600", chr(0xFF5E)]
+        t = Field("title", lambda v: v if isinstance(v, str) else None)
+        lo = StreamingNative(2, lambda i: words[i])
+        self.assertEqual(Db(lo).min(self.notes, t), chr(0xFF5E))  # type: ignore[arg-type]
+        hi = StreamingNative(2, lambda i: words[i])
+        self.assertEqual(Db(hi).max(self.notes, t), "\U0001f600")  # type: ignore[arg-type]
+
+    def test_a_failure_in_the_middle_is_the_failure(self) -> None:
+        n = StreamingNative(10, lambda i: str(i), fail_at=5)
+        with self.assertRaisesRegex(RuntimeError, "transport failed"):
+            Db(n).sum(self.notes, SumField("qty", c_int))  # type: ignore[arg-type]
+
+    def test_a_wrong_typed_page_is_still_an_error_and_a_later_failure_still_wins(self) -> None:
+        bad = StreamingNative(3, lambda i: "oops" if i == 1 else "1")
+        with self.assertRaisesRegex(DecodeError, "wrong type"):
+            Db(bad).sum(self.notes, SumField("qty", c_int))  # type: ignore[arg-type]
+        later = StreamingNative(3, lambda i: "oops" if i == 0 else "1", fail_at=2)
+        with self.assertRaisesRegex(RuntimeError, "transport failed"):
+            Db(later).sum(self.notes, SumField("qty", c_int))  # type: ignore[arg-type]
+
+    def test_a_next_that_does_not_advance_is_still_an_error(self) -> None:
+        class Stuck(StreamingNative):
+            def _json(self, route: int, path: str, params: dict[str, str], body: Any) -> tuple[int, Any]:
+                code, v = super()._json(route, path, params, body)
+                v["next"] = "same"
+                return code, v
+
+        with self.assertRaisesRegex(DecodeError, "did not advance"):
+            Db(Stuck(10, lambda i: "1")).sum(self.notes, SumField("qty", c_int))  # type: ignore[arg-type]

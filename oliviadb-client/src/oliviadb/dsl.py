@@ -1707,16 +1707,24 @@ class Db:
         ``limit`` nodes examined, read at one version (``native-protocol.md`` 4.7). A total that
         does not fit is an error (422 ``aggregate overflow``), never a wrapped number."""
         total: Any = None
-        for v in (yield from self._aggregate("sum", c, field, where, limit, as_of, after)):
+        bad: list[Any] = []  # the first wrong-typed value: raised after the last page, as a read failure would win
+
+        def fold(v: Any) -> None:
+            nonlocal total
             x = c_int(v) if field.conv is c_int else c_dec(v)
             if x is None:
-                raise DecodeError(f"sum of {field.name}: {v!r} is of the wrong type")
-            if total is None:
+                if not bad:
+                    bad.append(v)
+            elif total is None:
                 total = x
             else:
                 with decimal.localcontext() as ctx:  # exact: the server's totals have up to 38 digits
                     ctx.prec = 100
                     total = total + x
+
+        yield from self._aggregate("sum", c, field, where, limit, as_of, after, fold)
+        if bad:
+            raise DecodeError(f"sum of {field.name}: {bad[0]!r} is of the wrong type")
         return total
 
     @_sansio
@@ -1749,20 +1757,28 @@ class Db:
 
     def _extreme(self, op: str, c: Any, field: Field[Any, Any], where: Any, limit: Any, as_of: Any, after: Any) -> Any:
         best: Any = None
-        for v in (yield from self._aggregate(op, c, field, where, limit, as_of, after)):
+        bad: list[Any] = []  # the first wrong-typed value: raised after the last page
+
+        def fold(v: Any) -> None:
+            nonlocal best
             x = field.conv(v)
             if x is None:
-                raise DecodeError(f"{op} of {field.name}: {v!r} is of the wrong type")
-            if best is None or (x < best if op == "min" else x > best):
+                if not bad:
+                    bad.append(v)
+            elif best is None or (x < best if op == "min" else x > best):
                 best = x
+
+        yield from self._aggregate(op, c, field, where, limit, as_of, after, fold)
+        if bad:
+            raise DecodeError(f"{op} of {field.name}: {bad[0]!r} is of the wrong type")
         return best
 
     def _aggregate(
-        self, op: str, c: Any, field: Field[Any, Any], where: Any, limit: Any, as_of: Any, after: Any
+        self, op: str, c: Any, field: Field[Any, Any], where: Any, limit: Any, as_of: Any, after: Any, fold: Any
     ) -> Any:
-        """The non-null ``value`` of each page's aggregate, the pages read at one version."""
+        """Calls ``fold`` with the non-null ``value`` of each page's aggregate as the page arrives
+        (one accumulator, no per-page buffer), the pages read at one version."""
         grant = c.grant_limit
-        out: list[Any] = []
         while True:
             q = _list_params(after, None, None, limit if limit is not None else grant, as_of, where)
             q["aggregate"] = f"{op}:{field.name}"
@@ -1772,12 +1788,12 @@ class Db:
             if not isinstance(a, dict):
                 raise DecodeError(f"{op} of {field.name}: no aggregate in the answer")
             if a.get("value") is not None:
-                out.append(a["value"])
+                fold(a["value"])
             if as_of is None:
                 as_of = _version(v)
             nxt = v.get("next")
             if not isinstance(nxt, str):
-                return out
+                return
             if after is not None and str(after) == nxt:
                 raise DecodeError(
                     "the aggregate's next did not advance: stopped instead of reading the same page again"
