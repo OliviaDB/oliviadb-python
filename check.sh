@@ -19,7 +19,7 @@ fi
 "$VENVS/lint/bin/ruff" check .
 "$VENVS/lint/bin/ruff" format --check .
 python3 tools/check_install_docs.py
-python3 -m unittest tools/test_free_port.py tools/test_adapter_docs.py
+python3 -m unittest tools/test_free_port.py tools/test_adapter_docs.py tools/test_project_urls.py
 "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py
 step "decoder fuzzing (Hypothesis)"
 (cd oliviadb-client && PYTHONPATH=src "$VENVS/lint/bin/python" -m unittest -v tests.test_fuzz)
@@ -40,7 +40,7 @@ rm -rf "$_wheels"
 # The installed wheel's copy of the library (OLIVIADB_DLI_LIB unset), required to run.
 _py=$(cd "$VENVS/dli/bin" && pwd)/python
 (cd oliviadb-dli/tests && env -u OLIVIADB_DLI_LIB OLIVIADB_REQUIRE_DLI=1 OLIVIADB_REQUIRE_BUNDLED=1 \
-  "$_py" -m unittest -v test_basic test_randomizer test_call_layout)
+  "$_py" -m unittest -v test_basic test_randomizer test_call_layout test_replace test_call_group)
 step adapters
 python3 adapters/run_tests.py --venvs "$VENVS"
 step "adapter types"

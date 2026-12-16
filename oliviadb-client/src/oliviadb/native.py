@@ -1691,6 +1691,22 @@ class Change:
             raise NativeProtocolError("change op")
         id_ = r.take(16).hex()
         parent = r.str()
+        if r.p == len(self._body) and not cflags & 3:
+            # The frame an erasure had before the server sent its identity (0.5.2 and older): it ends at
+            # the parent, no node and no path. It is an erasure whose identity is unknown
+            # (OliviaDB/oliviadb#308: a mixed deployment must not fail at it).
+            return {
+                "key": id_,
+                "position": position,
+                "collection": "",
+                "path": "",
+                "type": "",
+                "node_key": None,
+                "op": op,
+                "version": _int_json(version),
+                "layout": None,
+                "erased": True,
+            }
         if cflags & 4:
             # The data subject was erased: no node, so its identity follows the parent (spec
             # native-protocol.md 6.2: path, type, key as JSON text). The record is the HTTP stream's,

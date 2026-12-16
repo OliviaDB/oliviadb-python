@@ -142,6 +142,24 @@ with db.txn() as t:
 owner = db.lookup(Index.card_by_pan("5500000000000004"))  # Customer | None
 ```
 
+### Transactions, async and addresses: what to know
+
+- `db.run_txn(f)` and `await adb.run_txn(f)` run `f` again on a 412, so `f` **may run several
+  times** (`t.attempt` is the number of the run, from 1; `retries=` sets how often, default
+  `dsl.TXN_RETRIES`): do not send mail, write files or count metrics inside it. `with db.txn()`
+  runs its block once and never retries. `t.get` is a plain read of the newest version, not part
+  of the transaction; `t.unchanged_since(path, version)` or `t.update_checked` make the commit
+  depend on it.
+- `Db.run_txn` and `AsyncDb.run_txn` refuse (`TypeError`, nothing sent) a function that returns
+  a coroutine, such as `lambda t: post(t)` with `async def post`; give the `async def` itself to
+  `AsyncDb.run_txn`. A blocking `t.get` on the event loop's thread raises `RuntimeError`; use
+  `await t.get_async(p)`.
+- A listing's `where` encodes a timestamp and a decimal as a write and `check` do (`...000000Z`
+  UTC, plain decimal notation); a naive `datetime` is refused with `ValueError`.
+- A typed path (`NodePath`, `CollPath`) must name its type: `Path.from_text(text)` of another
+  type or level is refused (`ValueError`). A write (update, delete) cannot address an ordered
+  child by position (`Twin(at=n)`): read the child and use its ordinal (`Twin(ord=...)`).
+
 ## What is here
 
 | Directory | What |

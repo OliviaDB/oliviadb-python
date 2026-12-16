@@ -13,5 +13,12 @@ requires-python = ">=3.10"
 # Built and tested against google-adk 2.15.1.
 dependencies = ["oliviadb>=0.5.4", "google-adk>=2.15,<3"]
 
+[project.urls]
+Homepage = "https://olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/"
+Source = "https://github.com/OliviaDB/oliviadb-python"
+Changelog = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/OliviaDB/oliviadb/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]

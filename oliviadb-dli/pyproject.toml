@@ -20,6 +20,9 @@ dependencies = []
 Homepage = "https://olivia-db.com/"
 Documentation = "https://docs.olivia-db.com/dli-quickstart/"
 Source = "https://github.com/OliviaDB/oliviadb-python"
+Changelog = "https://github.com/OliviaDB/oliviadb/releases"
+"Binding changes" = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/OliviaDB/oliviadb/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -16,5 +16,12 @@ dependencies = ["oliviadb>=0.5.4", "langgraph>=1.2,<2", "langgraph-checkpoint>=4
 [project.optional-dependencies]
 test = ["langgraph-checkpoint-conformance==0.0.2"]
 
+[project.urls]
+Homepage = "https://olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/"
+Source = "https://github.com/OliviaDB/oliviadb-python"
+Changelog = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/OliviaDB/oliviadb/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]

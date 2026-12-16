@@ -120,6 +120,15 @@ class SilentDataTest(unittest.TestCase):
             t.update(self.node, Patch({}, {"balanse": 1}))
         self.assertEqual(self.n.txns, [])
 
+    # ---- #338 ----
+    def test_a_patch_that_sets_and_adds_the_same_field_is_refused_before_it_is_sent(self) -> None:
+        with self.assertRaisesRegex(ValueError, "balance is both set and added"):
+            Patch({"balance": 1}, {"balance": 2})
+        with self.assertRaisesRegex(ValueError, "balance is both set and added"), self.db.txn() as t:
+            t.update(self.node, Patch(set={"balance": 1}, add={"balance": 2}))
+        self.assertEqual(self.n.txns, [])
+        Patch({"balance": 1}, {"overdraft": 2})  # different fields: fine
+
     # ---- #340 ----
     def test_list_pages_and_list_all_go_on_over_an_empty_page_with_a_next(self) -> None:
         answers = [

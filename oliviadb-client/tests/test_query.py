@@ -93,6 +93,26 @@ class QueryTest(unittest.TestCase):
             '{"merchant":"M1","other":{"ne":"M2"},"status":"open"}',
         )
 
+    def test_where_encodes_an_instant_and_a_decimal_as_check_and_writes_do(self) -> None:
+        # OliviaDB/oliviadb#342. The network API's timestamp is RFC 3339 UTC with six fraction
+        # digits and ``Z`` (docs/network-api.md), as ``Cmp`` and ``check`` send it; the server
+        # compares timestamps as instants, so the one value must be one text. A decimal is plain
+        # notation, never an exponent.
+        from datetime import datetime, timedelta, timezone
+
+        from oliviadb.dsl import Cmp
+
+        t = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        want = '{"posted":"2026-01-01T12:00:00.000000Z"}'
+        self.assertEqual(where_text({"posted": t}), want)
+        self.assertEqual(where_text({"posted": Cmp(eq=t)}), '{"posted":{"eq":"2026-01-01T12:00:00.000000Z"}}')
+        # An offset instant is the same instant in UTC.
+        self.assertEqual(where_text({"posted": t.astimezone(timezone(timedelta(hours=2)))}), want)
+        self.assertEqual(where_text({"amount": Decimal("1E+2")}), '{"amount":"100"}')
+        # A naive datetime has no instant: refused, as a write refuses it.
+        with self.assertRaises(ValueError):
+            where_text({"posted": datetime(2026, 1, 1, 12)})
+
     def test_count_follows_next_at_one_version(self) -> None:
         n = FakeNative(
             [

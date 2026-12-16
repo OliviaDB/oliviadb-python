@@ -16,5 +16,12 @@ requires-python = ">=3.11"  # agent-framework-core needs 3.11
 # agent-framework release follows the new API.
 dependencies = ["oliviadb>=0.5.4", "agent-framework-core>=1.26,<2", "opentelemetry-api>=1.39.0,<1.46"]
 
+[project.urls]
+Homepage = "https://olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/"
+Source = "https://github.com/OliviaDB/oliviadb-python"
+Changelog = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/OliviaDB/oliviadb/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]

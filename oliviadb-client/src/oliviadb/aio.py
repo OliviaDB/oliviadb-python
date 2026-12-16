@@ -43,9 +43,8 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from typing import Any, TypeVar, cast
 
-from . import OliviaDbError, _Batch
+from . import OliviaDbError, _Batch, dsl
 from .dsl import (
-    TXN_RETRIES,
     Batch,
     Change,
     Db,
@@ -185,12 +184,23 @@ class AsyncDb:
         is one request; over a blocking client one hop to a thread)."""
         if self._aconn is not None:
             as_of = kw.pop("as_of", None)
+            snapshot = kw.pop("snapshot", True)
+            pin = snapshot and as_of is None  # the first page's version, unless the profile refuses it
+            soft = False
             after = kw.pop("after", None)
             seen = str(after) if after is not None and type(after).__name__ == "_Next" else None
             while True:
-                page = await self.list(c, after=after, as_of=as_of, **kw)
-                if as_of is None:
-                    as_of = page.version
+                try:
+                    page = await self.list(c, after=after, as_of=as_of, **kw)
+                except OliviaDbError as e:
+                    # A profile without ``as_of allowed`` refuses the pinned continuation (403): read it
+                    # again, and the following pages, without (OliviaDB/oliviadb#252).
+                    if not (soft and as_of is not None and e.refuses_as_of):
+                        raise
+                    as_of, pin, soft = None, False, False
+                    page = await self.list(c, after=after, as_of=None, **kw)
+                if as_of is None and pin:
+                    as_of, soft = page.version, True
                 for node in page.nodes:
                     yield node
                 if page.next is None:
@@ -297,16 +307,25 @@ class AsyncDb:
     async def delete(self, p: Deletable[M], **kw: Any) -> Written:
         return cast(Written, await self._call("delete", p, **kw))
 
-    async def run_txn(self, f: Callable[[Txn], Any]) -> Written:
-        """``f``'s operations as one transaction, run again on a 412 (at most ``TXN_RETRIES``
-        times). ``f`` is an ``async def`` taking the transaction (it may ``await t.get_async(..)``),
-        or a plain function, which runs on a thread."""
+    async def run_txn(self, f: Callable[[Txn], Any], *, retries: int | None = None) -> Written:
+        """``f``'s operations as one transaction, run again on a 412 (at most ``retries`` times,
+        default ``dsl.TXN_RETRIES``, read at each call, like ``Db.run_txn``). ``f`` is an ``async
+        def`` taking the transaction (it may ``await t.get_async(..)``), or a plain function, which
+        runs on a thread. ``f`` **may run more than once** (``t.attempt`` is the number of the run,
+        from 1): keep side effects out of it. A plain function that returns a coroutine (a lambda
+        calling an ``async def``) is refused with ``TypeError`` before anything is sent: it used to
+        commit a transaction without operations (OliviaDB/oliviadb#347); pass the ``async def``
+        itself."""
         if not inspect.iscoroutinefunction(f):
-            return await self._run(self.db.run_txn, f)
+            return await self._run(self.db.run_txn, f, retries=retries)
+        n = dsl.TXN_RETRIES if retries is None else retries
+        if n < 0:
+            raise ValueError("retries must not be negative")
         last: OliviaDbError | None = None
-        for _ in range(TXN_RETRIES + 1):
+        for attempt in range(1, n + 2):
             t = Txn(self.db)
             t._async = self
+            t.attempt = attempt
             try:
                 await f(t)
                 return cast(Written, await self._call("_commit", t))

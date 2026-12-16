@@ -7,6 +7,7 @@ docs/network-api.md ("Writes"), and an ``add``'s new value is ``results[i].value
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ from oliviadb import OliviaDbError
 from oliviadb.dsl import (
     Cmp,
     Db,
+    Deletable,
     F,
     Insertable,
     Listable,
@@ -130,11 +132,43 @@ class TypedGrantsTest(unittest.TestCase):
         assert hit is not None
         self.assertEqual((hit.path, hit.record), ("Shelf/a/Book/1", "Shelf/a"))
 
+    def test_a_typed_path_must_name_its_type(self) -> None:
+        # OliviaDB/oliviadb#343: a path taken from a request body (``Path.from_text``) must not
+        # steer a typed operation to another type or level; the shape of a path is
+        # ``Type/key/Type/key`` (spec/path-keys.md), a collection ends with its type name.
+        Updatable(Path.from_text("Shelf/a"), SHELF)
+        Insertable(Path.from_text("Shelf"), SHELF)
+        Deletable(Path.from_text("Shelf/a%20b"), SHELF)
+        for bad in ("Posting/ACC-9,1", "Shelf/a/Book/1", "Shelf", "Shelf/a/Book", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                Deletable(Path.from_text(bad), SHELF)
+        for bad in ("Shelf/a", "Posting", "Shelf/a/Book"):
+            with self.assertRaises(ValueError, msg=bad):
+                Insertable(Path.from_text(bad), SHELF)
+
+    def test_a_write_cannot_address_a_twin_by_position(self) -> None:
+        # OliviaDB/oliviadb#352: ``@n`` is the n-th twin when the write arrives; two concurrent
+        # "delete the first note" delete two notes. A read by position stays possible.
+        n = FakeNative()
+        db = Db(n)
+        by_pos = Deletable(Path.from_text("Shelf/a@0"), SHELF)
+        with self.assertRaisesRegex(RequestRefusedError, "position"):
+            db.delete(by_pos)
+        with self.assertRaisesRegex(RequestRefusedError, "position"), db.txn() as t:
+            t.delete(by_pos)
+        self.assertEqual(n.txns, [])
+        # By ordinal it is a normal delete.
+        with db.txn() as t:
+            t.delete(Deletable(Path.from_text("Shelf/a~0001"), SHELF))
+        self.assertEqual(len(n.txns), 1)
+
     def test_check_and_a_bound_add(self) -> None:
         n = FakeNative({"version": 9, "results": [{}, {"values": {"count": 4}}, {}]})
         db = Db(n)
         p: Updatable[Shelf, Patch] = Updatable(Path.root("Shelf").key("a"), SHELF)
-        coll: Insertable[Shelf, Any] = Insertable(Path.root("Shelf").key("a").child("Entry"), SHELF)
+        coll: Insertable[Shelf, Any] = Insertable(
+            Path.root("Shelf").key("a").child("Entry"), dataclasses.replace(SHELF, tpath="Shelf/Entry")
+        )
         with db.txn() as t:
             t.check(p, {"count": Cmp(ge=0)})  # type: ignore[arg-type]
             b = t.update_as(p, Patch({}, {"count": 1}), "s", "count")

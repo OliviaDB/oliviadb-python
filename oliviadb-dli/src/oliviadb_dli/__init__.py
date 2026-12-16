@@ -29,7 +29,7 @@ import json
 import os
 import pathlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any, ClassVar
 
 __all__ = [
@@ -134,6 +134,32 @@ class _Arg(ctypes.Structure):
     _fields_ = [("ptr", ctypes.c_void_p), ("len", ctypes.c_size_t)]
 
 
+class _GroupCall(ctypes.Structure):
+    """``oliviadb_group_call`` (C ABI 17)."""
+
+    _fields_ = [
+        ("func", ctypes.c_ubyte * 4),
+        ("args", ctypes.POINTER(_Arg)),
+        ("nargs", ctypes.c_size_t),
+        ("result_mask", ctypes.c_void_p),
+        ("status", ctypes.c_int),
+    ]
+
+
+class _ReadCall(ctypes.Structure):
+    """``oliviadb_read_call`` (C ABI 19)."""
+
+    _fields_ = [
+        ("pcb", ctypes.c_int),
+        ("func", ctypes.c_ubyte * 4),
+        ("mask", ctypes.c_void_p),
+        ("mask_len", ctypes.c_size_t),
+        ("args", ctypes.POINTER(_Arg)),
+        ("nargs", ctypes.c_size_t),
+        ("status", ctypes.c_int),
+    ]
+
+
 def library_file_name() -> str:
     """The library's file name on this platform."""
     if sys.platform == "darwin":
@@ -183,6 +209,10 @@ def _name(s: str) -> bytes:
     return s.encode()
 
 
+# int (*)(void *ctx, const char *segment, const unsigned char *image, size_t len): C ABI 20.
+_RECORD_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t)
+
+
 class Library:
     """The loaded liboliviadb_dli."""
 
@@ -224,6 +254,50 @@ class Library:
                 ctypes.c_size_t,
                 ctypes.c_int32,
             ]
+        # C ABI 20 (a whole database's segments in one call): absent from older libraries.
+        self._records = hasattr(self._dll, "oliviadb_replace_records") and hasattr(self._dll, "oliviadb_export_records")
+        if self._records:
+            self._dll.oliviadb_replace_records.restype = ctypes.c_int64
+            self._dll.oliviadb_replace_records.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self._dll.oliviadb_export_records.restype = ctypes.c_int64
+            self._dll.oliviadb_export_records.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _RECORD_FN, ctypes.c_void_p]
+        # C ABI 17 to 19 (client mode: calls grouped in one request): absent from older libraries.
+        self._group = hasattr(self._dll, "oliviadb_call_group")
+        if self._group:
+            self._dll.oliviadb_call_group.restype = ctypes.c_int
+            self._dll.oliviadb_call_group.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(_GroupCall),
+                ctypes.c_size_t,
+            ]
+        self._group_sync = hasattr(self._dll, "oliviadb_call_group_sync")
+        if self._group_sync:
+            self._dll.oliviadb_call_group_sync.restype = ctypes.c_int
+            self._dll.oliviadb_call_group_sync.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(_GroupCall),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int),
+            ]
+        self._reads = hasattr(self._dll, "oliviadb_call_reads")
+        if self._reads:
+            self._dll.oliviadb_call_reads.restype = ctypes.c_int
+            self._dll.oliviadb_call_reads.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ReadCall), ctypes.c_size_t]
         v = self.abi_version()
         if v < MIN_ABI_VERSION:
             raise LoadError(f"{path} has C ABI version {v}; this package needs {MIN_ABI_VERSION} or later")
@@ -351,6 +425,74 @@ class System:
         """The data set of a GSAM or HSAM DD for programs scheduled afterwards; None: a dummy."""
         ds = None if dataset is None else _path(dataset)
         self._check(self._lib._dll.oliviadb_set_dd(self._handle(), _name(dd), ds), "set DD")
+
+    def _need_records(self, what: str) -> None:
+        if not self._lib._records:
+            raise LoadError(f"{self._lib.path} has C ABI version {self._lib.abi_version()}; {what} needs 20")
+
+    def _replace(
+        self, dbd: str, records: Iterable[tuple[str, bytes | bytearray]], runtime: Runtime, check: bool
+    ) -> int:
+        what = "check_records" if check else "replace_records"
+        self._need_records(what)
+        recs = [(_name(seg), bytes(image)) for seg, image in records]
+        n = len(recs)
+        names = (ctypes.c_char_p * max(n, 1))(*(r[0] for r in recs))
+        images = (ctypes.c_void_p * max(n, 1))(*(ctypes.cast(ctypes.c_char_p(r[1]), ctypes.c_void_p) for r in recs))
+        lens = (ctypes.c_size_t * max(n, 1))(*(len(r[1]) for r in recs))
+        rc = int(
+            self._lib._dll.oliviadb_replace_records(
+                self._handle(), _name(dbd), n, names, images, lens, int(runtime), int(check)
+            )
+        )
+        if rc < 0:
+            raise self._lib._error(f"{what} {dbd}")
+        return rc
+
+    def replace_records(
+        self, dbd: str, records: Iterable[tuple[str, bytes | bytearray]], runtime: Runtime = Runtime.ASCII_BE
+    ) -> int:
+        """Replace the whole content of database dbd with records, as one unit of work (C ABI 20,
+        ``oliviadb_replace_records``). Each record is (segment name, segment image), in hierarchic
+        sequence: every segment follows its parent, twins are in the order they are given (or by
+        their sequence field), and the keys are the images' sequence fields. The records are
+        validated first (segment names, parent types, duplicate keys, secondary index entries) with the
+        database untouched; then the old segments and the index entries they own are removed and
+        the new ones written in one atomic commit. Any error leaves the old content, and a crash
+        leaves the old or the new content, never a mixture. Programs scheduled on the store may go
+        on: their next call sees the new content. Returns the number of segments. Not in client
+        mode. runtime says the character set of the images (the null value of index entries)."""
+        return self._replace(dbd, records, runtime, False)
+
+    def check_records(
+        self, dbd: str, records: Iterable[tuple[str, bytes | bytearray]], runtime: Runtime = Runtime.ASCII_BE
+    ) -> int:
+        """Validate what replace_records would load, writing nothing; the same errors, else the
+        number of segments."""
+        return self._replace(dbd, records, runtime, True)
+
+    def export_records(self, dbd: str) -> list[tuple[str, bytes]]:
+        """The committed segments of database dbd in hierarchic sequence as (segment name,
+        segment image): what replace_records takes, so ``replace_records(d, export_records(d))``
+        leaves the database as it is. C ABI 20; not in client mode."""
+        self._need_records("export_records")
+        out: list[tuple[str, bytes]] = []
+        failure: list[BaseException] = []
+
+        def take(_ctx: int | None, seg: bytes, image: int | None, n: int) -> int:
+            try:
+                out.append((seg.decode("latin-1"), ctypes.string_at(image or 0, n) if n else b""))
+            except BaseException as e:  # a callback must not raise into C
+                failure.append(e)
+                return 1
+            return 0
+
+        rc = int(self._lib._dll.oliviadb_export_records(self._handle(), _name(dbd), _RECORD_FN(take), None))
+        if failure:
+            raise failure[0]
+        if rc < 0:
+            raise self._lib._error(f"export_records {dbd}")
+        return out
 
     def schedule(self, psb: str, runtime: Runtime) -> Program:
         """Schedule a program with PSB psb; end it with terminate (commit) or abort (backout)."""
@@ -495,6 +637,134 @@ class Program:
         if rc == -5:
             raise LostError(str(self._system._lib._error("call")))
         return Status._of(rc)
+
+    def _func4(self, func: bytes | str) -> bytes:
+        """A function code as the 4 bytes the library takes: ASCII text padded to 4, or (an
+        EBCDIC program's) the 4 bytes."""
+        if isinstance(func, bytes):
+            if len(func) != 4:
+                raise ArgumentError("the function code is 4 bytes")
+            return func
+        if self.runtime == Runtime.EBCDIC:
+            raise ArgumentError("the function code of an EBCDIC program is EBCDIC bytes")
+        if not (1 <= len(func) <= 4) or not func.isascii() or not func.isprintable() or " " in func:
+            raise ArgumentError(f"function code {func!r}: 1 to 4 ASCII characters")
+        return func.ljust(4).encode()
+
+    def _areas(self, args: Sequence[bytearray], keep: list[Any]) -> tuple[Any, int]:
+        """The argument areas of one member as the library's array (the buffers stay in keep)."""
+        arr = (_Arg * max(len(args), 1))()
+        for i, a in enumerate(args):
+            b = (ctypes.c_char * len(a)).from_buffer(a) if len(a) else ctypes.create_string_buffer(1)
+            keep.append(b)
+            arr[i].ptr = ctypes.addressof(b)
+            arr[i].len = len(a)
+        keep.append(arr)
+        return arr, len(args)
+
+    def _member_status(self, rc: int, what: str) -> Status:
+        if rc == -2:
+            raise AbendError(self.abend_code())
+        if rc == -3:
+            raise LockWaitError("the call waits for a lock another program holds")
+        if rc == -5:
+            raise LostError(str(self._system._lib._error(what)))
+        if rc < 0:
+            raise self._system._lib._error(what)
+        return Status._of(rc)
+
+    def _group(
+        self, pcb: int, members: Sequence[tuple[bytes | str, Sequence[bytearray]]], sync: bool
+    ) -> tuple[list[Status], bool]:
+        lib = self._system._lib
+        if not (lib._group_sync if sync else lib._group):
+            raise LoadError(
+                f"{lib.path} has C ABI version {lib.abi_version()}; call_group needs 17, call_group_sync 18"
+            )
+        what = "call group sync" if sync else "call group"
+        if not 1 <= len(members) <= 4096:
+            raise ArgumentError("a group has 1 to 4096 members")
+        self._pcb_index(pcb)
+        if pcb < 1:
+            raise ArgumentError("a group runs on a database PCB (1..)")
+        keep: list[Any] = []
+        calls = (_GroupCall * len(members))()
+        for i, (func, args) in enumerate(members):
+            if not 1 <= len(args) <= 64:
+                raise ArgumentError(f"member {i}: 1 to 64 argument areas (the I/O area, then the SSAs)")
+            calls[i].func[:] = list(self._func4(func))
+            arr, n = self._areas([a if isinstance(a, bytearray) else bytearray(a) for a in args], keep)
+            calls[i].args = arr
+            calls[i].nargs = n
+            calls[i].status = -99
+        n = int(self._dll.oliviadb_mask_len(self._handle(), pcb))
+        addr = self._dll.oliviadb_pcb_address(self._h, pcb)
+        committed = ctypes.c_int(0)
+        if sync:
+            rc = int(
+                self._dll.oliviadb_call_group_sync(self._h, pcb, addr, n, calls, len(members), ctypes.byref(committed))
+            )
+        else:
+            rc = int(self._dll.oliviadb_call_group(self._h, pcb, addr, n, calls, len(members)))
+        if rc == -5:
+            raise LostError(str(lib._error(what)))
+        if rc < 0:
+            raise lib._error(what)
+        return [self._member_status(calls[i].status, what) for i in range(rc)], bool(committed.value)
+
+    def call_group(self, pcb: int, members: Sequence[tuple[bytes | str, Sequence[bytearray]]]) -> list[Status]:
+        """An ordered group of calls on database PCB pcb in one request (C ABI 17,
+        ``oliviadb_call_group``; spec ``dli-programs.md`` 3.6; through a DL/I server only). Each
+        member is the function code and its argument areas (the I/O area, then the SSAs): either
+        all ISRTs, or REPL or DLET followed by GHU, GHN or GHNP. The calls run until the first
+        nonblank status; the result is one status for each call that ran (fewer than the members
+        when one stopped the group). Nothing is committed. A group that was lost (``LostError``)
+        is never repeated: ask ``System.outcome()``."""
+        return self._group(pcb, members, False)[0]
+
+    def call_group_sync(
+        self, pcb: int, members: Sequence[tuple[bytes | str, Sequence[bytearray]]]
+    ) -> tuple[list[Status], bool]:
+        """``call_group`` of ISRTs, or one REPL or one DLET, closed by a commit point in the same
+        request (C ABI 18, ``oliviadb_call_group_sync``). Returns the statuses and whether the
+        commit point was made: it is when every member had a blank status, and not when a
+        member stopped the group (nothing was committed then)."""
+        return self._group(pcb, members, True)
+
+    def call_reads(self, members: Sequence[tuple[int, bytes | str, Sequence[bytearray]]]) -> list[Status]:
+        """Independent retrievals through distinct database PCBs in one request (C ABI 19,
+        ``oliviadb_call_reads``; spec ``dli-programs.md`` 3.8; through a DL/I server only). Each
+        member is (PCB number, GU, GN or GNP, its argument areas: the I/O area, then the SSAs);
+        2 to 64 members, each PCB once. They run in member order as the same calls made one by
+        one would: a nonblank status of one stops no other. Returns each member's status, with
+        its I/O area and its PCB's mask written."""
+        lib = self._system._lib
+        if not lib._reads:
+            raise LoadError(f"{lib.path} has C ABI version {lib.abi_version()}; call_reads needs 19")
+        if not 2 <= len(members) <= 64:
+            raise ArgumentError("call_reads takes 2 to 64 members")
+        keep: list[Any] = []
+        calls = (_ReadCall * len(members))()
+        for i, (pcb, func, args) in enumerate(members):
+            self._pcb_index(pcb)
+            if pcb < 1:
+                raise ArgumentError("a read runs on a database PCB (1..)")
+            if len(args) > 64:
+                raise ArgumentError(f"member {i}: at most 64 argument areas")
+            calls[i].pcb = pcb
+            calls[i].func[:] = list(self._func4(func))
+            calls[i].mask = self._dll.oliviadb_pcb_address(self._handle(), pcb)
+            calls[i].mask_len = int(self._dll.oliviadb_mask_len(self._h, pcb))
+            arr, n = self._areas([a if isinstance(a, bytearray) else bytearray(a) for a in args], keep)
+            calls[i].args = arr
+            calls[i].nargs = n
+            calls[i].status = -99
+        rc = int(self._dll.oliviadb_call_reads(self._h, calls, len(members)))
+        if rc == -5:
+            raise LostError(str(lib._error("call reads")))
+        if rc < 0:
+            raise lib._error("call reads")
+        return [self._member_status(calls[i].status, "call reads") for i in range(rc)]
 
     def call_layout(self, pcb: int, layout: str, variant: int = -1) -> int:
         """A call site's layout (C ABI 16, ``oliviadb_call_layout``; spec ``dli-programs.md`` 3.5):

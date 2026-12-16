@@ -43,6 +43,30 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(seen[0].path_template, "/v1/aggregates/Customer/{key}")
         self.assertEqual(seen[0].wait, 0.0)
 
+    def test_a_429_waits_the_exact_retry_after_ms_and_the_first_is_logged(self) -> None:
+        """OliviaDB/oliviadb#319: ``Retry-After`` is whole seconds (at least 1); ``retry-after-ms`` is the wait."""
+
+        def handler(n, req):
+            if n < 2:
+                return (
+                    429,
+                    problem(429, "rate-limited", retryable=True),
+                    {"Retry-After": "1", "retry-after-ms": "30"},
+                )
+            return 200, {}
+
+        node = Node(handler)
+        self.addCleanup(node.close)
+        seen: list[RetryEvent] = []
+        c = client(node.url, on_retry=seen.append)
+        self.addCleanup(c.close)
+        t0 = time.monotonic()
+        with self.assertLogs("oliviadb", "WARNING") as logs:
+            c.request("GET", "/v1/aggregates/Customer/C1")
+        self.assertLess(time.monotonic() - t0, 0.9, "slept the whole second")
+        self.assertEqual([e.wait for e in seen], [0.03, 0.03])
+        self.assertEqual(len([r for r in logs.records if "429" in r.getMessage()]), 1, "only the first is logged")
+
     def test_a_node_that_does_not_connect_is_a_retry_on_the_next_one(self) -> None:
         good = Node(lambda n, req: (200, {}))
         self.addCleanup(good.close)

@@ -5,7 +5,9 @@ decodes as the HTTP stream's record with ``"erased": True``; it used to raise "a
 node" at the same frame at every resubscribe."""
 
 import unittest
+from typing import Any
 
+from oliviadb.dsl import change_of
 from oliviadb.native import Change, NativeProtocolError
 
 
@@ -33,9 +35,26 @@ class ErasedChangeTest(unittest.TestCase):
         self.assertNotIn("before", j)
         self.assertNotIn("after", j)
 
-    def test_a_change_with_neither_node_nor_erased_flag_is_still_an_error(self) -> None:
+    def test_the_old_frame_that_ends_at_the_parent_means_erased(self) -> None:
+        """The 0.5.2 server's frame: no node, no identity (0.5.4 raised "a frame shorter than its fields")."""
+        for flags in (0, 4):
+            j = Change(_frame(flags, False), {}).to_json()
+            self.assertEqual((j["op"], j["erased"], j["path"], j["position"]), ("delete", True, "", "agg_77_0"))
+            self.assertNotIn("before", j)
+
+    def test_a_truncated_erased_frame_is_still_an_error(self) -> None:
         with self.assertRaises(NativeProtocolError):
-            Change(_frame(0, False), {}).to_json()
+            Change(_frame(4, True)[:-3], {}).to_json()
+
+    def test_the_typed_change_carries_erased(self) -> None:
+        c = change_of(Change(_frame(4, False), {}).to_json(), {})
+        self.assertTrue(c.erased)
+        self.assertEqual((c.op, c.before, c.after), ("delete", None, None))
+        known: Any = {"A": object()}
+        plain = change_of(
+            {"key": "k", "position": "p", "path": "A/1", "type": "A", "op": "delete", "version": 3}, known
+        )
+        self.assertFalse(plain.erased)
 
 
 if __name__ == "__main__":

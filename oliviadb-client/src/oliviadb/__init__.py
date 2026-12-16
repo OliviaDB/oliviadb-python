@@ -246,6 +246,15 @@ def _emit(hook: Any, ev: RequestEvent) -> None:
 RETRY_FOR = 15.0
 
 
+def _header(headers: Any, name: str) -> str | None:
+    """A response header's value whatever the case of its name; None when absent or empty."""
+    for k in (name, name.title()):
+        v = headers.get(k)
+        if v:
+            return str(v)
+    return None
+
+
 class OliviaDbError(Exception):
     """A problem document returned by the server, or a failure to get an answer.
 
@@ -293,6 +302,13 @@ class OliviaDbError(Exception):
         else:
             cls = OliviaDbError
         return cls(status, problem)
+
+    @property
+    def refuses_as_of(self) -> bool:
+        """Whether this is the 403 of a read as of a version (or time) on a profile that does not say
+        ``as_of allowed``: the read can be made again without ``as_of`` and sees the current data
+        (OliviaDB/oliviadb#252)."""
+        return self.status == 403 and "does not allow reads as of a time" in str(self.detail)
 
     def _text(self, member: str) -> str | None:
         v = self.problem.get(member)
@@ -694,6 +710,7 @@ class OliviaDbClient:
         self.traceparent = traceparent
         self.on_request = on_request
         self.on_retry = on_retry
+        self._warned_429 = False  # the first 429 is logged at WARNING, once (OliviaDB/oliviadb#319)
         self._tl = threading.local()
         self.ctx = client_context(ca_file) if ca_file else None
         self._closed = False
@@ -846,8 +863,21 @@ class OliviaDbClient:
                     self._next(rh.get("oliviadb-primary"))
                     # A move to another node is tried at once; the same node after its Retry-After.
                     wait = 0.0
+                    if status == 429 and not self._warned_429:
+                        self._warned_429 = True
+                        LOG.warning(
+                            "%s %s: 429 rate-limited by the server (http_limits); waiting before sending again."
+                            " Set http_limits on the server for a benchmark or an internal service.",
+                            method,
+                            path,
+                        )
                     if len(self.bases) == 1 or attempt % len(self.bases) == 0:
-                        wait = float(rh.get("Retry-After", "1") or 1) * max(1, attempt // len(self.bases))
+                        exact = _header(rh, "retry-after-ms")
+                        if exact is not None:
+                            # The exact wait: Retry-After is whole seconds, at least 1 (OliviaDB/oliviadb#319).
+                            wait = float(exact) / 1000.0
+                        else:
+                            wait = float(rh.get("Retry-After", "1") or 1) * max(1, attempt // len(self.bases))
                     _call_hooks(self.on_retry, RetryEvent("http", method, path, attempt, err, wait))
                     if wait:
                         time.sleep(wait)

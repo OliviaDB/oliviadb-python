@@ -915,6 +915,20 @@ class SyncBridge:
         self.loop = loop
 
     def _run(self, coro: Awaitable[_T]) -> _T:
+        try:
+            on_loop = asyncio.get_running_loop() is self.loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            # Waiting here would wait for a task of the loop this thread is running: a deadlock
+            # (``t.get`` inside ``async with adb.txn()``; OliviaDB/oliviadb#347).
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            raise RuntimeError(
+                "a blocking call on the event loop's own thread would never return: in async code use "
+                "the awaitable form (`await t.get_async(..)`, `await t.update_checked_async(..)`, "
+                "or the AsyncDb methods)"
+            )
         tok = CallToken.current()
 
         async def wait() -> _T:

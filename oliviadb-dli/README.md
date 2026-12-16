@@ -58,6 +58,55 @@ the next call's inserts and replacements record it. `variant=` names the REDEFIN
 registers it. Needs C ABI 16. Without it, a write records the program's layout binding or the
 segment's default layout.
 
+## Replace a whole database in one call
+
+A host that sets a database to a given content before a program runs (a test harness seeding it
+for each case, a reorganisation reloading it) gives the segments in hierarchic sequence, as
+(segment name, segment image):
+
+```python
+records = [("CUST", b"C00001ALPHA     XXXX"), ("ACCT", b"A001\x00\x01\x23\x4c    ")]
+system.check_records("BANKDB", records)  # validates, writes nothing; returns the segment count
+system.replace_records("BANKDB", records)  # the same checks, then one atomic swap
+rows = system.export_records("BANKDB")  # the committed segments, hierarchic sequence
+```
+
+The records are validated first (segment names, parent types, duplicate keys, secondary
+index entries) with the database untouched. Then the old segments, with the index entries they
+own, are removed and the new ones written in one commit: an error leaves the old content, and a
+crash leaves the old or the new content, never a mixture. Programs scheduled on the store may go
+on; their next call sees the new content. The keys are the sequence fields of the images, so no
+key is given apart from them. The commit batch holds the old keys and the new segments in memory.
+The three calls work on the library's own store, not in client mode. They need C ABI 20
+(OliviaDB 0.5.5); an older library raises `LoadError` naming the version.
+
+## Several calls in one request (through a server)
+
+Through a DL/I server (`Library.connect`), a program can send calls that depend on each other,
+or that do not, in one request:
+
+```python
+# An ordered group on one database PCB: ISRTs, or REPL/DLET then GHU/GHN/GHNP. It stops at the
+# first nonblank status and commits nothing; one status for each call that ran.
+statuses = prog.call_group(1, [("ISRT", [bytearray(row1), ssa]), ("ISRT", [bytearray(row2), ssa])])
+# The same, closed by a commit point when every call was blank (ISRTs, or one REPL, or one DLET).
+statuses, committed = prog.call_group_sync(1, members)
+# Independent GU/GN/GNP through distinct database PCBs (2 to 64): one member's GE or GB
+# stops no other. (PCB number, function, [I/O area, SSAs...]); the areas and masks are written.
+statuses = prog.call_reads([(1, "GU", [io_a, ssa_a]), (2, "GU", [io_b, ssa_b])])
+```
+
+A group that was lost (`LostError`) is never repeated: ask `System.outcome()`. In process they
+raise `LibraryError` ("requires a DL/I server"). They need C ABI 17, 18 and 19.
+
+## Release notes
+
+The package's Python code changes rarely; what DL/I does is the native library's, so the notes
+of the OliviaDB core releases (<https://github.com/OliviaDB/oliviadb/releases>) apply to the
+wheel's library. The binding's own changes are in
+[CHANGELOG.md](https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md). Both are
+linked from the package's project URLs (`Changelog`, `Binding changes`).
+
 ## Licence
 
 The package is Apache-2.0 (`LICENSE`). The wheels for Linux (x86_64, aarch64) and macOS (arm64,
@@ -67,7 +116,7 @@ which is Apache-2.0 too (`NOTICE-native.md`). The source distribution contains n
 ## The library
 
 Loaded from the file `OLIVIADB_DLI_LIB` names, else the wheel's copy, else the system's library
-search path. It needs C ABI version 13 or later (OliviaDB 0.1.0); client mode needs 14 (OliviaDB 0.1.1).
+search path. It needs C ABI version 13 or later (OliviaDB 0.1.0); client mode needs 14 (OliviaDB 0.1.1); `replace_records`, `check_records` and `export_records` need 20; `call_group`, `call_group_sync` and `call_reads` need 17, 18 and 19.
 
 ## Character sets
 

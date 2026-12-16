@@ -186,6 +186,32 @@ class EvolutionTest(unittest.TestCase):
         m = str(e.exception)
         self.assertTrue("balance (field 1)" in m and "decimal(18,3)" in m and "decimal(18,2)" in m, m)
 
+    def test_code_of_v4_reads_an_optional_field_a_v3_server_lacks_as_none(self) -> None:
+        # OliviaDB/oliviadb#316 (spec/schema.md 4.5): `tier` is optional and new in v4; a node
+        # written with the v3 layout has no value for it: None, not "".
+        @dataclass(frozen=True, kw_only=True)
+        class Customer:
+            id: str
+            name: str
+            tier: str | None = None
+
+        v4: ModelType[Customer] = ModelType(
+            tpath="Customer",
+            layout="sha256:v4",
+            cls=Customer,
+            numbered=((1, "name", "string(80)"), (2, "tier", "string(10)")),
+            key={"id": F("id", c_str)},
+            twin=False,
+            fields={"name": F("name", c_str), "tier": F("tier", c_str, False, None, True)},
+            children={},
+            decl={"name": F("name", c_str), "tier": F("tier", c_str, False, None, True)},
+            writable=("name", "tier"),
+        )
+        v3 = ((1, "name", "string(80)"),)
+        node = {"type": "Customer", "layout": "sha256:v3", "key": {"id": "C1"}, "fields": {"name": "Ann"}}
+        c = decode(v4, node, lambda i: v3 if i == "sha256:v3" else None)
+        self.assertEqual((c.name, c.tier), ("Ann", None))
+
     def test_code_a_version_behind_reads_nodes_of_a_widened_enum(self) -> None:
         # Core issue 85: `schema plan` called the change "enum widened"; the model has one member
         # less than the layout the nodes were written with.

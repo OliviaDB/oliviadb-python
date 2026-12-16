@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import threading
@@ -49,7 +50,7 @@ def items(n: int) -> list[NewShelf]:
 
 
 # The children of one record: one transaction may hold them (the default `txn scope aggregate`).
-COLL = Shelves(Path.root("Shelf").key("s1").child("Item"), SHELF)
+COLL = Shelves(Path.root("Shelf").key("s1").child("Item"), dataclasses.replace(SHELF, tpath="Shelf/Item"))
 ROOTS = Shelves(Path.root("Shelf"), SHELF)
 
 

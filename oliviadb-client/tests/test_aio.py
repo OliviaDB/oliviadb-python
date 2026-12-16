@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from oliviadb.aio import AsyncDb
-from oliviadb.dsl import Insertable, Path
+from oliviadb.dsl import Insertable, Path, Txn
 from test_typed_grants import NODE, SHELF, FakeNative, Rows, Shelves
 
 COLL = Shelves(Path.root("Shelf"), SHELF)
@@ -89,6 +89,68 @@ class AsyncDbTest(unittest.IsolatedAsyncioTestCase):
             async with adb.txn():
                 raise ValueError("x")
         self.assertEqual(len(n.txns), 1)
+
+    async def test_a_lambda_returning_a_coroutine_commits_nothing_and_is_refused(self) -> None:
+        # OliviaDB/oliviadb#347: it was taken for a plain function, the coroutine never ran and
+        # {"ops": []} was committed.
+        n = FakeNative()
+        adb = AsyncDb(n)
+        coll: Insertable[Any, Any] = Insertable(Path.root("Shelf"), SHELF)
+
+        async def post(t: Txn) -> None:
+            t.insert(coll, SHELF.cls(id="b", count=1))
+
+        with self.assertRaisesRegex(TypeError, "awaitable"):
+            await adb.run_txn(lambda t: post(t))
+        self.assertEqual(n.txns, [], "nothing was committed")
+        # The async def itself is run and awaited.
+        await adb.run_txn(post)
+        self.assertEqual(len(n.txns[0]["ops"]), 1)
+
+    async def test_run_txn_retries_are_configuration_read_at_each_call_and_attempt_is_exposed(self) -> None:
+        # OliviaDB/oliviadb#351: AsyncDb copied TXN_RETRIES at import; Db read it at the call.
+        import oliviadb.dsl as dsl
+        from oliviadb import OliviaDbError
+
+        class Conflict(FakeNative):
+            def txn(self, body: Any) -> tuple[int, Any]:
+                self.txns.append(body)
+                raise OliviaDbError(412, {"title": "precondition failed"})
+
+        n = Conflict()
+        adb = AsyncDb(n)
+        seen: list[int] = []
+
+        async def f(t: Txn) -> None:
+            seen.append(t.attempt)
+
+        old = dsl.TXN_RETRIES
+        dsl.TXN_RETRIES = 0
+        try:
+            with self.assertRaises(OliviaDbError):
+                await adb.run_txn(f)
+            self.assertEqual(seen, [1])
+            seen.clear()
+            with self.assertRaises(OliviaDbError):
+                await adb.run_txn(f, retries=2)
+            self.assertEqual(seen, [1, 2, 3])
+        finally:
+            dsl.TXN_RETRIES = old
+
+    async def test_a_blocking_read_on_the_event_loop_thread_is_refused_and_does_not_hang(self) -> None:
+        # OliviaDB/oliviadb#347: SyncBridge waited for a task of the loop it was running on.
+        from oliviadb.native_async import SyncBridge
+
+        class Client:
+            async def get(self, path: str, params: Any = None) -> Any:
+                return Rows({"nodes": [], "version": 1})
+
+        bridge = SyncBridge(Client(), asyncio.get_running_loop())  # type: ignore[arg-type]
+        with self.assertRaisesRegex(RuntimeError, "event loop"):
+            bridge.get("Shelf")
+        # From another thread it works.
+        page = await asyncio.to_thread(bridge.get, "Shelf")
+        self.assertEqual(page.version, 7)
 
 
 if __name__ == "__main__":
