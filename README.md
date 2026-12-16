@@ -28,7 +28,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5.2
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5.4
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
@@ -166,14 +166,19 @@ restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a tes
 from oliviadb.testing import OliviaDbContainer
 
 # 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2", schema="ledger.olv", keys={"teller": {}}).start()
+db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.4", schema="ledger.olv", keys={"teller": {}}).start()
 
 # 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 #    thrown away when the server ends. restart_with is refused.
 fast = OliviaDbContainer(
-    "ghcr.io/oliviadb/oliviadb:0.5.2", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
+    "ghcr.io/oliviadb/oliviadb:0.5.4", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
 ).start()
 ```
+
+Host ports are random (20000-29999) and the Docker container has no name unless you give them: `ports=(21100, 21101)`
+(HTTP, native; on 127.0.0.1) or `port_range=(21100, 21200)`, and `name="ledger-it-1"` (`docker create --name`). The
+package ships no pytest plugin: a session fixture in your `conftest.py` that yields `OliviaDbContainer(...)` as a context
+manager is enough (the module's docstring has it).
 
 3. **In process:** there is no embedded mode for aggregates in Python (the engine is the server's, in Rust). The
    in-process mode is the Rust crate `oliviadb-embedded`; here use the ephemeral container, or run the release's

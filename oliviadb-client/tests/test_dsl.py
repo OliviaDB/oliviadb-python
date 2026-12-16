@@ -11,7 +11,7 @@ import datetime
 import os
 import sys
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import ClassVar
 
@@ -229,7 +229,47 @@ class EvolutionTest(unittest.TestCase):
         self.assertFalse(compatible("string(80)", "string(120)") or compatible("int32", "int64"))
 
 
+@dataclass(frozen=True, kw_only=True)
+class Customer:
+    id: str
+    accounts: list[Account] = field(default_factory=list)
+    is_tree: bool = False
+
+
+CUSTOMER: ModelType[Customer] = ModelType(
+    tpath="Customer",
+    layout="sha256:cc",
+    cls=Customer,
+    numbered=(),
+    key={"id": F("id", c_str)},
+    twin=False,
+    fields={},
+    children={"accounts": ("Account", lambda: ACCOUNT)},
+    decl={},
+    writable=(),
+)
+
+
 class CutTreeTest(unittest.TestCase):
+    def test_a_tree_that_was_cut_is_not_a_tree(self) -> None:
+        # Issue 266: the 1000 nodes of a tree stopped it before its Account listing; the answer
+        # names that in `next` (docs/network-api.md, Reads), and the model must not claim that
+        # its (empty) account list is complete. Without a cut the tree is complete, with an
+        # empty list that is data.
+        node = {
+            "type": "Customer",
+            "layout": "sha256:cc",
+            "key": {"id": "C1"},
+            "fields": {},
+            "children": {"Account": []},
+        }
+        whole = decode(CUSTOMER, node)
+        self.assertTrue(whole.is_tree)
+        cut = decode(CUSTOMER, {**node, "next": {"Customer/C1/Account": ""}})
+        self.assertFalse(cut.is_tree)
+        self.assertEqual(cut.accounts, [])
+        self.assertFalse(decode(CUSTOMER, {k: v for k, v in node.items() if k != "children"}).is_tree)
+
     def test_a_cut_tree_names_its_cut_listings(self) -> None:
         # docs/network-api.md, Reads: the tree node's `next` maps each cut listing's path to the
         # next of a plain listing; an empty text is a listing the 1000 nodes of a tree stopped

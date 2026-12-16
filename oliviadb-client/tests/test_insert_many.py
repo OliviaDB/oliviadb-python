@@ -13,13 +13,14 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from oliviadb import OliviaDbError, OutcomeUnknownError
+from oliviadb import ForbiddenError, OliviaDbError, OutcomeUnknownError
 from oliviadb.dsl import Db, Path
 from test_put import SHELF, NewShelf, Shelves
 
 
 class Fake:
-    def __init__(self, fail_chunk: int | None = None) -> None:
+    def __init__(self, fail_chunk: int | None = None, scope_aggregate: bool = False) -> None:
+        self.scope_aggregate = scope_aggregate
         self.txns: list[Any] = []
         self.fail_chunk = fail_chunk
         self.lock = threading.Lock()
@@ -33,9 +34,12 @@ class Fake:
             self.live += 1
             self.peak = max(self.peak, self.live)
         threading.Event().wait(0.05)
+        roots = {"/".join(o["path"].split("/")[:2]) for o in body["ops"]}
+        if self.scope_aggregate and len(roots) > 1:
+            raise ForbiddenError(403, {"type": "forbidden", "detail": "one transaction writes two roots"})
         with self.lock:
             self.live -= 1
-        if self.fail_chunk is not None and body["ops"][0]["path"] == f"Shelf/k{self.fail_chunk * 10}":
+        if self.fail_chunk is not None and body["ops"][0]["path"] == f"Shelf/s1/Item/k{self.fail_chunk * 10}":
             raise OutcomeUnknownError(504, {"type": "outcome-unknown", "detail": "no answer", "retryable": False})
         return 200, {"version": 5 + n, "results": [{"op": "insert"} for _ in body["ops"]]}
 
@@ -44,7 +48,9 @@ def items(n: int) -> list[NewShelf]:
     return [NewShelf(id=f"k{i}", count=i) for i in range(n)]
 
 
-COLL = Shelves(Path.root("Shelf"), SHELF)
+# The children of one record: one transaction may hold them (the default `txn scope aggregate`).
+COLL = Shelves(Path.root("Shelf").key("s1").child("Item"), SHELF)
+ROOTS = Shelves(Path.root("Shelf"), SHELF)
 
 
 class InsertManyTest(unittest.TestCase):
@@ -52,9 +58,63 @@ class InsertManyTest(unittest.TestCase):
         f = Fake()
         r = Db(f).insert_many(COLL, items(25), chunk=10)
         self.assertEqual([len(t["ops"]) for t in f.txns], [10, 10, 5])
-        self.assertEqual(f.txns[0]["ops"][3], {"op": "insert", "path": "Shelf/k3", "fields": {"count": 3}})
+        self.assertEqual(f.txns[0]["ops"][3], {"op": "insert", "path": "Shelf/s1/Item/k3", "fields": {"count": 3}})
         self.assertTrue(r.all_inserted)
         self.assertEqual(r.inserted, 25)
+
+    def test_under_txn_scope_aggregate_a_chunk_of_roots_is_sent_by_root(self) -> None:
+        # Issue 269: the default `txn scope aggregate` refuses a transaction of two roots (403,
+        # nothing applied): 250 root inserts were 250 failed outcomes.
+        f = Fake(scope_aggregate=True)
+        r = Db(f).insert_many(ROOTS, items(5), chunk=100)
+        self.assertEqual(
+            [[o["path"] for o in t["ops"]] for t in f.txns],
+            [[f"Shelf/k{i}" for i in range(5)]] + [[f"Shelf/k{i}"] for i in range(5)],
+        )
+        self.assertTrue(r.all_inserted)
+        self.assertEqual(r.inserted, 5)
+        # The next chunks of the same call are cut by root at once.
+        f = Fake(scope_aggregate=True)
+        r = Db(f).insert_many(ROOTS, items(6), chunk=2)
+        self.assertEqual([len(t["ops"]) for t in f.txns], [2, 1, 1, 1, 1, 1, 1])
+        self.assertEqual(r.inserted, 6)
+
+    def test_a_node_of_a_root_that_is_refused_for_another_reason_fails_alone(self) -> None:
+        class Denied(Fake):
+            def txn(self, body: Any) -> tuple[int, Any]:
+                if any(o["path"] == "Shelf/k2" for o in body["ops"]) and len(body["ops"]) == 1:
+                    raise ForbiddenError(403, {"type": "forbidden", "detail": "no grant"})
+                return super().txn(body)
+
+        f = Denied(scope_aggregate=True)
+        r = Db(f).insert_many(ROOTS, items(4), chunk=100, concurrency=2)
+        self.assertEqual([i.inserted for i in r.items], [True, True, False, True])
+        self.assertIsInstance(r.items[2].error, ForbiddenError)
+
+    def test_the_async_insert_many_sends_a_chunk_of_roots_by_root_too(self) -> None:
+        import asyncio
+
+        from oliviadb.aio import AsyncDb
+
+        class AConn:
+            def __init__(self) -> None:
+                self.sizes: list[int] = []
+
+            async def txn(self, body: Any) -> tuple[int, Any]:
+                self.sizes.append(len(body["ops"]))
+                if len({"/".join(o["path"].split("/")[:2]) for o in body["ops"]}) > 1:
+                    raise ForbiddenError(403, {"type": "forbidden", "detail": "two roots"})
+                return 200, {}
+
+        async def run() -> tuple[Any, list[int]]:
+            adb = AsyncDb(Fake())
+            adb._aconn = AConn()  # type: ignore[assignment]
+            out = await adb.insert_many(ROOTS, items(3), chunk=100)
+            return out, adb._aconn.sizes  # type: ignore[attr-defined]
+
+        out, sizes = asyncio.run(run())
+        self.assertEqual(sizes, [3, 1, 1, 1])
+        self.assertTrue(out.all_inserted)
 
     def test_in_order_the_first_failed_chunk_stops_the_rest(self) -> None:
         f = Fake(fail_chunk=1)

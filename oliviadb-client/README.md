@@ -37,6 +37,10 @@ print(db.recall("Where does Ann work?", budget=300)["text"])
 print(db.path("ENTITY=Ann")["facts"][0]["value"])  # Acme
 ```
 
+A wildcard below the root is a pattern of the generated code
+(`Customer.any().accounts().any().postings()`): only `db.watch` and `db.watch_stream` take one;
+`get`, `update` and `delete` refuse it (`TypeError`, and a type checker).
+
 ## Links
 
 * Documentation: <https://docs.olivia-db.com/>

@@ -73,6 +73,8 @@ class Rows:
     def __init__(self, v: Any, entries: list[Any] | None = None) -> None:
         self.v = v
         self.e = entries or []
+        self.next = None
+        self.version = 7
 
     def to_json(self, listing: bool = False) -> Any:
         return self.v

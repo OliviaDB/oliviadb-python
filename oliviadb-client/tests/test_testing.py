@@ -9,8 +9,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
-from oliviadb.testing import OliviaDbContainer, _der_to_p1363, ndjson_operations
+from oliviadb import ForbiddenError
+from oliviadb.testing import OliviaDbContainer, _der_to_p1363, load_ndjson, ndjson_operations
 
 IMAGE = os.environ.get("OLIVIADB_IMAGE", "")
 SCHEMA = Path(__file__).resolve().parents[2] / "tools" / "sdk.olv"
@@ -59,6 +61,70 @@ class Config(unittest.TestCase):
             ndjson_operations("[1]\n")
 
 
+class RecordingClient:
+    """A server whose profile has ``txn scope aggregate``: a transaction of two roots is 403."""
+
+    def __init__(self, scope_aggregate: bool = True) -> None:
+        self.txns: list[list[str]] = []
+        self.scope_aggregate = scope_aggregate
+
+    def request(self, method: str, path: str, body: dict[str, list[dict[str, str]]]) -> None:
+        paths = [op["path"] for op in body["ops"]]
+        roots = {"/".join(p.split("/")[:2]) for p in paths}
+        self.txns.append(paths)
+        if self.scope_aggregate and len(roots) > 1:
+            raise ForbiddenError(
+                403, {"type": "forbidden", "detail": "one transaction writes " + " and ".join(sorted(roots))}
+            )
+
+
+class FixtureBatches(unittest.TestCase):
+    LINES: ClassVar[list[str]] = [
+        '{"op":"insert","path":"Customer/C1","fields":{}}',
+        '{"op":"insert","path":"Customer/C1/Account/A1","fields":{}}',
+        '{"op":"insert","path":"Customer/C1/Account/A2","fields":{}}',
+        '{"op":"insert","path":"Customer/C2","fields":{}}',
+        '{"op":"insert","path":"Customer/C2/Account/B1","fields":{}}',
+        '{"op":"insert","path":"Customer/C1/Account/A3","fields":{}}',
+    ]
+
+    def test_a_fixture_of_several_roots_loads_under_txn_scope_aggregate(self) -> None:
+        # Issue 269: the default `txn scope aggregate` refused a transaction that writes two roots
+        # (403, nothing applied), so a fixture of several roots was refused whole.
+        c = RecordingClient()
+        self.assertEqual(load_ndjson(c, "\n".join(self.LINES) + "\n"), 6)  # type: ignore[arg-type]
+        self.assertEqual(
+            c.txns[1:],  # the whole batch was tried first, and refused
+            [
+                ["Customer/C1", "Customer/C1/Account/A1", "Customer/C1/Account/A2"],
+                ["Customer/C2", "Customer/C2/Account/B1"],
+                ["Customer/C1/Account/A3"],
+            ],
+        )
+
+    def test_batches_stay_whole_where_the_scope_allows_it_and_are_at_most_batch_size(self) -> None:
+        c = RecordingClient(scope_aggregate=False)
+        load_ndjson(c, "\n".join(self.LINES) + "\n", batch_size=4)  # type: ignore[arg-type]
+        self.assertEqual([len(t) for t in c.txns], [4, 2])
+        c = RecordingClient()
+        load_ndjson(c, "\n".join(self.LINES[:3]) + "\n", batch_size=2)  # type: ignore[arg-type]
+        self.assertEqual([len(t) for t in c.txns], [2, 1])
+
+    def test_once_refused_the_later_batches_are_cut_by_root_at_once(self) -> None:
+        c = RecordingClient()
+        load_ndjson(c, "\n".join(self.LINES) + "\n", batch_size=3)  # type: ignore[arg-type]
+        # batch 1 (C1 x3) fits; batch 2 (C2, C2, C1) is refused once and split; no more refusals.
+        self.assertEqual([len(t) for t in c.txns], [3, 3, 2, 1])
+
+    def test_a_refusal_that_is_not_about_the_scope_is_raised(self) -> None:
+        class Denied:
+            def request(self, method: str, path: str, body: object) -> None:
+                raise ForbiddenError(403, {"type": "forbidden", "detail": "no grant"})
+
+        with self.assertRaisesRegex(RuntimeError, "fixture lines from 1: .*no grant"):
+            load_ndjson(Denied(), "\n".join(self.LINES) + "\n")  # type: ignore[arg-type]
+
+
 @unittest.skipUnless(IMAGE, "OLIVIADB_IMAGE not set")
 class FreshTenant(unittest.TestCase):
     def test_tenants_are_isolated_and_the_fixture_seeds_one(self) -> None:
@@ -79,6 +145,50 @@ class FreshTenant(unittest.TestCase):
                 native.get("/Shelf", {})
             with self.assertRaisesRegex(RuntimeError, "fixture lines from 1"):
                 a.load_ndjson('{"op":"insert","path":"Shelf/s1","fields":{"label":"dup","count":1}}\n')
+
+
+class PortsAndName(unittest.TestCase):
+    """OliviaDB/oliviadb#119: the host ports and the Docker name can be given. `docker create` takes
+    `--name` and `-p host:container` (Docker CLI reference, `docker container create`); no Docker needed."""
+
+    def test_the_ports_and_the_name_reach_docker_create(self) -> None:
+        plain = OliviaDbContainer("img", keys={"a": {}})._create_args()
+        self.assertNotIn("--name", plain)
+        db = OliviaDbContainer("img", keys={"a": {}}, ports=(21100, 21101), name="ledger-it-1")
+        args = db._create_args()
+        self.assertEqual(args[args.index("--name") : args.index("--name") + 2], ["--name", "ledger-it-1"])
+        self.assertIn("127.0.0.1:21100:8443", args)
+        self.assertIn("127.0.0.1:21101:7655", args)
+        self.assertEqual((db.http_url, db.native_port), ("https://localhost:21100", 21101))
+
+    def test_both_ports_come_from_the_given_range(self) -> None:
+        for _ in range(20):
+            db = OliviaDbContainer("img", keys={"a": {}}, port_range=(21100, 21200))
+            self.assertTrue(21100 <= db._http_port < 21200 and 21100 <= db.native_port < 21200)
+            self.assertNotEqual(db._http_port, db.native_port)
+
+    def test_bad_ports_ranges_and_names_are_refused(self) -> None:
+        for kw in (
+            {"ports": (0, 1)},
+            {"ports": (8000, 8000)},
+            {"port_range": (21100, 21101)},
+            {"ports": (21100, 21101), "port_range": (21100, 21200)},
+            {"name": "/bad name"},
+        ):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                OliviaDbContainer("img", keys={"a": {}}, **kw)  # type: ignore[arg-type]
+
+
+class Pointers(unittest.TestCase):
+    def test_the_module_names_no_module_that_does_not_exist(self) -> None:
+        """`testing.py` pointed at `oliviadb.pytest_plugin`, which the package does not ship."""
+        import importlib.util
+        import re
+
+        import oliviadb.testing as testing
+
+        for name in set(re.findall(r"``(oliviadb\.[a-z_.]+)``", testing.__doc__ or "")):
+            self.assertIsNotNone(importlib.util.find_spec(name), f"{name} is named in the module's docstring")
 
 
 class EphemeralConfig(unittest.TestCase):

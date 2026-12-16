@@ -10,6 +10,7 @@ import contextlib
 import http.server
 import json
 import os
+import queue
 import shutil
 import socket
 import ssl
@@ -291,13 +292,13 @@ def varint(n):
             return bytes(out)
 
 
-def status_body(st, retryable=None):
+def status_body(st, retryable=None, kind="x"):
     more = {} if retryable is None else {"retryable": retryable}
     j = json.dumps(
         {"ok": True}
         if st < 300
         else {
-            "type": "https://olivia-db.com/problems/x",
+            "type": f"https://olivia-db.com/problems/{kind}",
             "status": st,
             "detail": "d",
             "index": "by_name",
@@ -403,6 +404,14 @@ class NativeServer:
                 elif mode == "close":
                     s.shutdown(socket.SHUT_RDWR)
                     return
+                elif mode == "busy_twice":
+                    # 503 busy (spec server-limits.md section 8): not carried out, then served.
+                    if self.requests <= 2:
+                        s.sendall(frame(0x14, stream, status_body(503, True, "busy")))
+                    else:
+                        s.sendall(frame(0x13, stream, status_body(200)))
+                elif mode == "busy_always":
+                    s.sendall(frame(0x14, stream, status_body(503, True, "busy")))
                 elif mode == "refuse503retry_open":
                     # The same refusal, on a connection that stays up: the client must not wait for it to end.
                     s.sendall(frame(0x14, stream, status_body(503, True)))
@@ -498,6 +507,75 @@ class NativeTest(unittest.TestCase):
         self.assertEqual({r[0] for r in results}, {200})
         self.assertLessEqual(srv.peak, 2)
         self.assertEqual(srv.requests, 8)
+
+    def test_a_503_busy_is_sent_again_for_a_write_too(self):
+        # Issue 296: seeding processes died on the first 503 busy (retryable, not carried out).
+        srv = self.serve("busy_twice")
+        c = connect(srv)
+        self.addCleanup(c.close)
+        self.assertEqual(c.write("POST", "Shelf/x", {})[0], 200)
+        self.assertEqual(srv.requests, 3)
+
+    def test_a_503_busy_is_sent_again_only_for_busy_retry_seconds(self):
+        srv = self.serve("busy_always")
+        c = connect(srv).busy_retry(0.5)
+        self.addCleanup(c.close)
+        t0 = time.monotonic()
+        with self.assertRaises(UnavailableError) as e:
+            c.write("POST", "Shelf/x", {})
+        self.assertEqual(e.exception.status, 503)
+        self.assertGreater(srv.requests, 2)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        n = srv.requests
+        c.busy_retry(0)
+        with self.assertRaises(UnavailableError):
+            c.write("POST", "Shelf/x", {})
+        self.assertEqual(srv.requests, n + 1, "no retry at 0")
+
+    def test_a_request_waiting_for_a_stream_slot_ends_at_the_timeout(self):
+        # Issue 296: the wait for a max_streams slot had no limit.
+        srv = self.serve("ok", max_streams=1)
+        c = connect(srv).timeout(0.3)
+        self.addCleanup(c.close)
+        c._streams[1001] = queue.Queue()  # the one slot is taken by a request that never ends
+        out = []
+
+        def run():
+            t0 = time.monotonic()
+            try:
+                c.write("POST", "Shelf/x", {})
+            except UnavailableError as e:
+                out.append((e, time.monotonic() - t0))
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(5)
+        self.assertFalse(th.is_alive(), "the wait for a slot has no timeout")
+        self.assertIn("no free stream within 0.3 s", str(out[0][0]))
+        self.assertLess(out[0][1], 3.0)
+        self.assertEqual(srv.requests, 0, "nothing was sent")
+        self.assertFalse(c.closed)
+
+    def test_streams_slots_go_to_the_requests_in_the_order_they_waited(self):
+        # Issue 296: one of 64 threads waited 29.997 s: freed slots went to threads that came later.
+        srv = self.serve("slow", max_streams=1)
+        c = connect(srv).timeout(None)
+        self.addCleanup(c.close)
+        c._streams[1001] = queue.Queue()
+        done = []
+        threads = []
+        for i in range(6):
+            th = threading.Thread(target=lambda i=i: (c.write("POST", "Shelf/x", {}), done.append(i)), daemon=True)
+            th.start()
+            threads.append(th)
+            deadline = time.monotonic() + 5
+            while len(c._link.waiting) < i + 1 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(len(c._link.waiting), i + 1)
+        c._done(1001)
+        for th in threads:
+            th.join(10)
+        self.assertEqual(done, list(range(6)))
 
     def test_a_request_that_gets_no_answer_ends_at_the_timeout(self):
         srv = self.serve(lambda _n: "silent")

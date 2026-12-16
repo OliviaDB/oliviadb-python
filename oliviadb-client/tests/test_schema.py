@@ -120,6 +120,33 @@ class Emit(unittest.TestCase):
         with open(os.path.join(HERE, "fixtures", "bank.olv"), encoding="utf-8") as f:
             self.assertEqual(bank().olv(), f.read())
 
+    def test_python_dash_m_runs_the_documented_command(self) -> None:
+        # Issue 272: with -m the module is __main__ and its Schema is not the class a user's module
+        # imports, so every module was answered "no Schema object SCHEMA" (docs/code-first.md).
+        src = os.path.join(HERE, "..", "src")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "shelf_models.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "from dataclasses import dataclass\n"
+                    "from oliviadb import schema as olv\n"
+                    "@olv.aggregate()\n@dataclass\nclass Shelf:\n"
+                    '    id: str = olv.key("string(8)")\n    label: str = olv.field(1, "string(20)")\n'
+                    'SCHEMA = olv.Schema("shelves", 1, Shelf)\n'
+                )
+            env = {**os.environ, "PYTHONPATH": src}
+            r = subprocess.run(
+                [sys.executable, "-m", "oliviadb.schema", "shelf_models"],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            r.stdout,
+            "schema shelves version 1\n\naggregate Shelf {\n  key id: string(8)\n  1 label: string(20)\n}\n",
+        )
+
     def test_unsized_text_needs_a_type_it_cannot_guess(self) -> None:
         @olv.aggregate()
         @dataclass

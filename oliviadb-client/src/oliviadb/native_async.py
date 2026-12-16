@@ -74,6 +74,7 @@ from .native import (
     _ROUTES,
     _ROWS,
     _UNDESCRIBE,
+    BUSY_RETRY_FOR,
     CONNECT_TIMEOUT,
     KEEPALIVE,
     REQUEST_TIMEOUT,
@@ -87,6 +88,7 @@ from .native import (
     _describe,
     _frame,
     _head,
+    _is_busy,
     _lost,
     _lp,
     _mutating,
@@ -98,6 +100,27 @@ from .native import (
 __all__ = ["AsyncChanges", "AsyncNativeClient", "ReconnectingAsyncNativeClient"]
 
 _T = TypeVar("_T")
+
+
+def _retry_busy(f: Callable[..., Awaitable[_T]]) -> Callable[..., Awaitable[_T]]:
+    """Sends a request again while the server answers 503 ``busy`` (it did not run the request: safe for
+    a write too), for at most ``busy_retry`` seconds, pausing 50 ms, 100 ms ... 1 s (OliviaDB/oliviadb#296),
+    as the blocking client does."""
+
+    @functools.wraps(f)
+    async def run(self: AsyncNativeClient, route: int, path: str, params: Mapping[str, str], body: Any) -> _T:
+        deadline = time.monotonic() + self._busy_for
+        pause = 0.05
+        while True:
+            try:
+                return await f(self, route, path, params, body)
+            except OliviaDbError as e:
+                if not _is_busy(e) or time.monotonic() + pause > deadline:
+                    raise
+            await asyncio.sleep(pause)
+            pause = min(pause * 2, 1.0)
+
+    return run
 
 
 def _observed(f: Callable[..., Awaitable[_T]]) -> Callable[..., Awaitable[_T]]:
@@ -151,6 +174,7 @@ class AsyncNativeClient:
         self._max_streams = 1024
         self._slots = asyncio.Semaphore(1024)
         self._timeout: float | None = REQUEST_TIMEOUT
+        self._busy_for = BUSY_RETRY_FOR
         self._tasks: list[asyncio.Task[None]] = []
         self.layouts: dict[str, tuple[tuple[int, str, str], ...]] = {}
         self.on_request: RequestHooks = None
@@ -260,7 +284,7 @@ class AsyncNativeClient:
         return f[0], f[1], f[2:]
 
     async def _handshake(self, scheme: str, credential: str) -> None:
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.2")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.4")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         self._writer.write(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
         await self._writer.drain()
@@ -344,6 +368,13 @@ class AsyncNativeClient:
         self._timeout = seconds or None
         return self
 
+    def busy_retry(self, seconds: float) -> AsyncNativeClient:
+        """How long a request is sent again while the server answers 503 ``busy`` (``BUSY_RETRY_FOR``,
+        10 s, by default; 0: not at all, the error is raised at once). The server did not run such a
+        request, so a write is sent again as well. Returns the client."""
+        self._busy_for = max(0.0, seconds)
+        return self
+
     async def aclose(self) -> None:
         """Closes the connection: requests in flight and later ones raise ``OutcomeUnknownError`` /
         ``UnavailableError`` ("closed by the client")."""
@@ -405,7 +436,15 @@ class AsyncNativeClient:
             )
         # At most `max_streams` requests in flight: wait for a slot (the wait ends with the
         # connection) rather than have the server answer 429.
-        await self._slots.acquire()
+        # (asyncio's semaphore hands slots out in the order the requests waited.) The wait is bounded
+        # by the request timeout: nothing was sent, so UnavailableError (OliviaDB/oliviadb#296).
+        try:
+            await asyncio.wait_for(self._slots.acquire(), self._timeout)
+        except asyncio.TimeoutError:
+            raise _unavailable(
+                f"no free stream within {self._timeout:g} s: {self._max_streams} requests are in flight "
+                "on this connection (max_streams of READY)"
+            ) from None
         if self._closed is not None:
             raise _unavailable(f"the connection is closed: {self._closed}")
         s = self._next
@@ -446,6 +485,7 @@ class AsyncNativeClient:
         return r  # type: ignore[no-any-return]
 
     @_observed
+    @_retry_busy
     async def _rows(self, route: int, path: str, params: Mapping[str, str], body: bytes) -> Rows:
         s, q = await self._send(route, path, params, body)
         try:
@@ -469,6 +509,7 @@ class AsyncNativeClient:
             self._done(s)
 
     @_observed
+    @_retry_busy
     async def _json(self, route: int, path: str, params: Mapping[str, str], body: Any) -> tuple[int, Any]:
         s, q = await self._send(route, path, params, b"" if body is None else json.dumps(body).encode())
         try:

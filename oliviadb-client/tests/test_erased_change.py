@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+"""OliviaDB/oliviadb#308: the CHANGE frame of an erased data subject has no node (spec
+native-protocol.md 6.2: the erased flag, then the node's path, type and key after the parent). It
+decodes as the HTTP stream's record with ``"erased": True``; it used to raise "a change without a
+node" at the same frame at every resubscribe."""
+
+import unittest
+
+from oliviadb.native import Change, NativeProtocolError
+
+
+def _lp(s: str) -> bytes:
+    b = s.encode()
+    assert len(b) < 128  # a one-byte varint
+    return bytes([len(b)]) + b
+
+
+def _frame(cflags: int, identity: bool) -> bytes:
+    body = bytes([cflags]) + _lp("agg_77_0") + (77).to_bytes(8, "big") + bytes([3]) + bytes(16) + _lp("")
+    if identity:
+        body += _lp("Person/P1") + _lp("Person") + _lp('{"id":"P1"}')
+    return body
+
+
+class ErasedChangeTest(unittest.TestCase):
+    def test_an_erased_change_decodes_with_its_identity_and_no_sides(self) -> None:
+        j = Change(_frame(4, True), {}).to_json()
+        self.assertEqual(
+            (j["op"], j["erased"], j["path"], j["type"], j["collection"]),
+            ("delete", True, "Person/P1", "Person", "Person"),
+        )
+        self.assertEqual((j["node_key"], j["position"]), ({"id": "P1"}, "agg_77_0"))
+        self.assertNotIn("before", j)
+        self.assertNotIn("after", j)
+
+    def test_a_change_with_neither_node_nor_erased_flag_is_still_an_error(self) -> None:
+        with self.assertRaises(NativeProtocolError):
+            Change(_frame(0, False), {}).to_json()
+
+
+if __name__ == "__main__":
+    unittest.main()

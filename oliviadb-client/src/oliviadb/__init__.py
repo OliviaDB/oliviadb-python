@@ -57,7 +57,7 @@ __all__ = [
     "otel_traceparent",
     "path_template",
 ]
-__version__ = "0.5.2"
+__version__ = "0.5.4"
 
 
 @dataclass(frozen=True)
@@ -367,6 +367,83 @@ class OutcomeUnknownError(OliviaDbError):
         if isinstance(v, int) and not isinstance(v, bool):
             return v
         return int(v) if isinstance(v, str) and v.isdigit() else None
+
+
+def _root_runs(paths: Sequence[str], size: int) -> list[tuple[int, int]]:
+    """The ranges ``(start, end)`` of ``paths`` that go into one transaction: runs of at most
+    ``size`` consecutive operations on the same aggregate record (its root: the first two levels
+    of the path, ``Customer/C1``). The order of the operations is kept."""
+    out: list[tuple[int, int]] = []
+    start = 0
+    for i, p in enumerate(paths):
+        if i > start and (i - start >= size or _root_of(p) != _root_of(paths[start])):
+            out.append((start, i))
+            start = i
+    if paths:
+        out.append((start, len(paths)))
+    return out
+
+
+def _root_of(path: str) -> str:
+    return "/".join(path.lstrip("/").split("/")[:2])
+
+
+class _Batch:
+    """The transactions of one batch of operations (``a`` to ``b``), one after another. The default
+    profile's ``txn scope aggregate`` refuses a transaction that writes two aggregate records (403,
+    nothing applied; OliviaDB/oliviadb#269): ``done`` then splits it into one transaction for each
+    run of the same root and sets ``by_root[0]``, so that later batches are cut that way at once.
+    Drive it with ``while (tx := b.next()) is not None: b.done(*tx, error)``; ``out`` has
+    ``(start, end, sent, error)`` for every transaction, in order. After a failure the rest is not
+    sent when ``stop_at_failure``."""
+
+    def __init__(self, paths: Sequence[str], a: int, b: int, by_root: list[bool], stop_at_failure: bool) -> None:
+        self.paths = paths
+        self.by_root = by_root
+        self.stop_at_failure = stop_at_failure
+        self.failed = False
+        self.out: list[tuple[int, int, bool, Exception | None]] = []
+        self.todo = [(a + x, a + y) for x, y in (_root_runs(paths[a:b], b - a) if by_root[0] else [(0, b - a)])]
+
+    def next(self) -> tuple[int, int] | None:
+        while self.todo:
+            s, e = self.todo.pop(0)
+            if self.failed and self.stop_at_failure:
+                self.out.append((s, e, False, None))
+                continue
+            return s, e
+        return None
+
+    def done(self, s: int, e: int, err: Exception | None) -> None:
+        if isinstance(err, ForbiddenError):
+            parts = _root_runs(self.paths[s:e], e - s)
+            if len(parts) > 1:
+                self.by_root[0] = True
+                self.todo[0:0] = [(s + x, s + y) for x, y in parts]
+                return
+        self.out.append((s, e, True, err))
+        if err is not None:
+            self.failed = True
+
+
+def _send_batch(
+    paths: Sequence[str],
+    a: int,
+    b: int,
+    send: Callable[[int, int], object],
+    by_root: list[bool],
+    stop_at_failure: bool,
+) -> list[tuple[int, int, bool, Exception | None]]:
+    """Sends the operations ``a`` to ``b`` with ``send(start, end)`` (see ``_Batch``)."""
+    batch = _Batch(paths, a, b, by_root, stop_at_failure)
+    while (tx := batch.next()) is not None:
+        try:
+            send(*tx)
+        except Exception as err:
+            batch.done(*tx, err)
+        else:
+            batch.done(*tx, None)
+    return batch.out
 
 
 def _unavailable(detail: str) -> UnavailableError:

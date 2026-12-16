@@ -126,6 +126,70 @@ class AsyncNative(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await within(seen.get()))[0], CANCEL)
         srv.close()
 
+    async def test_a_request_waiting_for_a_stream_slot_ends_at_the_timeout(self):
+        # Issue 296: the wait for a max_streams slot had no limit.
+        async def h(r, w, seen):
+            while (f := await read_frame(r)) is not None:
+                seen.put_nowait(f)
+
+        srv, port, seen = await serve(h)
+        async with await AsyncNativeClient.connect_tcp("127.0.0.1", port, "token", "k") as c:
+            c._slots = asyncio.Semaphore(0)  # the one slot is taken by a request that never ends
+            c.timeout(0.3)
+            t0 = asyncio.get_running_loop().time()
+            with self.assertRaises(UnavailableError) as e:
+                await within(c.txn({}), 5)
+            self.assertIn("no free stream within 0.3 s", str(e.exception))
+            self.assertLess(asyncio.get_running_loop().time() - t0, 3.0)
+            self.assertTrue(seen.empty(), "nothing was sent")
+            self.assertFalse(c.closed)
+        srv.close()
+
+    async def test_a_503_busy_is_sent_again_for_a_write_too(self):
+        # Issue 296: seeding processes died on the first 503 busy (retryable, not carried out).
+        busy = json.dumps(
+            {"type": "https://olivia-db.com/problems/busy", "status": 503, "detail": "d", "retryable": True}
+        ).encode()
+
+        async def h(r, w, seen):
+            n = 0
+            while (f := await read_frame(r)) is not None:
+                if f[0] == REQUEST:
+                    n += 1
+                    seen.put_nowait(f)
+                    if n <= 2:
+                        w.write(frame(0x14, f[1], (503).to_bytes(2, "big") + bytes([len(busy)]) + busy))
+                    else:
+                        w.write(frame(JSON, f[1], answer({"ok": True})))
+                    await w.drain()
+
+        srv, port, seen = await serve(h)
+        async with await AsyncNativeClient.connect_tcp("127.0.0.1", port, "token", "k") as c:
+            self.assertEqual(await within(c.txn({})), (200, {"ok": True}))
+            self.assertEqual(seen.qsize(), 3)
+            c.busy_retry(0)
+        srv.close()
+
+    async def test_a_503_busy_is_not_sent_again_at_busy_retry_zero(self):
+        busy = json.dumps(
+            {"type": "https://olivia-db.com/problems/busy", "status": 503, "detail": "d", "retryable": True}
+        ).encode()
+
+        async def h(r, w, seen):
+            while (f := await read_frame(r)) is not None:
+                if f[0] == REQUEST:
+                    seen.put_nowait(f)
+                    w.write(frame(0x14, f[1], (503).to_bytes(2, "big") + bytes([len(busy)]) + busy))
+                    await w.drain()
+
+        srv, port, seen = await serve(h)
+        async with await AsyncNativeClient.connect_tcp("127.0.0.1", port, "token", "k") as c:
+            c.busy_retry(0)
+            with self.assertRaises(UnavailableError):
+                await within(c.txn({}))
+            self.assertEqual(seen.qsize(), 1)
+        srv.close()
+
     async def test_a_change_stream_is_read_with_async_for_and_ends_at_end(self):
         async def h(r, w, seen):
             f = await read_frame(r)

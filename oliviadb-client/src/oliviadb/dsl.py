@@ -24,7 +24,9 @@ any other (the answer has no marker for it, for example ``********lace``), so th
 it: generate the code with the profile of the key that reads.
 
 A node read without a tree has empty child lists and ``is_tree`` false; a tree read fills them and
-sets ``is_tree`` (an empty list after a node read is not data: check ``is_tree``).
+sets ``is_tree`` (an empty list after a node read is not data: check ``is_tree``). A tree read that
+cut a listing (``each``, or the 1000 nodes of a tree) leaves ``is_tree`` false too: its lists hold
+only what was read; ``get_cuts`` returns the cut listings and where each goes on.
 
 Grants are classes: a generated path derives from ``Gettable``, ``Treeable``, ``Updatable``,
 ``Deletable`` (a node) or ``Listable``, ``Insertable`` (a collection) only when the profile it
@@ -47,7 +49,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar, cast, overload
 
-from . import InvalidRequestError, OliviaDbClient, OliviaDbError
+from . import InvalidRequestError, OliviaDbClient, OliviaDbError, _send_batch
 from .native import NativeProtocolError
 
 __all__ = [
@@ -78,6 +80,7 @@ __all__ = [
     "Page",
     "Patch",
     "Path",
+    "Pattern",
     "Ref",
     "SchemaMismatchError",
     "Scored",
@@ -553,7 +556,10 @@ def decode(mt: ModelType[M], node: Json, layouts: Layouts | None = None) -> M:
     _read_fields(v, mt.fields, out)
     if mt.children:
         kids = v.get("children")
-        out["is_tree"] = kids is not None
+        # A tree read that cut a listing (``each``, or the 1000 nodes of a tree) names it in
+        # ``next``: its lists hold only what was read, so the tree is not complete (issue 266).
+        # ``get_cuts`` gives the cut listings and where each goes on.
+        out["is_tree"] = kids is not None and not v.get("next")
         if kids is not None:
             for prop, (t, m) in mt.children.items():
                 out[prop] = [decode(m(), c, layouts) for c in kids.get(t) or []]
@@ -610,16 +616,29 @@ def check_limit(field: str, limit: str | None, value: Any) -> None:
         )
 
 
-def encode_fields(defs: Mapping[str, F], o: Mapping[str, Any], out: Json | None = None, *, check: bool = True) -> Json:
+def encode_fields(
+    defs: Mapping[str, F],
+    o: Mapping[str, Any],
+    out: Json | None = None,
+    *,
+    check: bool = True,
+    strict: bool = False,
+) -> Json:
     """Values under the language's names as the network API's ``fields`` (a variant case with its
-    discriminator)."""
+    discriminator). A required field given as ``None`` is refused (``TypeError``), never left out
+    (OliviaDB/oliviadb#350); ``strict``: a name that is no field of the type is refused too
+    (``RequestRefusedError``), as a hand-built patch's misspelled key would be dropped."""
     out = {} if out is None else out
     for prop, x in o.items():
         f = defs.get(prop)
+        if f is None and strict:
+            raise RequestRefusedError(f"{prop!r} is not a field of this type (a misspelled name? it would be dropped)")
         if x is None and f is not None and f.optional:
             # No value: null leaves an optional field absent (insert) or clears it (update).
             out[f.name] = None
             continue
+        if x is None and f is not None:
+            raise TypeError(f"{f.name}: the field is required; None is not a value of it (it would be left out)")
         if x is None or f is None:
             continue
         if f.cases is not None:
@@ -779,6 +798,42 @@ class Puttable(CollPath[M, N]):
 
 
 C = TypeVar("C")
+
+
+class Pattern:
+    """A path with ``*`` for the key of one or more levels (``Customer.any().accounts().any()``):
+    the nodes a watch matches. A base of the generated pattern classes. It is **not** a node path:
+    ``get``, ``update`` and ``delete`` do not take one (a type checker refuses it; at run time
+    they raise ``TypeError``), and the key ``"*"`` of a typed path is never turned into a wildcard
+    or the other way round (OliviaDB/oliviadb#311, #345)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def __str__(self) -> str:
+        return self.path.text
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.path.text!r})"
+
+
+def _concrete(p: Any) -> Path:
+    """The path of a node, not of a pattern: a ``*`` level names no node."""
+    path = cast(Path, p.path)
+    if isinstance(p, Pattern) or any(level == "*" for level in path.text.split("/")):
+        raise TypeError(f"{path.text}: a wildcard pattern names no node; only a watch takes it")
+    return path
+
+
+def _watchable(paths: Any) -> None:
+    """A level ``%2A`` is the key ``*`` as a literal, which no wildcard grant matches: the server
+    accepts the watch and nothing arrives, so it is refused here."""
+    for p in paths:
+        if any(level == "%2A" for level in p.path.text.split("/")):
+            raise ValueError(
+                f'watch {p.path.text}: a level %2A is the key "*" as a literal, which matches nothing a wildcard '
+                "would; name a wildcard with a pattern (Customer.any().accounts().any())"
+            )
 
 
 class Watchable(Generic[C]):
@@ -996,7 +1051,17 @@ class _AConn:
         return _lookup_rows(rows), rows.next, int(rows.version or 0)
 
     async def lookup(self, index: str, key: str) -> list[tuple[str, str, Json | None]]:
-        return _lookup_rows(await self.client.lookup(index, {"key": key}))
+        """Every hit: the server's ``next`` cursor is followed until there is none (OliviaDB/oliviadb#306)."""
+        out: list[tuple[str, str, Json | None]] = []
+        params: dict[str, str] = {"key": key} if key else {}
+        while True:
+            hits, nxt, _ = await self.lookup_page(index, params)
+            out.extend(hits)
+            if not nxt:
+                return out
+            if params.get("after") == nxt:
+                raise DecodeError(f"lookup {index}: the server gave the same next cursor twice")
+            params = {**params, "after": nxt}
 
     async def search(self, aggregate: str, body: Json) -> list[tuple[Json, float]]:
         return _search_rows(await self.client.search(aggregate, body))
@@ -1054,17 +1119,18 @@ class _Conn:
         return _lookup_rows(rows), rows.next, int(rows.version or 0)
 
     def lookup(self, index: str, key: str) -> list[tuple[str, str, Json | None]]:
-        if self.http is not None:
-            v = self.http.request("GET", f"/v1/lookup/{enc(index)}{_query({'key': key})}")
-            return [
-                (
-                    str(h.get("path", "")),
-                    str(h.get("record", "")),
-                    h["root"] if isinstance(h.get("root"), dict) else None,
-                )
-                for h in v.get("results") or []
-            ]
-        return _lookup_rows(self.native.lookup(index, {"key": key}))
+        """Every hit: the server answers a page (100 hits by default) and a ``next`` cursor, which is
+        followed until there is none (OliviaDB/oliviadb#306: 150 hits were 100)."""
+        out: list[tuple[str, str, Json | None]] = []
+        params: dict[str, str] = {"key": key} if key else {}
+        while True:
+            hits, nxt, _ = self.lookup_page(index, params)
+            out.extend(hits)
+            if not nxt:
+                return out
+            if params.get("after") == nxt:
+                raise DecodeError(f"lookup {index}: the server gave the same next cursor twice")
+            params = {**params, "after": nxt}
 
     def search(self, aggregate: str, body: Json) -> list[tuple[Json, float]]:
         if self.http is not None:
@@ -1094,7 +1160,9 @@ def _patch_body(t: ModelType[Any], p: Patch) -> Json:
         # A patch with nothing given changes nothing:
         # say so, instead of sending an update that looks like it did something.
         raise ValueError(f"{t.tpath}: the patch sets and adds no field (a field that is left out is left as it is)")
-    return _write_body(encode_fields(t.decl, p.set), encode_fields(t.decl, p.add, check=False))
+    return _write_body(
+        encode_fields(t.decl, p.set, strict=True), encode_fields(t.decl, p.add, check=False, strict=True)
+    )
 
 
 Position = Literal["last", "first"] | tuple[Literal["before", "after"], str]
@@ -1180,6 +1248,11 @@ class Cmp(Generic[T]):
     ge: T | None = None
     lt: T | None = None
     le: T | None = None
+
+    def __post_init__(self) -> None:
+        if all(v is None for v in (self.eq, self.ne, self.gt, self.ge, self.lt, self.le)):
+            # `Cmp()` sent `{}` and checked nothing (OliviaDB/oliviadb#338).
+            raise TypeError("Cmp() has no comparison: give one of eq, ne, gt, ge, lt, le")
 
 
 @dataclass(frozen=True)
@@ -1497,6 +1570,7 @@ class Db:
     @_sansio
     def get(self, p: Gettable[M], *, tree: bool = False, each: int | None = None, as_of: int | None = None) -> M:  # type: ignore[misc]
         """Read a node (``tree``: with its subtree, ``as_of``: at a version)."""
+        _concrete(p)
         return cast(M, (yield from self._g("_read_one", p, tree, each, as_of))[0])
 
     @overload
@@ -1618,7 +1692,10 @@ class Db:
         list) or a page's ``next``. ``where``: conditions on fields the profile shows
         (``{"pinned": True}``, ``{"amount": {"ge": Decimal("1")}}``); ``limit`` is then the number of
         nodes **examined**, the page holds the matches among them and ``next`` continues
-        (``native-protocol.md`` 4.5)."""
+        (``native-protocol.md`` 4.5): a page can be empty and still have a ``next``, so a loop of
+        your own stops on ``page.next is None``, never on an empty ``page.nodes`` (``list_all``
+        and ``list_pages`` do that for you). ``count``/``sum``/``min``/``max`` read the whole listing;
+        their ``limit`` is only the size of the pages they read."""
         grant = c.grant_limit
         if grant is not None:
             if limit is None:
@@ -1981,8 +2058,12 @@ class Db:
         self, c: Insertable[M, N], items: Iterable[N], *, chunk: int = 100, concurrency: int = 1
     ) -> InsertedMany:
         """Insert many nodes: cut into chunks (default 100, at most 1000), each chunk one
-        transaction (``POST /v1/txn``), all or none, so a failed chunk fails its nodes together. A chunk
-        must fit the profile's bound on a transaction (``txn scope ... max N records``): a larger one
+        transaction (``POST /v1/txn``), all or none, so a failed chunk fails its nodes together. Under the
+        default ``txn scope aggregate`` a transaction may write one aggregate record only: a chunk
+        that holds several roots is refused (403, nothing applied) and is then sent again as one
+        transaction for each run of nodes of the same root (so give the nodes grouped by root, a root
+        with its children, to fill the transactions; the later chunks are cut that way at once). A
+        chunk must fit the profile's bound on a transaction (``txn scope ... max N records``): a larger one
         is refused (413) and its nodes fail, so set ``chunk`` to the bound.
         Returns the outcome of every node, in the order given. By default the chunks go one after
         another and the first failed chunk stops the rest (``ItemOutcome.sent`` is false for the
@@ -1996,11 +2077,16 @@ class Db:
             path, body = _insert_op(c, new, None)
             ops.append({"op": "insert", "path": path.text, **body})
         size = max(1, min(chunk, 1000))
-        chunks = [ops[i : i + size] for i in range(0, len(ops), size)]
-        outcomes: list[ItemOutcome | None] = [None] * len(chunks)
+        paths = [str(o["path"]) for o in ops]
+        starts = list(range(0, len(ops), size))
+        results: list[ItemOutcome | None] = [None] * len(ops)
         stop = threading.Event()
         lock = threading.Lock()
         cursor = [0]
+        by_root = [False]
+
+        def send(a: int, b: int) -> None:
+            self._conn.txn({"ops": ops[a:b]})
 
         def work() -> None:
             while True:
@@ -2009,26 +2095,24 @@ class Db:
                 with lock:
                     i = cursor[0]
                     cursor[0] += 1
-                if i >= len(chunks):
+                if i >= len(starts):
                     return
-                try:
-                    self._conn.txn({"ops": chunks[i]})
-                    outcomes[i] = ItemOutcome(True, True, None)
-                except Exception as e:
-                    stop.set()
-                    outcomes[i] = ItemOutcome(False, True, e)
+                a = starts[i]
+                for s, e, sent, err in _send_batch(paths, a, min(a + size, len(ops)), send, by_root, concurrency <= 1):
+                    if not sent:
+                        continue
+                    if err is not None:
+                        stop.set()
+                    results[s:e] = [ItemOutcome(err is None, True, err)] * (e - s)
 
-        n = max(1, min(concurrency, len(chunks)))
+        n = max(1, min(concurrency, len(starts)))
         threads = [threading.Thread(target=work, daemon=True) for _ in range(n - 1)]
         for t in threads:
             t.start()
         work()
         for t in threads:
             t.join()
-        out: list[ItemOutcome] = []
-        for ch, o in zip(chunks, outcomes, strict=True):
-            out.extend([o or ItemOutcome(False, False, None)] * len(ch))
-        return InsertedMany(out)
+        return InsertedMany([o or ItemOutcome(False, False, None) for o in results])
 
     @_sansio
     def put(self, c: Puttable[M, N], new: N) -> Written:  # type: ignore[misc]
@@ -2041,11 +2125,12 @@ class Db:
 
     @_sansio
     def update(self, p: Updatable[M, P], patch: P) -> Written:  # type: ignore[misc]
-        return _written((yield _req("write", "PATCH", p.path, _patch_body(p.type, patch))))
+        return _written((yield _req("write", "PATCH", _concrete(p), _patch_body(p.type, patch))))
 
     @_sansio
     def delete(self, p: Deletable[M], *, if_exists: bool = False) -> Written:  # type: ignore[misc]
         """``if_exists``: a missing node deletes nothing instead of answering 404 (in a transaction)."""
+        _concrete(p)
         if if_exists:
             return Written(
                 _version((yield _req("txn", {"ops": [{"op": "delete", "path": p.path.text, "if_exists": True}]})))
@@ -2056,6 +2141,7 @@ class Db:
         """One batch of the change stream under the paths (``GET /v1/changes``, HTTP): the changes
         after ``from_`` (``start``, ``now`` or a record's position) up to ``limit``, and the
         position after them. The native protocol streams changes instead: ``watch_stream``."""
+        _watchable(paths)
         if self._conn.http is None:
             raise TypeError(
                 "a batch of the change stream is an HTTP request; over the native protocol use watch_stream"
@@ -2073,6 +2159,7 @@ class Db:
     def watch_stream(self, *paths: Watchable[C], from_: str = "now") -> Generator[Change[C], None, None]:
         """The changes as they come, over the native protocol's change stream, until the iterator is
         closed (the stream is then cancelled). Over HTTP, read batches with ``watch``."""
+        _watchable(paths)
         if self._conn.native is None:
             raise TypeError(
                 "the change stream as it comes needs the native protocol; over HTTP read batches with watch"
@@ -2202,10 +2289,10 @@ class Txn:
         self._add({"op": "put", "path": path.text, **body})
 
     def update(self, p: Updatable[M, P], patch: P) -> None:
-        self._add({"op": "update", "path": p.path.text, **_patch_body(p.type, patch)})
+        self._add({"op": "update", "path": _concrete(p).text, **_patch_body(p.type, patch)})
 
     def delete(self, p: Deletable[M], *, if_exists: bool = False) -> None:
-        op: Json = {"op": "delete", "path": p.path.text}
+        op: Json = {"op": "delete", "path": _concrete(p).text}
         if if_exists:
             op["if_exists"] = True
         self._add(op)
@@ -2216,11 +2303,15 @@ class Txn:
         changes of other fields. Each field is a value or a :class:`Cmp`."""
         w: Json = {}
         for prop, x in cast("Mapping[str, Any]", where).items():
-            if x is None:
-                continue
             f = p.type.fields.get(prop)
             if f is None:
                 raise RequestRefusedError(f"check: {p.type.tpath} has no field {prop}")
+            if x is None:
+                # Skipped before: the transaction committed without its guard (OliviaDB/oliviadb#338).
+                raise RequestRefusedError(
+                    f"check: {prop} is None, which checks nothing; give a value or a Cmp (a field that must be "
+                    "absent cannot be expressed: leave it out of the check)"
+                )
             if isinstance(x, Cmp):
                 w[f.name] = {k: to_json(v) for k, v in vars(x).items() if v is not None}
             else:
@@ -2255,7 +2346,10 @@ class Txn:
         """Read the node, give its model to ``f`` for a changed copy (``dataclasses.replace``), and
         write back the fields that changed, on the condition that the node is unchanged since the
         read (a 412 makes ``Db.run_txn`` run the transaction again). The path must be one the
-        profile lets update."""
+        profile lets update. An optional field the function sets to ``None`` is cleared; a change
+        to a key, a path or a child listing, which an update cannot write, raises
+        ``RequestRefusedError`` instead of being dropped (the patch's grant is not known at run
+        time: a field the profile does not grant is refused by the server at commit)."""
         if not isinstance(p, Updatable):
             raise TypeError(f"{p}: the profile does not update this type")
         if self._sealed:
@@ -2264,8 +2358,28 @@ class Txn:
         self._checked(p, model, version, f)
 
     def _checked(self, p: Any, model: Any, version: int, f: Callable[[Any], Any]) -> None:
-        before = encode_fields(p.type.decl, _writable(p.type, model))
-        after = encode_fields(p.type.decl, _writable(p.type, f(model)))
+        t: ModelType[Any] = p.type
+        changed_model = f(model)
+        if type(changed_model) is not type(model):
+            raise TypeError(f"update_checked: the function returned {type(changed_model).__name__}, not the model")
+        # What an update cannot write (a key, a path, children, a masked field) must not differ.
+        for fld in dataclasses.fields(model):
+            if fld.name not in t.writable and getattr(model, fld.name) != getattr(changed_model, fld.name):
+                raise RequestRefusedError(
+                    f"update_checked: {fld.name} cannot be changed by an update (a key, a path, a child listing or "
+                    "a field the profile does not show); the change would have been dropped"
+                )
+        before = encode_fields(t.decl, _writable(t, model))
+        after = encode_fields(t.decl, _writable(t, changed_model))
+        for k in t.writable:
+            d = t.decl.get(k)
+            if d is None or d.cases is not None:
+                continue
+            if getattr(model, k, None) is None or getattr(changed_model, k) is not None:
+                continue
+            if not d.optional:
+                raise RequestRefusedError(f"update_checked: {d.name} is required and cannot be set to None")
+            after[d.name] = None  # an optional field set to None is cleared (OliviaDB/oliviadb#338)
         changed = {k: v for k, v in after.items() if before.get(k) != v}
         self.unchanged_since(p, version)
         if changed:

@@ -4,7 +4,7 @@ command only (no dependency is added to the client).
 
     from oliviadb.testing import OliviaDbContainer
 
-    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2", schema="ledger.olv") as db:
+    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.4", schema="ledger.olv") as db:
         db.add_key("teller")
         db.add_key("support", attrs={"branch": "B1"})
         http = db.http("teller")             # OliviaDbClient
@@ -16,7 +16,17 @@ Keys are given before ``start()`` (the ``with`` block starts the container on th
 key: call ``add_key`` before ``db.start()`` or use ``keys=``). The server runs the image's
 ``oliviadb-server`` with a certificate made at the first start (trusted by the clients this module
 returns), the network API and the native protocol on ports that stay the same across a restart.
-Pytest fixtures: ``from oliviadb.testing import oliviadb_container`` (``oliviadb.pytest_plugin``).
+
+Host ports and the Docker name: ``ports=(http, native)`` publishes the two ports on those host ports,
+``port_range=(from, to)`` picks both at random from ``[from, to)`` (instead of 20000-29999), and
+``name="ledger-it-1"`` is ``docker create --name``, for a CI that assigns ports or names.
+
+pytest: the package ships no plugin; a session fixture in your ``conftest.py`` is enough::
+
+    @pytest.fixture(scope="session")
+    def oliviadb_container():
+        with OliviaDbContainer(os.environ["OLIVIADB_IMAGE"], schema="ledger.olv", keys={"teller": {}}) as db:
+            yield db
 """
 
 from __future__ import annotations
@@ -26,6 +36,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import secrets
 import shutil
 import socket
@@ -39,7 +50,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
-from . import OliviaDbClient, OliviaDbError
+from . import OliviaDbClient, OliviaDbError, _send_batch
 from .native import NativeClient
 
 HTTP_PORT = 8443
@@ -127,37 +138,51 @@ def ndjson_operations(text: str) -> list[tuple[int, dict[str, Any]]]:
 
 def load_ndjson(client: OliviaDbClient, fixture: str | os.PathLike[str], *, batch_size: int = BATCH_SIZE) -> int:
     """Seeds an NDJSON fixture (a path, or the text itself when it holds a newline or starts with
-    ``{``) through ``POST /v1/txn``, one atomic transaction per ``batch_size`` operations (the
-    default is the server's default ``txn scope cross`` bound, so the data passes the schema's
-    checks and the profile's grants as production writes do). A refused batch applies none of its
-    operations and raises ``RuntimeError`` naming the first line of the batch. Returns the number of
-    operations applied."""
+    ``{``) through ``POST /v1/txn``, one atomic transaction per run of at most ``batch_size``
+    operations (the default is the server's default ``txn scope cross`` bound, so the data passes the
+    schema's checks and the profile's grants as production writes do). Under ``txn scope aggregate``
+    a transaction may write one aggregate record only: a batch of several roots is refused (403,
+    nothing applied) and is then sent as one transaction for each run of the same root. A refused
+    transaction applies none of its operations and raises ``RuntimeError`` naming its first line.
+    Returns the number of operations applied."""
     if batch_size < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     text = str(fixture)
     if not ("\n" in text or text.lstrip().startswith("{")):
         text = Path(fixture).read_text(encoding="utf-8")
     ops = ndjson_operations(text)
+    # The default `txn scope aggregate` refuses a transaction that writes two aggregate records
+    # (403, nothing applied): a batch of several roots is then sent as one transaction for each
+    # run of the same root, and later batches are cut that way at once (issue 269).
+    paths = [str(op.get("path", "")) for _, op in ops]
+    by_root = [False]
+
+    def send(a: int, b: int) -> None:
+        client.request("POST", "/v1/txn", {"ops": [op for _, op in ops[a:b]]})
+
     for i in range(0, len(ops), batch_size):
-        batch = ops[i : i + batch_size]
-        try:
-            client.request("POST", "/v1/txn", {"ops": [op for _, op in batch]})
-        except OliviaDbError as e:
-            raise RuntimeError(f"fixture lines from {batch[0][0]}: {e}") from e
+        for s, _, _, err in _send_batch(paths, i, min(i + batch_size, len(ops)), send, by_root, True):
+            if isinstance(err, OliviaDbError):
+                raise RuntimeError(f"fixture lines from {ops[s][0]}: {err}") from err
+            if err is not None:
+                raise err
     return len(ops)
 
 
-def _free_port() -> int:
-    """A port below the system's ephemeral range, free on 127.0.0.1 (as tools/free_port.py chooses)."""
+def _free_port(low: int = 20000, high: int = 30000, *, other: int = 0) -> int:
+    """A port of ``[low, high)``, by default below the system's ephemeral range, free on 127.0.0.1 (as
+    tools/free_port.py chooses), and not ``other``."""
     for _ in range(200):
-        p = random.randint(20000, 29999)
+        p = random.randint(low, high - 1)
+        if p == other:
+            continue
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", p))
             except OSError:
                 continue
             return p
-    raise RuntimeError("no free port in 20000-29999")
+    raise RuntimeError(f"no free port in {low}-{high - 1}")
 
 
 class OliviaDbContainer:
@@ -170,20 +195,45 @@ class OliviaDbContainer:
         keys: Mapping[str, Mapping[str, str]] | None = None,
         startup_timeout: float = 120.0,
         ephemeral: bool = False,
+        ports: tuple[int, int] | None = None,
+        port_range: tuple[int, int] | None = None,
+        name: str | None = None,
     ) -> None:
         """``ephemeral=True``: the server runs in its ephemeral mode, for faster tests. Its store is a
         temporary directory inside the container, not synced to disk and thrown away when the server
         ends. It needs OliviaDB 0.5.0 or newer (``start`` fails with the server's log otherwise). Data
         does not survive a restart, so ``restart_with`` is refused: use a normal container for tests
-        of a schema's evolution."""
+        of a schema's evolution.
+
+        ``ports=(http, native)``: the host ports (on 127.0.0.1) of the HTTP and the native port;
+        ``port_range=(low, high)``: pick both at random from ``[low, high)``; both default to free
+        ports of 20000-29999. ``name``: the Docker container's name (``docker create --name``).
+        A port or name that is taken fails ``start`` as Docker says."""
         self.image = image
         self.ephemeral = ephemeral
         self.tenant = tenant
         self.startup_timeout = startup_timeout
         self._schema = Path(schema) if schema is not None else None
         self._keys: list[dict[str, Any]] = []
-        self._http_port = _free_port()
-        self._native_port = _free_port()
+        given = list(ports or ()) + ([port_range[0], port_range[1] - 1] if port_range else [])
+        for p in given:
+            if not 1 <= p <= 65535:
+                raise ValueError(f"not a port: {p}")
+        if ports is not None and port_range is not None:
+            raise ValueError("give ports or port_range, not both")
+        if ports is not None and ports[0] == ports[1]:
+            raise ValueError(f"the HTTP and the native port must differ: {ports[0]}")
+        if port_range is not None and port_range[1] - port_range[0] < 2:
+            raise ValueError(f"a range of two ports at least is needed: {port_range}")
+        if name is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            raise ValueError(f"a container name is letters, digits, _ . - and starts with a letter or digit: {name!r}")
+        self.name = name
+        if ports is not None:
+            self._http_port, self._native_port = ports
+        else:
+            low, high = port_range or (20000, 30000)
+            self._http_port = _free_port(low, high)
+            self._native_port = _free_port(low, high, other=self._http_port)
         self._id: str | None = None
         self._dir: str | None = None
         self._jwt_attr_claims: list[str] = []
@@ -278,18 +328,23 @@ class OliviaDbContainer:
 
     # lifecycle -----------------------------------------------------------------------
 
-    def start(self) -> OliviaDbContainer:
-        if not self._keys:
-            raise RuntimeError("OliviaDbContainer: give at least one key with add_key")
-        r = _docker(
+    def _create_args(self) -> list[str]:
+        """The arguments of ``docker create``."""
+        return [
             "create",
             "--entrypoint", "/usr/bin/tini",
             "--no-healthcheck",
+            *(["--name", self.name] if self.name is not None else []),
             "-p", f"127.0.0.1:{self._http_port}:{HTTP_PORT}",
             "-p", f"127.0.0.1:{self._native_port}:{NATIVE_PORT}",
             self.image,
             "--", "sh", "-c", _START,
-        )  # fmt: skip
+        ]  # fmt: skip
+
+    def start(self) -> OliviaDbContainer:
+        if not self._keys:
+            raise RuntimeError("OliviaDbContainer: give at least one key with add_key")
+        r = _docker(*self._create_args())
         self._id = r.stdout.decode().strip()
         try:
             self._put(self._files())

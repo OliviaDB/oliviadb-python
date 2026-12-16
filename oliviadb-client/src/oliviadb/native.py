@@ -23,6 +23,7 @@ status and problem document), ``NativeProtocolError`` or ``OSError``.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import functools
 import json
@@ -995,6 +996,10 @@ _STOP: Any = object()
 
 #: The default time a request waits for its answer, in seconds.
 REQUEST_TIMEOUT = 30.0
+#: How long a request that the server answered 503 ``busy`` (no worker free within ``blocking_wait_ms``;
+#: ``retryable``, and the request was not carried out, so a write is safe to send again) is sent
+#: again, with a growing pause (spec ``server-limits.md`` section 8); see ``NativeClient.busy_retry``.
+BUSY_RETRY_FOR = 10.0
 
 #: How long the connection and the handshake of a native connection may take, in seconds: a node that
 #: accepts the connection and never answers fails after this (``NativeConnectError``) instead of hanging,
@@ -1024,6 +1029,37 @@ def _mutating(route: int, params: Mapping[str, str]) -> bool:
 
 
 _ALPN = "oliviadb/1"
+
+
+def _is_busy(e: OliviaDbError) -> bool:
+    p = e.problem
+    kind = p.get("type")
+    return (
+        e.status == 503
+        and p.get("retryable") is True
+        and isinstance(kind, str)
+        and (kind == "busy" or kind.endswith("/busy"))
+    )
+
+
+def _retry_busy(f: Callable[..., _T]) -> Callable[..., _T]:
+    """Sends a request again while the server answers 503 ``busy`` (it did not run the request:
+    safe for a write too), for at most ``busy_retry`` seconds, pausing 50 ms, 100 ms ... 1 s."""
+
+    @functools.wraps(f)
+    def run(self: NativeClient, route: int, path: str, params: Mapping[str, str], body: Any) -> _T:
+        deadline = time.monotonic() + self._busy_for
+        pause = 0.05
+        while True:
+            try:
+                return f(self, route, path, params, body)
+            except OliviaDbError as e:
+                if not _is_busy(e) or time.monotonic() + pause > deadline:
+                    raise
+            time.sleep(pause)
+            pause = min(pause * 2, 1.0)
+
+    return run
 
 
 def _observed(f: Callable[..., _T]) -> Callable[..., _T]:
@@ -1096,6 +1132,8 @@ class _Link:
         self.max_streams = 1024
         #: Signalled when a stream ends or the connection does; shares ``slock``.
         self.slots = threading.Condition(self.slock)
+        #: Requests waiting for a stream slot, in the order they came: a slot goes to the first.
+        self.waiting: collections.deque[object] = collections.deque()
 
     def read_frame(self) -> tuple[int, int, bytes] | None:
         h = self.rfile.read(4)
@@ -1222,7 +1260,7 @@ class NativeClient:
         self._streams = link.streams
         self._layouts = link.layouts
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.2")
+        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.4")
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
@@ -1361,8 +1399,27 @@ class NativeClient:
         with self._slock:
             # At most `max_streams` requests in flight: wait for a slot (the wait ends with the
             # connection) rather than have the server answer 429.
-            while self._link.closed is None and len(self._streams) >= self._link.max_streams:
-                self._link.slots.wait()
+            link = self._link
+            if link.closed is None and (link.waiting or len(self._streams) >= link.max_streams):
+                # First come, first served: a request that arrives while others wait queues behind
+                # them and does not take a slot that was freed for the one in front. The wait is
+                # bounded by the request timeout (nothing was sent: UnavailableError).
+                me = object()
+                link.waiting.append(me)
+                limit = self._timeout
+                deadline = None if limit is None else time.monotonic() + limit
+                try:
+                    while link.closed is None and not (link.waiting[0] is me and len(self._streams) < link.max_streams):
+                        left = None if deadline is None else deadline - time.monotonic()
+                        if left is not None and left <= 0:
+                            raise _unavailable(
+                                f"no free stream within {limit:g} s: {link.max_streams} requests are in flight "
+                                "on this connection (max_streams of READY)"
+                            )
+                        link.slots.wait(left)
+                finally:
+                    link.waiting.remove(me)
+                    link.slots.notify_all()
             s = self._link.next
             self._link.next += 2
             self._streams[s] = q
@@ -1386,10 +1443,12 @@ class NativeClient:
     def _done(self, s: int) -> None:
         with self._slock:
             self._streams.pop(s, None)
-            self._link.slots.notify()
+            self._link.slots.notify_all()
 
     #: How long a request waits for its answer (``None``: without a limit); see ``timeout``.
     _timeout: float | None = REQUEST_TIMEOUT
+    #: See ``busy_retry``.
+    _busy_for: float = BUSY_RETRY_FOR
     #: See ``observe``.
     on_request: RequestHooks = None
     traceparent: str | TraceparentSource | None = None
@@ -1426,6 +1485,13 @@ class NativeClient:
         self._timeout = seconds or None
         return self
 
+    def busy_retry(self, seconds: float) -> NativeClient:
+        """How long a request is sent again while the server answers 503 ``busy`` (``BUSY_RETRY_FOR``,
+        10 s, by default; 0: not at all, the error is raised at once). The server did not run such a
+        request, so a write is sent again as well. Returns the client."""
+        self._busy_for = max(0.0, seconds)
+        return self
+
     def _take(self, q: queue.Queue[_Received], s: int, mutating: bool) -> tuple[int, int, bytes, Mapping[int, Desc]]:
         """The next frame of a request's stream, within the timeout."""
         try:
@@ -1439,6 +1505,7 @@ class NativeClient:
         return r
 
     @_observed
+    @_retry_busy
     def _rows(self, route: int, path: str, params: Mapping[str, str], body: bytes) -> Rows:
         s, q = self._send(route, path, params, body)
         try:
@@ -1474,6 +1541,7 @@ class NativeClient:
         return self._rows(0x03, aggregate, {}, json.dumps(body).encode())
 
     @_observed
+    @_retry_busy
     def _json(self, route: int, path: str, params: Mapping[str, str], body: Any) -> tuple[int, Any]:
         s, q = self._send(route, path, params, b"" if body is None else json.dumps(body).encode())
         try:
@@ -1623,6 +1691,24 @@ class Change:
             raise NativeProtocolError("change op")
         id_ = r.take(16).hex()
         parent = r.str()
+        if cflags & 4:
+            # The data subject was erased: no node, so its identity follows the parent (spec
+            # native-protocol.md 6.2: path, type, key as JSON text). The record is the HTTP stream's,
+            # with "erased": true and neither "before" nor "after".
+            path = r.str()
+            type_name = r.str()
+            return {
+                "key": id_,
+                "position": position,
+                "collection": path.split("/", 1)[0],
+                "path": path,
+                "type": type_name,
+                "node_key": json.loads(r.str()),
+                "op": op,
+                "version": _int_json(version),
+                "layout": None,
+                "erased": True,
+            }
         sides = []
         for bit in (1, 2):
             if cflags & bit:

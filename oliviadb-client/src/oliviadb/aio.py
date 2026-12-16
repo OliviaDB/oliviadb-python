@@ -43,7 +43,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from typing import Any, TypeVar, cast
 
-from . import OliviaDbError
+from . import OliviaDbError, _Batch
 from .dsl import (
     TXN_RETRIES,
     Batch,
@@ -253,10 +253,12 @@ class AsyncDb:
             path, body = _insert_op(c, new, None)
             ops.append({"op": "insert", "path": path.text, **body})
         size = max(1, min(chunk, 1000))
-        chunks = [ops[i : i + size] for i in range(0, len(ops), size)]
-        outcomes: list[ItemOutcome | None] = [None] * len(chunks)
+        paths = [str(o["path"]) for o in ops]
+        starts = list(range(0, len(ops), size))
+        results: list[ItemOutcome | None] = [None] * len(ops)
         stop = asyncio.Event()
         cursor = [0]
+        by_root = [False]
         aconn = self._aconn
 
         async def work() -> None:
@@ -265,20 +267,26 @@ class AsyncDb:
                     return
                 i = cursor[0]
                 cursor[0] += 1
-                if i >= len(chunks):
+                if i >= len(starts):
                     return
-                try:
-                    await aconn.txn({"ops": chunks[i]})
-                    outcomes[i] = ItemOutcome(True, True, None)
-                except Exception as e:
-                    stop.set()
-                    outcomes[i] = ItemOutcome(False, True, e)
+                a = starts[i]
+                batch = _Batch(paths, a, min(a + size, len(ops)), by_root, concurrency <= 1)
+                while (tx := batch.next()) is not None:
+                    try:
+                        await aconn.txn({"ops": ops[tx[0] : tx[1]]})
+                    except Exception as e:
+                        batch.done(*tx, e)
+                    else:
+                        batch.done(*tx, None)
+                for s, end, sent, err in batch.out:
+                    if not sent:
+                        continue
+                    if err is not None:
+                        stop.set()
+                    results[s:end] = [ItemOutcome(err is None, True, err)] * (end - s)
 
-        await asyncio.gather(*(work() for _ in range(max(1, min(concurrency, len(chunks))))))
-        out: list[ItemOutcome] = []
-        for ch, o in zip(chunks, outcomes, strict=True):
-            out.extend([o or ItemOutcome(False, False, None)] * len(ch))
-        return InsertedMany(out)
+        await asyncio.gather(*(work() for _ in range(max(1, min(concurrency, len(starts))))))
+        return InsertedMany([o or ItemOutcome(False, False, None) for o in results])
 
     async def put(self, c: Puttable[M, N], new: N) -> Written:
         return cast(Written, await self._call("put", c, new))

@@ -380,4 +380,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Run with ``-m`` this file is the module ``__main__``, and its ``Schema`` is not the class the
+    # user's module imports from ``oliviadb.schema`` (an ``isinstance`` check fails every time):
+    # run the one the package imports.
+    from oliviadb.schema import main as _main
+
+    raise SystemExit(_main())
