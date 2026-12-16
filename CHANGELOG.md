@@ -8,6 +8,8 @@ server releases).
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-16
+
 ### Added
 
 - `oliviadb-dli`: `Program.call_group`, `call_group_sync` and `call_reads` send an ordered group of calls on one database PCB (also closed by a commit point) and independent reads through several PCBs in one request through a DL/I server (C ABI 17, 18 and 19: `oliviadb_call_group`, `oliviadb_call_group_sync`, `oliviadb_call_reads`; the Java binding has had them). The test server also serves a `READ2PSB` (two database PCBs).
@@ -28,6 +30,8 @@ server releases).
 - An update, delete, `update_as` or `update_checked` of a path addressed by position (`Twin(at=n)`, `@n`) is refused with `RequestRefusedError`: it names whichever child is n-th when the write arrives, so two concurrent "delete the first note" deleted two notes. Address the child by its ordinal. Refs OliviaDB/oliviadb#352
 
 ## [0.5.4] - 2026-12-16
+
+Not published as a whole: the core release, the engine crates, Maven Central and PyPI were not built (the macOS release runners were unavailable). Everything listed here ships in 0.5.5.
 
 ### Fixed
 
