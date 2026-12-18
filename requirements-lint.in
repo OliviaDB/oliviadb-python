@@ -5,4 +5,4 @@
 #   uv pip compile --universal --python-version 3.11 --generate-hashes requirements-lint.in -o requirements-lint.txt
 ruff==0.17.7
 mypy==2.4.1
-hypothesis==6.170.40
+hypothesis==6.173.0
