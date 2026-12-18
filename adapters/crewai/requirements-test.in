@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# What the adapter's tests run on (adapters/run_tests.py installs it with --require-hashes,
+# then the adapter and the local client without dependencies). requirements-test.txt is
+# generated from this file with every hash; after a change:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes requirements-test.in -o requirements-test.txt
+# crewai 1.15.47 is the version the adapter is built and tested against (pyproject.toml).
+crewai==1.15.47
