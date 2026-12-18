@@ -28,7 +28,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5.5
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
@@ -160,6 +160,10 @@ owner = db.lookup(Index.card_by_pan("5500000000000004"))  # Customer | None
   type or level is refused (`ValueError`). A write (update, delete) cannot address an ordered
   child by position (`Twin(at=n)`): read the child and use its ordinal (`Twin(ord=...)`).
 
+A change stream waits for the server's acknowledgement: `NativeClient.changes`, `AsyncNativeClient.changes` and `OliviaDbClient.change_stream` return after it, and the typed `Db.watch_started(*paths)` (also `AsyncDb`) has `start_position` and `start_confirmed`. Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false) and the stream behaves as before; the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
+
+`list`, `list_pages` and `list_all` take `order="desc"` and `from_`; `Db.group_by(..)` counts (and, with `sum=`, adds exactly) per value of one to four fields in one read. A server certificate the client does not trust is reported as a request that did not reach the server, and is not retried. Request bodies carry non-ASCII text as UTF-8, not as `\uXXXX` escapes.
+
 ## What is here
 
 | Directory | What |
@@ -184,23 +188,38 @@ restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a tes
 from oliviadb.testing import OliviaDbContainer
 
 # 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.5", schema="ledger.olv", keys={"teller": {}}).start()
+db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.0", schema="ledger.olv", keys={"teller": {}}).start()
 
 # 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 #    thrown away when the server ends. restart_with is refused.
 fast = OliviaDbContainer(
-    "ghcr.io/oliviadb/oliviadb:0.5.5", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
+    "ghcr.io/oliviadb/oliviadb:0.6.0", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
 ).start()
 ```
 
 Host ports are random (20000-29999) and the Docker container has no name unless you give them: `ports=(21100, 21101)`
 (HTTP, native; on 127.0.0.1) or `port_range=(21100, 21200)`, and `name="ledger-it-1"` (`docker create --name`). The
-package ships no pytest plugin: a session fixture in your `conftest.py` that yields `OliviaDbContainer(...)` as a context
-manager is enough (the module's docstring has it).
+package registers a pytest plugin (the `pytest11` entry point; `pytest -p no:oliviadb` turns it off) with the
+session fixtures `oliviadb_container` (the image in `OLIVIADB_IMAGE`; skipped without it or without Docker) and
+`oliviadb_server` (the binary in `OLIVIADB_SERVER_BIN`; skipped without it). Constructor arguments (`schema`,
+`keys`, `name`, `port_range`, ...) come from the fixtures `oliviadb_container_options` and
+`oliviadb_server_options`, which return `{}`: override them in your `conftest.py`. `connect_async(...)` of
+`OliviaDbContainer`, `OliviaDbServer` and the tenant sessions gives an `AsyncNativeClient`.
 
-3. **In process:** there is no embedded mode for aggregates in Python (the engine is the server's, in Rust). The
-   in-process mode is the Rust crate `oliviadb-embedded`; here use the ephemeral container, or run the release's
-   `oliviadb-server --config FILE --ephemeral` (`"dir": ":memory:"`) from the test's setup, which needs no Docker.
+3. **A process, no Docker:** `OliviaDbServer` runs the release's `oliviadb-server` binary in its ephemeral mode (the
+   file is `binary=` or `OLIVIADB_SERVER_BIN`; `openssl` makes the test certificate). It starts in a fraction of a
+   second, has the connection side of the container (`http()`, `connect()`, `ca_file`, `key`), a port range and a name,
+   and `stop()` (or the `with` block) stops it and removes its directory:
+
+   ```python
+   from oliviadb.testing import OliviaDbServer
+
+   with OliviaDbServer(name="ledger-it-1", port_range=(21100, 21200), schema="ledger.olv", principal="teller") as srv:
+       http = srv.http()
+   ```
+
+   There is no embedded mode for aggregates in Python (the engine is the server's, in Rust); the in-process mode is the
+   Rust crate `oliviadb-embedded`.
 
 ## Checks
 

@@ -129,6 +129,36 @@ class QueryTest(unittest.TestCase):
         self.assertEqual([s[2].get("as_of") for s in n.sent], [None, "7", "7"])
         self.assertEqual([s[2].get("after") for s in n.sent], [None, "k10", "k20"])
 
+    def test_aggregates_send_the_range_of_the_listing(self) -> None:
+        """``count``, ``sum``, ``min`` and ``max`` take ``to`` and ``prefix`` as ``list`` does, and send
+        them on every page (OliviaDB/oliviadb#114, #262; core spec/native-protocol.md 4.4, 4.7)."""
+        notes = Notes(Path.root("Note"), NOTE)
+        want = {"to": "2026-03", "prefix": "2026", "count": "true"}
+        c = FakeNative([{"count": 2, "next": "k", "version": 1}, {"count": 1, "next": None, "version": 1}])
+        self.assertEqual(Db(c).count(notes, to="2026-03", prefix="2026"), 3)  # type: ignore[arg-type]
+        for _, _, q in c.sent:
+            self.assertEqual({k: q.get(k) for k in want}, want)
+        for op in ("sum", "min", "max"):
+            n = FakeNative([AggregateTest.page(op, "qty", "4", None)])
+            db = Db(n)
+            f = SumField("qty", c_int)
+            if op == "sum":
+                db.sum(notes, f, to="b", prefix="a")  # type: ignore[arg-type]
+            else:
+                getattr(db, op)(notes, f, to="b", prefix="a")
+            q = n.sent[0][2]
+            self.assertEqual((q.get("to"), q.get("prefix"), q.get("aggregate")), ("b", "a", f"{op}:qty"))
+
+    def test_decode_and_schema_errors_are_oliviadb_errors(self) -> None:
+        from oliviadb import OliviaDbError
+        from oliviadb.dsl import SchemaMismatchError
+
+        for cls in (DecodeError, SchemaMismatchError):
+            e = cls("what went wrong")
+            self.assertIsInstance(e, OliviaDbError)
+            self.assertEqual((e.status, str(e)), (0, "what went wrong"))
+            self.assertFalse(e.retryable)
+
     def test_lookup_count_sends_the_range(self) -> None:
         n = FakeNative([{"index": "ix", "count": 2, "scanned": 2, "next": None, "version": 3}])
         k: Many[Note] = Many("note_by_tag", ["T:1"], NOTE)

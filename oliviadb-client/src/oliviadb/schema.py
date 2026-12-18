@@ -42,6 +42,7 @@ import os
 import shutil
 import subprocess
 import sys
+import types
 import typing
 from collections.abc import Sequence
 from typing import Any
@@ -111,9 +112,14 @@ def field(
     pii: bool | str = False,
     label: str | None = None,
     description: str | None = None,
+    optional: bool = False,
 ) -> Any:
-    """A field with its number (its identity, never reused for another type)."""
-    md = {"number": number, "type": type, "pii": pii, "label": label, "description": description}
+    """A field with its number (its identity, never reused for another type).
+
+    ``optional=True`` declares the field ``optional`` (it may have no value). So does a type hint
+    of ``Optional[X]`` or ``X | None``.
+    """
+    md = {"number": number, "type": type, "pii": pii, "label": label, "description": description, "optional": optional}
     return dataclasses.field(metadata={_META: md})
 
 
@@ -203,10 +209,19 @@ def _path(cls: type) -> str:
     return n.name if n.parent is None else f"{_path(n.parent)}/{n.name}"
 
 
+def _unwrap_optional(h: Any) -> tuple[Any, bool]:
+    """``(X, True)`` for ``Optional[X]`` and ``X | None``; ``(h, False)`` for anything else."""
+    if typing.get_origin(h) in (typing.Union, getattr(types, "UnionType", typing.Union)):
+        args = [a for a in typing.get_args(h) if a is not type(None)]
+        if len(args) == 1 and len(args) != len(typing.get_args(h)):
+            return args[0], True
+    return h, False
+
+
 def _type_of(cls: type, f: dataclasses.Field[Any], hints: dict[str, Any], explicit: str | None) -> str:
     if explicit:
         return explicit
-    h = hints.get(f.name)
+    h, _ = _unwrap_optional(hints.get(f.name))
     if isinstance(h, type) and issubclass(h, enum.Enum):
         return "enum { " + ", ".join(f'{m.name} = "{m.value}"' for m in h) + " }"
     if h in _INFER:
@@ -226,12 +241,16 @@ def _emit(cls: type, ind: str, out: list[str]) -> None:
     n = _node(cls)
     hints = typing.get_type_hints(cls)
     keys, fields = [], []
+    optional_hint: dict[str, bool] = {}
     for f in dataclasses.fields(cls):
         md = f.metadata.get(_META)
         if md is None:
             raise SchemaError(f"{cls.__name__}.{f.name}: use olv.key(...) or olv.field(number, ...)")
         t = _type_of(cls, f, hints, md["type"])
+        optional_hint[f.name] = _unwrap_optional(hints.get(f.name))[1]
         if md.get("key"):
+            if md.get("optional") or optional_hint[f.name]:
+                raise SchemaError(f"{cls.__name__}.{f.name}: a key part cannot be optional")
             keys.append(f"{_name(f.name)}: {t}" + (" desc" if md["desc"] else ""))
         else:
             fields.append((md["number"], f.name, t, md))
@@ -254,6 +273,8 @@ def _emit(cls: type, ind: str, out: list[str]) -> None:
     for num, name, t, md in fields:
         pii = md["pii"]
         line = f"{ind}  {num} {_name(name)}: {t}"
+        if md.get("optional") or optional_hint[name]:
+            line += " optional"
         if pii:
             line += " pii" if pii is True else f" pii({pii})"
         if md["label"]:

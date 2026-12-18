@@ -73,6 +73,7 @@ from .native import (
     _REQUEST,
     _ROUTES,
     _ROWS,
+    _STARTED,
     _UNDESCRIBE,
     BUSY_RETRY_FOR,
     CONNECT_TIMEOUT,
@@ -94,7 +95,9 @@ from .native import (
     _mutating,
     _problem,
     _Rd,
+    _txn_params,
     _varint,
+    find_params,
 )
 
 __all__ = ["AsyncChanges", "AsyncNativeClient", "ReconnectingAsyncNativeClient"]
@@ -172,6 +175,7 @@ class AsyncNativeClient:
         self._closed: str | None = None
         self._max_frame = 1 << 20
         self._max_streams = 1024
+        self._change_started = False
         self._slots = asyncio.Semaphore(1024)
         self._timeout: float | None = REQUEST_TIMEOUT
         self._busy_for = BUSY_RETRY_FOR
@@ -284,7 +288,15 @@ class AsyncNativeClient:
         return f[0], f[1], f[2:]
 
     async def _handshake(self, scheme: str, credential: str) -> None:
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.5")
+        hello = (
+            b"\x00\x01\x00\x01"
+            + _varint(2)
+            + _lp(b"client")
+            + _lp(b"oliviadb-python 0.6.0")
+            # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
+            + _lp(b"change_started")
+            + _lp(b"1")
+        )
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         self._writer.write(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
         await self._writer.drain()
@@ -306,6 +318,8 @@ class AsyncNativeClient:
                     k, v = r.str(), r.str()
                     if k == "max_streams" and v.isdigit() and int(v) > 0:
                         self._max_streams = int(v)
+                    if k == "change_started":
+                        self._change_started = v == "1"
         self._slots = asyncio.Semaphore(self._max_streams)
 
     # ---- the connection's tasks ----
@@ -535,13 +549,21 @@ class AsyncNativeClient:
         """``GET /v1/lookup/{index}``."""
         return await self._rows(0x02, index, params or {}, b"")
 
+    async def find(
+        self, type: str, by: Sequence[str], key: Sequence[str], params: Mapping[str, str] | None = None
+    ) -> tuple[int, Any]:
+        """``GET /v1/find/{type}`` as ``NativeClient.find``: the server chooses the index of the
+        type that starts with the fields ``by`` (422 ``no-index`` without one, never a scan)."""
+        return await self._json(0x15, type, find_params(by, key, params), None)
+
     async def search(self, aggregate: str, body: Mapping[str, Any]) -> Rows:
         """``POST /v1/search/{aggregate}`` with the HTTP body."""
         return await self._rows(0x03, aggregate, {}, json.dumps(body).encode())
 
     async def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
-        """``POST /v1/txn``: the HTTP route's status and answer."""
-        return await self._json(0x04, "", {}, body)
+        """``POST /v1/txn``: the HTTP route's status and answer (an ``idempotency_key`` of the body is
+        also the request parameter ``idempotency-key``, as in ``NativeClient.txn``)."""
+        return await self._json(0x04, "", _txn_params(body), body)
 
     async def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/aggregates:batchGet``: several nodes in one snapshot."""
@@ -579,12 +601,38 @@ class AsyncChanges:
         self._stream: int | None = None
         self._q: asyncio.Queue[Any] | None = None
         self._ended = False
+        #: The position the stream starts after, as the server fixed it (known once the stream has
+        #: begun: ``async with`` or :meth:`started`); ``None`` when it did not say.
+        self.start_position: str | None = None
+
+    @property
+    def start_confirmed(self) -> bool:
+        """Whether the server acknowledged the start (``start_position`` is not ``None``)."""
+        return self.start_position is not None
+
+    async def started(self) -> str | None:
+        """Opens the stream and returns when the server has fixed its start (``STARTED``): a write
+        made after this returns is on the stream. Returns the start position, or ``None`` against a
+        server that does not acknowledge (older than 0.6; the start is then unconfirmed)."""
+        await self._begin()
+        return self.start_position
 
     async def _begin(self) -> None:
         if self._stream is None and not self._ended:
             self._stream, self._q = await self._conn._send(
                 0x06, "", {"path": " ".join(self._paths), "from": self._start}, b""
             )
+            if self._conn._change_started:
+                try:
+                    o, _, b, _ = await self._conn._take(self._q, self._stream, False)
+                    if o == _ERROR:
+                        raise _problem(b)
+                    if o != _STARTED:
+                        raise NativeProtocolError(f"opcode {o:#04x} before STARTED")
+                    self.start_position = _Rd(b).str()
+                except BaseException:
+                    self._finish()
+                    raise
 
     def __aiter__(self) -> AsyncIterator[Change]:
         return self
@@ -604,6 +652,8 @@ class AsyncChanges:
         o, _, b, d = r
         if o == _CHANGE:
             return Change(b, d)
+        if o == _STARTED:
+            return await self.__anext__()
         self._finish()
         if o == _END:
             raise StopAsyncIteration
@@ -801,6 +851,11 @@ class ReconnectingAsyncNativeClient:
     async def lookup(self, index: str, params: Mapping[str, str] | None = None) -> Rows:
         return await self._call(lambda c: c.lookup(index, params))
 
+    async def find(
+        self, type: str, by: Sequence[str], key: Sequence[str], params: Mapping[str, str] | None = None
+    ) -> tuple[int, Any]:
+        return await self._call(lambda c: c.find(type, by, key, params))
+
     async def search(self, aggregate: str, body: Mapping[str, Any]) -> Rows:
         return await self._call(lambda c: c.search(aggregate, body))
 
@@ -951,6 +1006,11 @@ class SyncBridge:
     def lookup(self, index: str, params: Mapping[str, str] | None = None) -> Rows:
         return self._run(self.client.lookup(index, params))
 
+    def find(
+        self, type: str, by: Sequence[str], key: Sequence[str], params: Mapping[str, str] | None = None
+    ) -> tuple[int, Any]:
+        return self._run(self.client.find(type, by, key, params))
+
     def search(self, aggregate: str, body: Mapping[str, Any]) -> Rows:
         return self._run(self.client.search(aggregate, body))
 
@@ -975,7 +1035,10 @@ class SyncBridge:
         return self.client.layout_fields(layout)
 
     def changes(self, paths: list[str], start: str = "now") -> _BridgeChanges:
-        return _BridgeChanges(self, self.client.changes(paths, start))
+        inner = self.client.changes(paths, start)
+        # Opened here, as the blocking client opens its stream: the call returns after STARTED.
+        self._run(inner._begin())
+        return _BridgeChanges(self, inner)
 
     def close(self) -> None:
         asyncio.run_coroutine_threadsafe(self.client.aclose(), self.loop).result()
@@ -987,6 +1050,7 @@ class _BridgeChanges:
     def __init__(self, bridge: SyncBridge, inner: AsyncChanges) -> None:
         self._bridge = bridge
         self._inner = inner
+        self.start_position = inner.start_position
         self._closed = False
         self._fut: concurrent.futures.Future[Change] | None = None
 

@@ -23,6 +23,7 @@ import unittest
 import urllib.request
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Optional
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -146,6 +147,33 @@ class Emit(unittest.TestCase):
             r.stdout,
             "schema shelves version 1\n\naggregate Shelf {\n  key id: string(8)\n  1 label: string(20)\n}\n",
         )
+
+    def test_optional_fields_in_three_spellings(self) -> None:
+        # `optional` in the schema language: docs/schema-language.md, "Optional fields".
+        @olv.aggregate()
+        @dataclass
+        class Person:
+            id: str = olv.key("string(12)")
+            nick: Optional[str] = olv.field(1, "string(20)")  # noqa: UP045
+            age: int | None = olv.field(2)
+            note: str = olv.field(3, "text", optional=True, pii="free")
+            name: str = olv.field(4, "string(40)")
+
+        text = olv.Schema("p", 1, Person).olv()
+        lines = [x.strip() for x in text.splitlines()]
+        self.assertIn("1 nick: string(20) optional", lines)
+        self.assertIn("2 age: int64 optional", lines)
+        self.assertIn("3 note: text optional pii(free)", lines)
+        self.assertIn("4 name: string(40)", lines)
+
+    def test_a_key_part_cannot_be_optional(self) -> None:
+        @olv.aggregate()
+        @dataclass
+        class Bad:
+            id: str | None = olv.key("string(12)")
+
+        with self.assertRaises(olv.SchemaError):
+            olv.Schema("p", 1, Bad).olv()
 
     def test_unsized_text_needs_a_type_it_cannot_guess(self) -> None:
         @olv.aggregate()

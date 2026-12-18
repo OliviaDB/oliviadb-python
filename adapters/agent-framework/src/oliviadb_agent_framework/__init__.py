@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 from collections.abc import Sequence
 from typing import Any
 
 from agent_framework import AgentSession, ContextProvider, HistoryProvider, Message, SessionContext
+from agent_framework._sessions import filter_new_messages
 from oliviadb import OliviaDbClient
 
 __all__ = ["OliviaDBHistoryProvider", "OliviaDBMemoryProvider"]
@@ -54,7 +56,16 @@ class OliviaDBHistoryProvider(HistoryProvider):
         self, session_id: str | None, messages: Sequence[Message], *, state: dict[str, Any] | None = None, **kwargs: Any
     ) -> None:
         def go():
-            for m in messages:
+            # As the framework's own history providers do: a client that sends the whole
+            # transcript with every turn must not have it stored again. The stored tail (at most
+            # as many messages as came in) is compared with `filter_new_messages`.
+            if not messages:
+                return
+            n = len(messages)
+            pages = self.c.iter_state_list(self._ns(session_id), reverse=True, page=min(n, 1000))
+            tail = list(itertools.islice(pages, n))
+            existing = [Message.from_dict(i["value"]) for i in reversed(tail)]
+            for m in filter_new_messages(existing, messages):
                 self.c.state_append(self._ns(session_id), m.to_dict())
 
         await asyncio.to_thread(go)
@@ -64,12 +75,21 @@ class OliviaDBMemoryProvider(ContextProvider):
     DEFAULT_SOURCE_ID = "oliviadb_memory"
 
     def __init__(
-        self, client: OliviaDbClient, source_id: str | None = None, *, thread: str | None = None, budget: int = 400
+        self,
+        client: OliviaDbClient,
+        source_id: str | None = None,
+        *,
+        thread: str | None = None,
+        budget: int = 400,
+        thread_only: bool = False,
     ):
         super().__init__(source_id or self.DEFAULT_SOURCE_ID)
         self.c = client
         self.thread = thread
         self.budget = budget
+        # True: recall only the episodes of the thread (facts carry no thread and are left out);
+        # False: the thread only favours its episodes, and any thread of the key can be recalled.
+        self.thread_only = thread_only
 
     async def before_run(
         self, *, agent: Any, session: AgentSession, context: SessionContext, state: dict[str, Any]
@@ -77,7 +97,9 @@ class OliviaDBMemoryProvider(ContextProvider):
         query = " ".join(m.text for m in context.input_messages if m.text)
         if not query:
             return
-        r = await asyncio.to_thread(self.c.recall, query, self.budget, self.thread or session.session_id)
+        r = await asyncio.to_thread(
+            self.c.recall, query, self.budget, self.thread or session.session_id, thread_only=self.thread_only
+        )
         if r.get("text"):
             context.extend_instructions(self.source_id, "What you remember (cite refs like [m1]):\n" + r["text"])
 

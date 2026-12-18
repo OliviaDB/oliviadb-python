@@ -44,6 +44,10 @@ async def main():
 asyncio.run(main())
 ```
 
+## Ids
+
+An empty id is accepted, as in the framework's own stores: the server refuses an empty namespace component, so `""` is stored as `~` and an id that begins with `~` is stored with one more `~` in front.
+
 ## Links
 
 * Documentation: <https://docs.olivia-db.com/>

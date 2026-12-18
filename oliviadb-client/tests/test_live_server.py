@@ -9,6 +9,7 @@ docs/network-api.md."""
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import os
@@ -26,8 +27,9 @@ from typing import Any
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from oliviadb import OliviaDbClient, OliviaDbError, OutcomeUnknownError, RequestEvent
-from oliviadb.dsl import Db, F, Field, Insertable, Listable, ModelType, Path, SumField, c_dec, c_int, c_str
+from oliviadb.dsl import Db, F, Field, Gettable, Insertable, Listable, ModelType, Path, SumField, c_dec, c_int, c_str
 from oliviadb.native import NativeClient, ReconnectingNativeClient
+from oliviadb.native_async import AsyncNativeClient
 
 SPAWN = os.path.join(os.path.dirname(__file__), "..", "..", "tools", "spawn-server.py")
 KEY = os.environ.get("OLIVIADB_API_KEY", "")
@@ -182,13 +184,11 @@ class LiveServerTest(unittest.TestCase):
 
         r = db.insert_many(COLL, many("m", 10), chunk=4)
         self.assertTrue(r.all_inserted, [i.error for i in r.items])
-        # A chunk over the profile's bound of 4 records is refused whole: 413 for its nodes.
+        # A chunk over the profile's bound of 4 records is refused whole (413 txn-too-large, nothing
+        # applied) and is sent again in halves: every node is inserted (OliviaDB/oliviadb#269).
         big = db.insert_many(COLL, many("b", 5), chunk=5)
-        self.assertEqual(big.inserted, 0)
-        err = big.items[0].error
-        self.assertIsInstance(err, OliviaDbError)
-        assert isinstance(err, OliviaDbError)
-        self.assertEqual(err.status, 413)
+        self.assertTrue(big.all_inserted, [i.error for i in big.items])
+        self.assertEqual(big.inserted, 5)
         # In order: the second chunk holds a node that exists, so it fails whole, the third is not sent.
         again = many("n", 10)
         again[5] = NewShelf(id=f"{t}m3", label="dup", count=0)
@@ -304,6 +304,79 @@ class LiveServerTest(unittest.TestCase):
             rest += ids(p)
             last = p.next
         self.assertEqual((rest, last), (["s99"], None))
+
+    def test_find_asks_a_type_by_a_field_on_every_client(self) -> None:
+        """OliviaDB/oliviadb#114 on a live server: `find Shelf/Book by isbn` is answered by the
+        unique index book_by_isbn (tools/sdk.olv) over HTTP, the native protocol and the async
+        native client, with the same hit; a field with no index is 422, never a scan. The isbn and
+        the shelf are the ones written here."""
+        s = Spawned()
+        self.addCleanup(s.close)
+        h = s.http()
+        h.request("POST", "/v1/aggregates/Shelf/s1", {"fields": {"label": "L", "count": 1}})
+        h.request("POST", "/v1/aggregates/Shelf/s1/Book/978-1", {"fields": {"title": "T", "price": "1.50"}})
+        want = "Shelf/s1/Book/978-1"
+
+        def hit(v: dict[str, Any]) -> None:
+            self.assertEqual(v["index"], "book_by_isbn", v)
+            self.assertEqual([r["path"] for r in v["results"]], [want], v)
+
+        hit(h.find("Shelf/Book", ["isbn"], ["978-1"]))
+        with s.native() as n:
+            st, v = n.find("Shelf/Book", ["isbn"], ["978-1"])
+            self.assertEqual(st, 200)
+            hit(v)
+            with self.assertRaises(OliviaDbError) as e:
+                n.find("Shelf/Book", ["title"], ["T"])
+            self.assertEqual(e.exception.status, 422)
+
+        async def a() -> None:
+            host, port = s.native_addr.rsplit(":", 1)
+            async with await AsyncNativeClient.connect_tls(host, int(port), "token", KEY, ca_file=CA) as c:
+                st, v = await c.find("Shelf/Book", ["isbn"], ["978-1"])
+                self.assertEqual(st, 200)
+                hit(v)
+
+        asyncio.run(a())
+
+    def test_readme_examples_as_of_time_idempotency_desc_and_group_by(self) -> None:
+        """The README's examples of the 0.6 reads and writes, on a live server (OliviaDB/oliviadb#321,
+        #322, #324, #325; network-api.md): a read as of an instant, a repeated transaction under one key
+        replayed, a newest-first listing from a key, and the counts and sums per group. The expected
+        values follow from the writes made here."""
+        import datetime as dt
+
+        from oliviadb.dsl import Patch, Updatable
+
+        s = Spawned()
+        self.addCleanup(s.close)
+        db = Db(s.http())
+        for k, label, n in [("a", "X", 1), ("b", "Y", 2), ("c", "X", 4)]:
+            db.insert(COLL, NewShelf(id=k, label=label, count=n))
+        node = Path.from_text("Shelf/a")
+        # An instant between two writes: the earlier state is read back.
+        time.sleep(1.2)
+        then = dt.datetime.now(dt.timezone.utc)
+        time.sleep(1.2)
+        with db.txn(idempotency_key="count-a-9") as t:
+            t.update(Updatable(node, SHELF), Patch(set={"count": 9}))
+        first = t.written
+        assert first is not None
+        self.assertIs(first.replayed, False)
+        # The same request again writes nothing and says so.
+        with db.txn(idempotency_key="count-a-9") as t2:
+            t2.update(Updatable(node, SHELF), Patch(set={"count": 9}))
+        assert t2.written is not None
+        self.assertIs(t2.written.replayed, True)
+        self.assertEqual(t2.written.version, first.version)
+        self.assertEqual(db.get(Gettable(node, SHELF)).count, 9)
+        self.assertEqual(db.get(Gettable(node, SHELF), as_of=then).count, 1)
+        # Newest first, and from a key.
+        self.assertEqual([x.id for x in db.list(COLL, order="desc").nodes], ["c", "b", "a"])
+        self.assertEqual([x.id for x in db.list(COLL, from_=["b"]).nodes], ["b", "c"])
+        # Per label: X has a (9) and c (4), Y has b (2).
+        groups = {g.key["label"]: (g.count, g.sum) for g in db.group_by(COLL, "label", sum=SumField("count", c_int))}
+        self.assertEqual(groups, {"X": (2, 13), "Y": (1, 2)})
 
     def test_sum_min_and_max_of_a_field_against_the_server(self) -> None:
         """OliviaDB/oliviadb#114 on a live server (native-protocol.md 4.7): exact totals, the pages

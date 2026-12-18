@@ -97,6 +97,52 @@ def http(method, path, body=None):
         return json.loads(r.read())
 
 
+class FindWireTest(unittest.TestCase):
+    def test_find_is_route_0x15_with_by_and_key(self):
+        """FIND (spec native-protocol.md, route 0x15): the type is the path, `by` and `key`
+        are parameters, the key parts percent-encoded, the answer the HTTP route's JSON."""
+
+        def frame(op, stream, body):
+            return struct.pack(">IBBI", 6 + len(body), op, 0, stream) + body
+
+        sent = []
+        client, server = socket.socketpair()
+        server.settimeout(5)
+
+        def reply():
+            with server, server.makefile("rb") as r:
+
+                def read():
+                    size = struct.unpack(">I", r.read(4))[0]
+                    return r.read(size)
+
+                read()  # HELLO
+                read()  # AUTH
+                server.sendall(frame(2, 1, b"\x00\x01\x04test\x00\x10\x00\x00\x00"))
+                server.sendall(frame(4, 1, b"\x01t\x01p"))
+                f = read()
+                sent.append(f[6:])
+                stream = struct.unpack(">I", f[2:6])[0]
+                server.sendall(frame(0x13, stream, b'\x00\xc8\x1a{"index":"i","results":[]}'))
+
+        thread = threading.Thread(target=reply, daemon=True)
+        thread.start()
+        with NativeClient(client, "token", "test") as n:
+            self.assertEqual(
+                n.find("Shelf/Book", ["isbn"], ["a,b"], {"limit": "5"}), (200, {"index": "i", "results": []})
+            )
+            with self.assertRaises(ValueError):
+                n.find("Shelf", ["a", "b"], ["1"])
+        thread.join(timeout=5)
+        payload = sent[0]
+        self.assertEqual(payload[:2], bytes([0x15, len("Shelf/Book")]))
+        self.assertEqual(payload[2 : 2 + len("Shelf/Book")], b"Shelf/Book")
+        rest = payload[2 + len("Shelf/Book") :]
+        self.assertEqual(rest[0], 3)  # three parameters
+        for want in (b"by", b"isbn", b"key", b"a%2Cb", b"limit", b"5"):
+            self.assertIn(want, rest)
+
+
 class AdminWireTest(unittest.TestCase):
     def test_native_admin_routes(self):
         def frame(op, stream, body):

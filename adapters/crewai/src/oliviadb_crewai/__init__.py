@@ -25,6 +25,15 @@ from oliviadb import OliviaDbClient, OliviaDbError
 __all__ = ["OliviaDBStorage"]
 
 
+def _crewai_score(cosine: float) -> float:
+    """CrewAI's own LanceDB storage returns 1 / (1 + distance), the distance being the squared
+    Euclidean distance of the stored and the query vector, in (0, 1]; CrewAI's `min_score`, its
+    consolidation threshold (0.85) and its recall weights are written for that scale. For unit
+    vectors the squared distance is 2 - 2 * cosine, so the server's cosine similarity maps to
+    1 / (3 - 2 * cosine): 1.0 for the same direction, 1/3 for orthogonal, 0.2 for opposite."""
+    return 1.0 / (3.0 - 2.0 * cosine)
+
+
 def _parts(scope: str | None) -> list[str]:
     return [p for p in (scope or "/").split("/") if p]
 
@@ -58,6 +67,12 @@ class OliviaDBStorage:
             if got is not None:
                 self._dim = int(got["value"]["n"])
         if self._dim is not None and self._dim != n:
+            # Another storage object may have reset the root and written a new length since
+            # this one cached it: read it again before refusing.
+            got = self.c.state_get([*self.root, "~meta"], "dimension")
+            self._dim = int(got["value"]["n"]) if got is not None else None
+            if self._dim is None or self._dim == n:
+                return
             raise ValueError(f"embedding of length {n}, but this memory holds embeddings of length {self._dim}")
 
     def _ns(self, scope: str | None) -> list[str]:
@@ -69,7 +84,10 @@ class OliviaDBStorage:
     @staticmethod
     def _doc(r: MemoryRecord) -> dict:
         d = r.model_dump(mode="json")
-        d.pop("embedding", None)
+        # CrewAI declares `embedding` excluded from the dump, and writes a record it read back
+        # (Memory.update, consolidation): the vector is kept in the document too, so that a
+        # record comes back with its embedding as it does from CrewAI's LanceDB storage.
+        d["embedding"] = list(r.embedding) if r.embedding else None
         return d
 
     @staticmethod
@@ -131,7 +149,7 @@ class OliviaDBStorage:
             if h["namespace"][-1] != "~records":
                 continue
             r = self._rec(h)
-            score = float(h.get("score") or 0.0)
+            score = _crewai_score(float(h.get("score") or 0.0))
             if self._keep(r, categories, metadata_filter) and score >= min_score:
                 out.append((r, score))
         return out[:limit]

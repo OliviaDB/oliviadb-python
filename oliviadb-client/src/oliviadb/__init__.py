@@ -25,20 +25,23 @@ import http.client
 import json
 import logging
 import os
+import queue
 import selectors
 import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast, overload
 
 from ._tls import client_context
 
 __all__ = [
+    "ChangeEvents",
     "ConflictError",
     "Event",
     "ForbiddenError",
@@ -57,7 +60,7 @@ __all__ = [
     "otel_traceparent",
     "path_template",
 ]
-__version__ = "0.5.5"
+__version__ = "0.6.0"
 
 
 @dataclass(frozen=True)
@@ -347,6 +350,21 @@ class OliviaDbError(Exception):
         """The target a reference points to that does not exist, or that blocks a delete."""
         return self._text("target")
 
+    @property
+    def op_index(self) -> int | None:
+        """The place of the refused operation in the transaction's ``ops`` (a single write is operation
+        0), or ``None`` when the problem names none. Not the member ``op`` of a failed ``check``, which is
+        the comparison (spec ``native-protocol.md`` 4.11)."""
+        v = self.problem.get("op_index")
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+    @property
+    def reason(self) -> str | None:
+        """Why, in the server's stable word (``exists``, ``unique-index``, ``referenced``, ``changed``,
+        ...); a word this client does not know is returned as it is. Branch on the type and this, never
+        on ``detail``."""
+        return self._text("reason")
+
 
 class NotFoundError(OliviaDbError):
     """404: no such node, index entry or route."""
@@ -409,6 +427,7 @@ class _Batch:
     profile's ``txn scope aggregate`` refuses a transaction that writes two aggregate records (403,
     nothing applied; OliviaDB/oliviadb#269): ``done`` then splits it into one transaction for each
     run of the same root and sets ``by_root[0]``, so that later batches are cut that way at once.
+    A 413 ``txn-too-large`` splits it in halves.
     Drive it with ``while (tx := b.next()) is not None: b.done(*tx, error)``; ``out`` has
     ``(start, end, sent, error)`` for every transaction, in order. After a failure the rest is not
     sent when ``stop_at_failure``."""
@@ -437,6 +456,17 @@ class _Batch:
                 self.by_root[0] = True
                 self.todo[0:0] = [(s + x, s + y) for x, y in parts]
                 return
+        # A transaction above the profile's bound (413 ``txn-too-large``, nothing applied;
+        # OliviaDB/oliviadb#269) is sent again in halves, down to one operation, which then fails.
+        if (
+            isinstance(err, OliviaDbError)
+            and e - s > 1
+            and err.status == 413
+            and str(err.type).endswith("txn-too-large")
+        ):
+            mid = s + (e - s + 1) // 2
+            self.todo[0:0] = [(s, mid), (mid, e)]
+            return
         self.out.append((s, e, True, err))
         if err is not None:
             self.failed = True
@@ -462,8 +492,20 @@ def _send_batch(
     return batch.out
 
 
-def _unavailable(detail: str) -> UnavailableError:
-    return UnavailableError(503, {"type": "unavailable", "detail": detail, "retryable": True})
+def _is_tls_failure(e: BaseException | None) -> bool:
+    """A certificate the client does not trust: the server was not reached, and sending again
+    cannot help (OliviaDB/oliviadb#400)."""
+    while e is not None:
+        if isinstance(e, ssl.SSLCertVerificationError):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
+def _unavailable(detail: str, tls: bool = False) -> UnavailableError:
+    if tls:
+        detail = f"{detail} (the request did not reach the server: its certificate is not trusted; pass ca_file=)"
+    return UnavailableError(503, {"type": "unavailable", "detail": detail, "retryable": not tls})
 
 
 def _outcome_unknown(detail: str) -> OutcomeUnknownError:
@@ -504,6 +546,91 @@ class Event:
 
     def __repr__(self) -> str:
         return f"Event(id={self.id!r}, data={self.data!r})"
+
+
+#: How long :meth:`OliviaDbClient.change_stream` waits for the ``started`` event of a server that may
+#: be too old to send one (it sends nothing until the first change), in seconds.
+STARTED_WAIT = 3.0
+
+
+class ChangeEvents:
+    """The change stream of ``GET /v1/changes`` as server-sent events, opened by
+    :meth:`OliviaDbClient.change_stream`: iterate it for the records (``Event``, the id the position).
+    ``start_position`` is the position the stream starts after, as the server fixed it (the ``started``
+    event, spec native-protocol.md 4); ``None`` when the server did not say. ``close()`` ends it."""
+
+    def __init__(self, resp: Any, wait: float) -> None:
+        self.start_position: str | None = None
+        self._resp = resp
+        self._q: queue.Queue[tuple[str, str, str] | None] = queue.Queue()
+        self._held: tuple[str, str, str] | None = None
+        self._closed = False
+        threading.Thread(target=self._read, name="oliviadb-sse", daemon=True).start()
+        try:
+            first = self._q.get(timeout=wait)
+        except queue.Empty:
+            return
+        if first is None:
+            self._q.put(None)
+        elif first[1] == "started":
+            pos = json.loads(first[2]).get("position")
+            self.start_position = pos if isinstance(pos, str) else ""
+        else:
+            self._held = first
+
+    def _read(self) -> None:
+        eid, event = "", "message"
+        data: list[str] = []
+        try:
+            for raw in self._resp:
+                line = raw.decode().rstrip("\r\n")
+                if not line:
+                    if data:
+                        self._q.put((eid, event, "\n".join(data)))
+                    eid, event, data = "", "message", []
+                elif line.startswith("id:"):
+                    eid = line[3:].strip()
+                elif line.startswith("event:"):
+                    event = line[6:].strip()
+                elif line.startswith("data:"):
+                    data.append(line[5:].strip())
+        except Exception:  # a closed or dropped connection ends the stream
+            pass
+        self._q.put(None)
+
+    @property
+    def start_confirmed(self) -> bool:
+        """Whether the server acknowledged the start (``start_position`` is not ``None``)."""
+        return self.start_position is not None
+
+    def __iter__(self) -> Iterator[Event]:
+        return self
+
+    def __next__(self) -> Event:
+        while not self._closed:
+            if self._held is not None:
+                item, self._held = self._held, None
+            else:
+                got = self._q.get()
+                if got is None:
+                    self._q.put(None)
+                    raise StopIteration
+                item = got
+            if item[1] != "started":
+                return Event(item[0], json.loads(item[2]))
+        raise StopIteration
+
+    def close(self) -> None:
+        """Ends the stream; a blocked iteration ends when the connection drops."""
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._resp.close()
+
+    def __enter__(self) -> ChangeEvents:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 def _follow(fetch: Any, field: str, page: int) -> Iterator[Any]:
@@ -823,7 +950,7 @@ class OliviaDbClient:
         if self._closed:
             raise _unavailable("the client is closed")
         again = method == "GET" if resend is None else resend
-        data = json.dumps(body).encode() if body is not None else None
+        data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         h = {"Authorization": self.auth, "Accept": "application/json"}
         if data is not None:
             h["Content-Type"] = "application/json"
@@ -890,7 +1017,7 @@ class OliviaDbClient:
                 # A node that is down, or a read that got no answer: the next node (only when
                 # there is another).
                 if len(self.bases) == 1 or not may_retry():
-                    raise _unavailable(f"{method} {path}: {e}") from e
+                    raise _unavailable(f"{method} {path}: {e}", tls=_is_tls_failure(e)) from e
                 attempt += 1
                 self._tl.attempts = attempt + 1
                 self._next(None)
@@ -995,6 +1122,27 @@ class OliviaDbClient:
         failover. The typed models and queries (``oliviadb.dsl``) send their requests through it."""
         return self._request(method, path, body)[1]
 
+    def find(
+        self, type: str, by: Sequence[str], key: Sequence[str], params: Mapping[str, str] | None = None
+    ) -> dict[str, Any]:
+        """``GET /v1/find/{type}``: ask a node type (its path, ``Customer/Card``) by the value of the
+        fields ``by``; the server chooses the index (no synchronous index of the type that starts
+        with those fields: 422 ``no-index``, never a scan). The answer of a lookup, whose ``index``
+        names the index used; ``params`` are those of a lookup (``limit``, ``after``, ``from``,
+        ``to``, ``prefix``, ``count``)."""
+        if not by or len(by) != len(key):
+            raise ValueError("find: one value in key for each field in by")
+        # Each key part is percent-encoded to join them (a comma inside one), and the whole value is
+        # percent-encoded again as a query value, as the native protocol sends the first form.
+        q = {
+            **(params or {}),
+            "by": ",".join(by),
+            "key": ",".join(urllib.parse.quote(str(k), safe="") for k in key),
+        }
+        path = "/".join(urllib.parse.quote(s, safe="") for s in type.split("/"))
+        query = "&".join(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in q.items())
+        return self.request("GET", f"/v1/find/{path}?{query}")
+
     def _next(self, primary: str | None) -> None:
         if primary and primary.rstrip("/") in self.bases:
             self.cur = self.bases.index(primary.rstrip("/"))
@@ -1045,8 +1193,13 @@ class OliviaDbClient:
         known_at: int | str | None = None,
         min_ts: int | str | None = None,
         already: list[str] | None = None,
+        thread_only: bool | None = None,
     ) -> dict[str, Any]:
-        """Context for a query within a token budget: {"text", "pack", "items", "tokens", ...}."""
+        """Context for a query within a token budget: {"text", "pack", "items", "tokens", ...}.
+
+        ``thread`` favours that thread's recent episodes; with ``thread_only=True`` only its
+        episodes enter the pack (facts and digests carry no thread and are left out). A server
+        older than 0.6.0 ignores ``thread_only``."""
         return self._post(
             "/v1/memory/recall",
             {
@@ -1057,6 +1210,7 @@ class OliviaDbClient:
                 "known_at": known_at,
                 "min_ts": min_ts,
                 "already": already,
+                "thread_only": thread_only,
             },
         )
 
@@ -1145,8 +1299,13 @@ class OliviaDbClient:
         index: Any = None,
         vector: list[float] | None = None,
         visibility: str | None = None,
+        expected_revision: int | str | None = None,
     ) -> dict[str, Any]:
-        """Write a document; returns {"version"}. expected_version=0: only if absent."""
+        """Write a document; returns {"revision", "version"} (the document's counter, under its new
+        name and the deprecated one). ``expected_revision=0``: only if absent. ``expected_version`` is
+        the deprecated name of ``expected_revision``; giving both is an error."""
+        if expected_revision is not None and expected_version is not None:
+            raise ValueError("give expected_revision or its deprecated alias expected_version, not both")
         return self._post(
             "/v1/state/put",
             {
@@ -1154,7 +1313,7 @@ class OliviaDbClient:
                 "key": key,
                 "value": value,
                 "ttl_ms": ttl_ms,
-                "expected_version": expected_version,
+                "expected_revision": expected_revision if expected_revision is not None else expected_version,
                 "index": index,
                 "vector": vector,
                 "visibility": visibility,
@@ -1194,6 +1353,13 @@ class OliviaDbClient:
     def state_delete(self, namespace: list[str], key: str | None = None, prefix: bool = False) -> int:
         r = self._post("/v1/state/delete", {"namespace": list(namespace), "key": key, "prefix": prefix or None})
         return int(r["deleted"])
+
+    def state_clear(self, namespace: list[str]) -> int:
+        """Delete every document of this namespace and of no other: ``state_delete(..., prefix=True)``
+        also deletes the namespaces below it (a store whose root is nested in this one). One request per
+        document; returns how many were deleted."""
+        keys = [i["key"] for i in self.iter_state_list(namespace)]
+        return sum(self.state_delete(namespace, k) for k in keys)
 
     def state_list(
         self, namespace: list[str], after: str | None = None, limit: int = 100, reverse: bool = False
@@ -1277,10 +1443,17 @@ class OliviaDbClient:
         offset: int = 0,
         semantic: bool | None = None,
         after: str | None = None,
+        min_score: float | None = None,
+        only_matches: bool | None = None,
     ) -> list[dict[str, Any]]:
-        """semantic=True ranks a text query by the server embedder's cosine only. One page;
-        all hits: :meth:`iter_state_search`."""
-        r = self.state_search_page(namespace_prefix, query, vector, filter, limit, offset, semantic, after)
+        """semantic=True ranks a text query by the server embedder's cosine only. ``only_matches``
+        leaves out documents that do not match the query (a text query: share no word with it;
+        ``semantic`` or a vector: a cosine that is not positive); ``min_score`` leaves out
+        documents scoring below it (scale: about 0.01 to 0.05 for a text query, the cosine with
+        ``semantic`` or a vector). One page; all hits: :meth:`iter_state_search`."""
+        r = self.state_search_page(
+            namespace_prefix, query, vector, filter, limit, offset, semantic, after, min_score, only_matches
+        )
         return cast("list[dict[str, Any]]", r["items"])
 
     def state_search_page(
@@ -1293,6 +1466,8 @@ class OliviaDbClient:
         offset: int = 0,
         semantic: bool | None = None,
         after: str | None = None,
+        min_score: float | None = None,
+        only_matches: bool | None = None,
     ) -> dict[str, Any]:
         """``{"items": [...], "next": cursor | None}``."""
         return self._post(
@@ -1306,6 +1481,8 @@ class OliviaDbClient:
                 "offset": offset or None,
                 "semantic": semantic,
                 "after": after,
+                "min_score": min_score,
+                "only_matches": only_matches,
             },
         )
 
@@ -1317,10 +1494,14 @@ class OliviaDbClient:
         filter: dict[str, Any] | None = None,
         semantic: bool | None = None,
         page: int = 1000,
+        min_score: float | None = None,
+        only_matches: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Every hit of a search, in its order, following the server's cursors."""
         yield from _follow(
-            lambda after: self.state_search_page(namespace_prefix, query, vector, filter, page, 0, semantic, after),
+            lambda after: self.state_search_page(
+                namespace_prefix, query, vector, filter, page, 0, semantic, after, min_score, only_matches
+            ),
             "items",
             page,
         )
@@ -1333,6 +1514,17 @@ class OliviaDbClient:
 
     def watch_read(self, watch_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/watches/{urllib.parse.quote(watch_id)}")[1]
+
+    def change_stream(self, paths: list[str], start: str = "now", wait: float = STARTED_WAIT) -> ChangeEvents:
+        """The change stream under ``paths`` as server-sent events (``GET /v1/changes``), opened now:
+        it returns when the server has fixed the stream's start (its ``started`` event), so a write
+        made after this returns is on the stream; ``start_position`` is that start. A server older
+        than 0.6 sends no such event and nothing until the first change: after ``wait`` seconds the
+        stream is returned with ``start_position`` ``None`` (``start_confirmed`` false) and a write made
+        right after may fall before the start."""
+        q = urllib.parse.urlencode([("path", p) for p in paths] + [("from", start)])
+        resp = self._request("GET", f"/v1/changes?{q}", headers={"Accept": "text/event-stream"}, stream=True)
+        return ChangeEvents(resp, wait)
 
     def events(self, watch_id: str, last_event_id: str | None = None) -> Generator[Event, None, None]:
         """Server-sent events of a watch, as they come (a blocking generator: ``close()`` it to

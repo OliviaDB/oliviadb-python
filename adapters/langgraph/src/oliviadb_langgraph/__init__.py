@@ -14,6 +14,7 @@ the langgraph-checkpoint-conformance 0.0.2 suite and this package's tests).
 """
 
 from .saver import ConcurrentRunError, OliviaDBSaver
+from .serde import JsonSerde
 from .store import OliviaDBStore
 
-__all__ = ["ConcurrentRunError", "OliviaDBSaver", "OliviaDBStore"]
+__all__ = ["ConcurrentRunError", "JsonSerde", "OliviaDBSaver", "OliviaDBStore"]

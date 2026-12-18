@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-google-adk"
-version = "0.5.5"
+version = "0.6.0"
 description = "Google Agent Development Kit session and memory services backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # google-adk needs 3.11
 # Built and tested against google-adk 2.15.1.
-dependencies = ["oliviadb>=0.5.5", "google-adk>=2.15,<3"]
+dependencies = ["oliviadb>=0.6.0", "google-adk>=2.15,<3"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

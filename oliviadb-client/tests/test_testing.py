@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from typing import ClassVar
 
 from oliviadb import ForbiddenError
-from oliviadb.testing import OliviaDbContainer, _der_to_p1363, load_ndjson, ndjson_operations
+from oliviadb.testing import OliviaDbContainer, OliviaDbServer, _der_to_p1363, load_ndjson, ndjson_operations
 
 IMAGE = os.environ.get("OLIVIADB_IMAGE", "")
 SCHEMA = Path(__file__).resolve().parents[2] / "tools" / "sdk.olv"
@@ -306,3 +307,62 @@ class Backfill(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SERVER_BIN = os.environ.get("OLIVIADB_SERVER_BIN", "")
+
+
+class ServerProcess(unittest.TestCase):
+    """OliviaDB/oliviadb#119: the process harness, no Docker."""
+
+    def test_bad_ranges_names_and_a_missing_binary_are_refused_before_anything_starts(self) -> None:
+        for kw in ({"port_range": (30, 20)}, {"port_range": (0, 10)}, {"name": "/bad name"}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                OliviaDbServer("bin", **kw)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(RuntimeError, "OLIVIADB_SERVER_BIN|binary="):
+            saved = os.environ.pop("OLIVIADB_SERVER_BIN", None)
+            try:
+                OliviaDbServer()
+            finally:
+                if saved is not None:
+                    os.environ["OLIVIADB_SERVER_BIN"] = saved
+        srv = OliviaDbServer("/nonexistent/oliviadb-server", name="olv-missing")
+        with self.assertRaises((OSError, subprocess.CalledProcessError)):
+            srv.start()
+        self.assertIsNone(srv._dir, "the directory of a failed start is removed")
+
+    def test_the_configuration_is_ephemeral_with_the_digest_of_the_key(self) -> None:
+        srv = OliviaDbServer("bin", schema=SCHEMA)
+        cfg = json.loads(srv._config())
+        self.assertEqual((cfg["dir"], cfg["ephemeral"]), (":memory:", True))
+        self.assertNotIn(srv.key, json.dumps(cfg))
+        self.assertEqual(cfg["api_keys"][0]["principal"], "tester")
+        self.assertEqual(json.loads(OliviaDbServer("bin", principal="p")._config())["api_keys"][0]["principal"], "p")
+
+    @unittest.skipUnless(SERVER_BIN, "OLIVIADB_SERVER_BIN not set")
+    def test_starts_in_the_given_range_answers_and_leaves_nothing_behind(self) -> None:
+        with OliviaDbServer(
+            name="olv-server-it", port_range=(21100, 21200), schema=SCHEMA, principal="sdk-agent"
+        ) as srv:
+            self.assertTrue(21100 <= srv.native_port < 21200)
+            directory = Path(srv.ca_file).parent
+            self.assertTrue(directory.name.startswith("olv-server-it-"))
+            with srv.http() as http:
+                self.assertEqual(http.request("GET", "/v1/aggregates/Shelf?limit=10", None)["nodes"], [])
+            with srv.connect() as native:
+                native.get("/Shelf", {})
+        self.assertFalse(directory.exists(), "the directory is removed at close")
+
+    @unittest.skipUnless(SERVER_BIN, "OLIVIADB_SERVER_BIN not set")
+    def test_connect_async_is_the_asyncio_native_client(self) -> None:
+        import asyncio
+
+        async def go() -> None:
+            with OliviaDbServer(port_range=(21200, 21300), schema=SCHEMA, principal="sdk-agent") as srv:
+                client = await srv.connect_async()
+                try:
+                    await client.get("/Shelf", {})
+                finally:
+                    await client.aclose()
+
+        asyncio.run(go())

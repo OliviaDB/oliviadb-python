@@ -8,26 +8,64 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 
-from google.adk.events._rewind_events import _apply_rewinds
 from google.adk.events.event import Event
-from google.adk.memory import _utils
 from google.adk.memory.base_memory_service import BaseMemoryService, SearchMemoryResponse
 from google.adk.memory.memory_entry import MemoryEntry
 from google.adk.sessions.session import Session
 from google.genai import types
 from oliviadb import OliviaDbClient
 
+from ._ids import _component
+
 MAX_RESULTS = 10
 
 
+def _live_events(events: list[Event]) -> list[Event]:
+    """The events that survive rewinds: walking backwards, an event whose actions carry
+    `rewind_before_invocation_id` X is dropped together with everything from it back to the first
+    event of invocation X (what ADK's private `_apply_rewinds` does, written here from ADK's
+    documented `EventActions.rewind_before_invocation_id`)."""
+    first: dict[str, int] = {}
+    for i, e in enumerate(events):
+        if e.invocation_id and e.invocation_id not in first:
+            first[e.invocation_id] = i
+    kept: list[Event] = []
+    i = len(events) - 1
+    while i >= 0:
+        e = events[i]
+        target = e.actions.rewind_before_invocation_id if e.actions else None
+        if target:
+            at = first.get(target)
+            if at is not None and at < i:
+                i = at
+        else:
+            kept.append(e)
+        i -= 1
+    kept.reverse()
+    return kept
+
+
 class OliviaDBMemoryService(BaseMemoryService):
-    def __init__(self, client: OliviaDbClient, *, root: Sequence[str] = ("google-adk",)):
+    def __init__(
+        self,
+        client: OliviaDbClient,
+        *,
+        root: Sequence[str] = ("google-adk",),
+        only_matches: bool = True,
+        min_score: float | None = None,
+    ):
+        """``only_matches`` (default) returns only memories that share a word with the query, as
+        ADK's in-memory service does; False ranks every memory of the user. ``min_score`` also
+        drops memories scoring below it (reciprocal rank fusion scores, about 0.01 to 0.05)."""
         self.c = client
         self.root = list(root)
+        self.only_matches = only_matches
+        self.min_score = min_score
 
     def _p(self, app: str, *rest: str) -> list[str]:
-        return [*self.root, app, *rest]
+        return [*self.root, *(_component(c) for c in (app, *rest))]
 
     def _deleted(self, app: str, user: str) -> set[str]:
         return {i["key"] for i in self.c.iter_state_list(self._p(app, "memory-deleted", user))}
@@ -67,11 +105,11 @@ class OliviaDBMemoryService(BaseMemoryService):
             self.c.state_delete(self._p(app, "memory", user, where), prefix=True)
         for e in events:
             if e.content and e.content.parts and e.id not in deleted:
-                self._put(app, user, where, e.id, e.content, e.author, _utils.format_timestamp(e.timestamp))
+                self._put(app, user, where, e.id, e.content, e.author, datetime.fromtimestamp(e.timestamp).isoformat())
 
     async def add_session_to_memory(self, session: Session) -> None:
         await asyncio.to_thread(
-            self._add_events, session.app_name, session.user_id, session.id, list(_apply_rewinds(session.events)), True
+            self._add_events, session.app_name, session.user_id, session.id, _live_events(session.events), True
         )
 
     async def add_events_to_memory(
@@ -112,7 +150,13 @@ class OliviaDBMemoryService(BaseMemoryService):
 
     async def search_memory(self, *, app_name: str, user_id: str, query: str) -> SearchMemoryResponse:
         def go():
-            hits = self.c.state_search(self._p(app_name, "memory", user_id), query=query, limit=MAX_RESULTS)
+            hits = self.c.state_search(
+                self._p(app_name, "memory", user_id),
+                query=query,
+                limit=MAX_RESULTS,
+                only_matches=self.only_matches,
+                min_score=self.min_score,
+            )
             return SearchMemoryResponse(
                 memories=[
                     MemoryEntry(

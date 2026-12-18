@@ -110,6 +110,47 @@ class Backend(unittest.TestCase):
         self.s.save([short])
         self.assertEqual(self.s.count(), 1)
 
+    def test_a_record_read_back_keeps_its_embedding(self):
+        # OliviaDB/oliviadb#385: CrewAI's Memory.update() writes back a record it read; with no
+        # embedding the server dropped the vector and similarity search found nothing.
+        from crew_memory import embed
+
+        r = self.rec(1, "Acme prefers invoices in EUR", "/c")
+        self.s.save([r])
+        back = self.s.get_record("r1")
+        self.assertEqual(back.embedding, r.embedding)
+        back.importance = 0.9
+        self.s.update(back)
+        q = embed(["Acme prefers invoices in EUR"])[0]
+        self.assertEqual([x.id for x, _ in self.s.search(q)], ["r1"])
+        self.assertEqual(self.s.search(q)[0][0].importance, 0.9)
+
+    def test_scores_are_on_crewais_scale(self):
+        # OliviaDB/oliviadb#396: crewai 1.15's LanceDBStorage returns 1 / (1 + squared L2
+        # distance): for unit vectors 1.0 (same), 1/3 (orthogonal), 0.2 (opposite).
+        from crewai.memory.types import MemoryRecord
+
+        self.s.save(
+            [
+                MemoryRecord(id="same", content="same", embedding=[1.0, 0.0, 0.0]),
+                MemoryRecord(id="orth", content="orth", embedding=[0.0, 1.0, 0.0]),
+            ]
+        )
+        got = {r.id: round(s, 3) for r, s in self.s.search([1.0, 0.0, 0.0])}
+        self.assertEqual(got, {"same": 1.0, "orth": 0.333})
+
+    def test_a_reset_by_another_object_is_followed(self):
+        # OliviaDB/oliviadb#396: the cached vector length must not outlive another object's reset.
+        from crewai.memory.types import MemoryRecord
+        from oliviadb_crewai import OliviaDBStorage
+
+        b = OliviaDBStorage(client(), root=self.s.root)
+        self.s.save([MemoryRecord(content="x", embedding=[1.0] * 4)])
+        b.search([1.0] * 4)
+        self.s.reset()
+        self.s.save([MemoryRecord(content="y", embedding=[1.0] * 3)])
+        b.search([1.0] * 3)  # no ValueError
+
     def test_more_than_a_page_of_scopes_and_records(self):
         # More scopes and records than a page of the server holds (1000, spec server-limits.md 9).
         from crew_memory import embed

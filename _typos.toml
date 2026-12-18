@@ -7,3 +7,5 @@ NIN = "NIN"
 # Deliberate misspelling: the silent-data test sends a misspelled column name
 # and expects the client to reject it.
 balanse = "balanse"
+# LangChain's async method names (aadd_texts, aadd_messages).
+aadd = "aadd"

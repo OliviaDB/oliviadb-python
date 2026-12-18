@@ -4,8 +4,17 @@
 [LangGraph](https://www.langchain.com/langgraph) persistence in [OliviaDB](https://olivia-db.com/):
 a checkpointer (`OliviaDBSaver`: thread state, channel blobs, pending writes) and a store
 (`OliviaDBStore`: long-term memories with TTL, filters and ranked search). Tested with
-langgraph 1.2.24 and langgraph-checkpoint 4.3.2 (all five base capabilities of
-langgraph-checkpoint-conformance).
+langgraph 1.3.4 and langgraph-checkpoint 4.4.1 (all ten capabilities of
+langgraph-checkpoint-conformance 0.0.3, including delete_for_runs, copy_thread, prune, transcripts and
+delta-channel history). The asynchronous methods run on an httpx client, no thread per call.
+
+## Behaviour worth knowing
+
+* `saver.list(None, limit=n)` (no thread) returns the n newest checkpoints over all threads, ordered by
+  checkpoint id (newest first) as `PostgresSaver` does; with a `thread_id` it lists that thread.
+* A TTL is in minutes and positive. `OliviaDBStore(client, ttl={"default_ttl": 60})` (or
+  `store.ttl_config = {...}`) is the TTL of a `put` that gives none; `put(..., ttl=None)` keeps the
+  item for ever. Only `default_ttl` is read from the configuration for the TTL of a put.
 
 ## Install
 
@@ -61,3 +70,15 @@ is off by default.
 * Repository: <https://github.com/OliviaDB/oliviadb-python> (`adapters/langgraph`)
 
 Licence: Apache-2.0.
+
+## Sharing threads with LangGraph.js
+
+`@olivia-db/langgraph` reads and writes the same documents. The default serde of LangGraph for Python writes
+MessagePack, which LangGraph.js does not read; give the checkpointer `serde=JsonSerde()` (writes the type `json`,
+plain data only) for threads that both languages use:
+
+```python
+from oliviadb_langgraph import JsonSerde, OliviaDBSaver
+
+saver = OliviaDBSaver(client, serde=JsonSerde())
+```

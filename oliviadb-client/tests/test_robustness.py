@@ -149,6 +149,19 @@ class HttpTest(unittest.TestCase):
             client(n.url).request("POST", "/v1/txn", {})
         self.assertEqual((c.exception.limit, c.exception.index), (None, None))
 
+    def test_a_refusal_says_which_operation_it_came_from_and_why(self):
+        # op_index and reason: spec native-protocol.md 4.11.
+        n = Node(lambda _n, _r: (409, problem(409, "conflict", op_index=2, reason="unique-index")))
+        self.addCleanup(n.close)
+        with self.assertRaises(ConflictError) as c:
+            client(n.url).request("POST", "/v1/txn", {})
+        self.assertEqual((c.exception.op_index, c.exception.reason), (2, "unique-index"))
+        m = Node(lambda _n, _r: (409, problem(409, "conflict", op_index=-1, reason=7)))
+        self.addCleanup(m.close)
+        with self.assertRaises(ConflictError) as c:
+            client(m.url).request("POST", "/v1/txn", {})
+        self.assertEqual((c.exception.op_index, c.exception.reason), (None, None))
+
     def test_a_write_that_was_sent_and_got_no_answer_is_outcome_unknown_and_never_goes_to_the_next_node(self):
         a = Node(lambda _n, _r: None)
         b = Node(lambda _n, _r: (200, {"results": [], "version": 1}))

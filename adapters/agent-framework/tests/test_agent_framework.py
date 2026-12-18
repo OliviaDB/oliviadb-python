@@ -56,6 +56,23 @@ class Providers(unittest.TestCase):
         self.assertTrue(r2.startswith("3 messages"), r2)  # the earlier exchange came from OliviaDB
         self.assertIn("LX-200", r2)  # and long-term memory recalled it into the instructions
 
+    def test_a_replayed_transcript_is_not_stored_again(self):
+        # OliviaDB/oliviadb#387: a chat UI sends the whole conversation each turn; agent-framework's
+        # own providers store only the messages after the overlap (filter_new_messages).
+        from agent_framework import Message
+        from oliviadb_agent_framework import OliviaDBHistoryProvider
+
+        p = OliviaDBHistoryProvider(client(), root=("maf-replay", uuid.uuid4().hex))
+        turn1 = [Message("user", ["My printer is LX-200."]), Message("assistant", ["1 messages"])]
+        turn2 = [*turn1, Message("user", ["It shows E42."]), Message("assistant", ["3 messages"])]
+
+        async def go():
+            await p.save_messages("s", turn1)
+            await p.save_messages("s", turn2)  # the replay: only the last two are new
+            return [m.text for m in await p.get_messages("s")]
+
+        self.assertEqual(asyncio.run(go()), [m.text for m in turn2])
+
     def test_history_of_more_than_a_page(self):
         # More messages than a page of the server holds (1000, spec server-limits.md 9).
         from agent_framework import Message

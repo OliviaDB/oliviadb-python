@@ -4,7 +4,7 @@ command only (no dependency is added to the client).
 
     from oliviadb.testing import OliviaDbContainer
 
-    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.5", schema="ledger.olv") as db:
+    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.0", schema="ledger.olv") as db:
         db.add_key("teller")
         db.add_key("support", attrs={"branch": "B1"})
         http = db.http("teller")             # OliviaDbClient
@@ -21,12 +21,19 @@ Host ports and the Docker name: ``ports=(http, native)`` publishes the two ports
 ``port_range=(from, to)`` picks both at random from ``[from, to)`` (instead of 20000-29999), and
 ``name="ledger-it-1"`` is ``docker create --name``, for a CI that assigns ports or names.
 
-pytest: the package ships no plugin; a session fixture in your ``conftest.py`` is enough::
+No Docker: ``OliviaDbServer`` runs the ``oliviadb-server`` binary as a process in its ephemeral mode (below).
+
+pytest: ``oliviadb.pytest_plugin`` (registered with pytest when the package is installed) gives the
+session fixtures ``oliviadb_container`` (an ``OliviaDbContainer`` of the image in ``OLIVIADB_IMAGE``;
+the test is skipped without it) and ``oliviadb_server`` (an ``OliviaDbServer``, no Docker; skipped when
+the binary is missing). Override ``oliviadb_container_options`` or ``oliviadb_server_options`` (session
+fixtures returning a dict of constructor arguments) to give a schema, keys, ``name`` or ``port_range``::
 
     @pytest.fixture(scope="session")
-    def oliviadb_container():
-        with OliviaDbContainer(os.environ["OLIVIADB_IMAGE"], schema="ledger.olv", keys={"teller": {}}) as db:
-            yield db
+    def oliviadb_container_options():
+        return {"schema": "ledger.olv", "keys": {"teller": {}}}
+
+The async clients: ``await db.connect_async(...)`` is the asyncio native client of ``connect``.
 """
 
 from __future__ import annotations
@@ -52,6 +59,7 @@ from typing import Any
 
 from . import OliviaDbClient, OliviaDbError, _send_batch
 from .native import NativeClient
+from .native_async import AsyncNativeClient
 
 HTTP_PORT = 8443
 NATIVE_PORT = 7655
@@ -332,14 +340,20 @@ class OliviaDbContainer:
         """The arguments of ``docker create``."""
         return [
             "create",
-            "--entrypoint", "/usr/bin/tini",
+            "--entrypoint",
+            "/usr/bin/tini",
             "--no-healthcheck",
             *(["--name", self.name] if self.name is not None else []),
-            "-p", f"127.0.0.1:{self._http_port}:{HTTP_PORT}",
-            "-p", f"127.0.0.1:{self._native_port}:{NATIVE_PORT}",
+            "-p",
+            f"127.0.0.1:{self._http_port}:{HTTP_PORT}",
+            "-p",
+            f"127.0.0.1:{self._native_port}:{NATIVE_PORT}",
             self.image,
-            "--", "sh", "-c", _START,
-        ]  # fmt: skip
+            "--",
+            "sh",
+            "-c",
+            _START,
+        ]
 
     def start(self) -> OliviaDbContainer:
         if not self._keys:
@@ -455,6 +469,13 @@ class OliviaDbContainer:
             "localhost", self._native_port, "token", self.key(principal), ca_file=self.ca_file
         )
 
+    async def connect_async(self, principal: str) -> AsyncNativeClient:
+        """The asyncio native client of ``connect`` (await it inside the running loop; wrap it in
+        ``AsyncDb.native(...)`` for typed requests). ``await client.aclose()`` ends it."""
+        return await AsyncNativeClient.connect_tls(
+            "localhost", self._native_port, "token", self.key(principal), ca_file=self.ca_file
+        )
+
     def load_ndjson(self, principal: str, fixture: str | os.PathLike[str], *, batch_size: int = BATCH_SIZE) -> int:
         """Seeds an NDJSON fixture as ``principal`` (see ``load_ndjson``); returns the operations applied."""
         with self.http(principal) as http:
@@ -544,7 +565,211 @@ class TenantSession:
             "localhost", self.container.native_port, "bearer", self.token, ca_file=self.container.ca_file
         )
 
+    async def connect_async(self) -> AsyncNativeClient:
+        """The asyncio native client of ``connect``."""
+        return await AsyncNativeClient.connect_tls(
+            "localhost", self.container.native_port, "bearer", self.token, ca_file=self.container.ca_file
+        )
+
     def load_ndjson(self, fixture: str | os.PathLike[str], *, batch_size: int = BATCH_SIZE) -> int:
         """Seeds an NDJSON fixture into this tenant (see ``load_ndjson``)."""
         with self.http() as http:
             return load_ndjson(http, fixture, batch_size=batch_size)
+
+
+class OliviaDbServer:
+    """An ``oliviadb-server`` process in its ephemeral mode, for tests on a machine without Docker or where
+    the Docker daemon is the slow part (OliviaDB/oliviadb#119): the store is a temporary directory (nothing
+    is synced), the server is ready in a fraction of a second, and ``stop()`` (or leaving the ``with``
+    block) stops it and removes the directory. It has the connection side of ``OliviaDbContainer``
+    (``http()``, ``connect()``, ``ca_file``, ``http_url``, ``native_port``, ``key``) for one tenant
+    (``test``) and one principal (``principal=``, default ``tester``; for a typed schema, the service name its
+    profile is written for). The binary is the ``binary=`` file or the environment variable
+    ``OLIVIADB_SERVER_BIN``; ``openssl`` on the path makes the test certificate::
+
+        with OliviaDbServer(name="ledger-it-1", port_range=(21100, 21200), schema="bank.olv") as srv:
+            http = srv.http()
+    """
+
+    def __init__(
+        self,
+        binary: str | os.PathLike[str] | None = None,
+        *,
+        schema: str | os.PathLike[str] | None = None,
+        name: str = "oliviadb-test",
+        port_range: tuple[int, int] = (20000, 30000),
+        principal: str = "tester",
+        profiles: Sequence[str] = ("read", "memory"),
+    ) -> None:
+        low, high = port_range
+        if not 1 <= low < high <= 65536:
+            raise ValueError(f"port_range {port_range}: need 1 <= from < to <= 65536")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+            raise ValueError(f"name {name!r}: letters, digits, '_', '.' and '-' only")
+        bin_ = binary if binary is not None else os.environ.get("OLIVIADB_SERVER_BIN", "")
+        if not str(bin_):
+            raise RuntimeError("OliviaDbServer: give the oliviadb-server file with binary= or OLIVIADB_SERVER_BIN")
+        self._binary = str(bin_)
+        self._schema = schema
+        self._name = name
+        self._range = port_range
+        self._principal = principal
+        self._profiles = list(profiles)
+        self._dir: str | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._http_port = 0
+        self._native_port = 0
+        self._key = "olv-test-" + secrets.token_hex(18)
+
+    def _config(self) -> bytes:
+        cfg: dict[str, Any] = {
+            "listen": f"127.0.0.1:{self._http_port}",
+            "dir": ":memory:",
+            "ephemeral": True,
+            "native_listen": f"127.0.0.1:{self._native_port}",
+            "tls": {"cert": "server.pem", "key": "server.key"},
+        }
+        if self._schema is not None:
+            cfg["schema"] = "schema.olv"
+        cfg["api_keys"] = [
+            {
+                "sha256": hashlib.sha256(self._key.encode()).hexdigest(),
+                "tenant": "test",
+                "principal": self._principal,
+                "profiles": self._profiles,
+                "attrs": {},
+            }
+        ]
+        return json.dumps(cfg).encode()
+
+    def start(self) -> OliviaDbServer:
+        if self._proc is not None:
+            return self
+        try:
+            self._dir = tempfile.mkdtemp(prefix=self._name + "-")
+            self._http_port = _free_port(*self._range)
+            self._native_port = _free_port(*self._range, other=self._http_port)
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
+                    "-nodes",
+                    "-days",
+                    "2",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                    "-addext",
+                    "basicConstraints=critical,CA:FALSE",
+                    "-keyout",
+                    "server.key",
+                    "-out",
+                    "server.pem",
+                ],
+                cwd=self._dir,
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+            if self._schema is not None:
+                shutil.copyfile(self._schema, Path(self._dir, "schema.olv"))
+            Path(self._dir, "config.json").write_bytes(self._config())
+            with open(Path(self._dir, "server.log"), "wb") as log:
+                self._proc = subprocess.Popen(
+                    [self._binary, "--config", "config.json"], cwd=self._dir, stdout=log, stderr=subprocess.STDOUT
+                )
+            self._wait()
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def _log(self) -> str:
+        try:
+            return Path(self._dir or "", "server.log").read_text(errors="replace")
+        except OSError:
+            return "(no log)"
+
+    @staticmethod
+    def _open(port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return True
+        except OSError:
+            return False
+
+    def _wait(self) -> None:
+        assert self._proc is not None
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"OliviaDbServer: the server ended with {self._proc.returncode}:\n{self._log()}")
+            if self._open(self._http_port) and self._open(self._native_port):
+                if "EPHEMERAL mode" not in self._log():
+                    raise RuntimeError(
+                        "OliviaDbServer: the server did not start in its ephemeral mode "
+                        f"(it needs OliviaDB 0.5.0 or newer):\n{self._log()}"
+                    )
+                return
+            time.sleep(0.02)
+        raise RuntimeError(f"OliviaDbServer: not listening after 20 s:\n{self._log()}")
+
+    def stop(self) -> None:
+        """Stops the server and removes its directory; safe to call twice."""
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(5)
+        if self._dir is not None:
+            shutil.rmtree(self._dir, ignore_errors=True)
+            self._dir = None
+
+    def __enter__(self) -> OliviaDbServer:
+        return self.start()
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        self.stop()
+
+    @property
+    def key(self) -> str:
+        """The API key of the principal."""
+        return self._key
+
+    @property
+    def ca_file(self) -> str:
+        """The server's certificate (PEM), the trust anchor of ``http()`` and ``connect()``."""
+        if self._dir is None:
+            raise RuntimeError("the server is not started")
+        return str(Path(self._dir, "server.pem"))
+
+    @property
+    def http_url(self) -> str:
+        return f"https://localhost:{self._http_port}"
+
+    @property
+    def native_port(self) -> int:
+        return self._native_port
+
+    def http(self, **options: Any) -> OliviaDbClient:
+        return OliviaDbClient(self.http_url, api_key=self._key, ca_file=self.ca_file, **options)
+
+    def connect(self) -> NativeClient:
+        return NativeClient.connect_tls("localhost", self._native_port, "token", self._key, ca_file=self.ca_file)
+
+    async def connect_async(self) -> AsyncNativeClient:
+        """The asyncio native client of ``connect`` (await it inside the running loop)."""
+        return await AsyncNativeClient.connect_tls(
+            "localhost", self._native_port, "token", self._key, ca_file=self.ca_file
+        )

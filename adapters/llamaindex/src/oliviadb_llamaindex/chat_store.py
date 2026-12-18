@@ -16,6 +16,16 @@ from oliviadb import OliviaDbClient
 from pydantic import PrivateAttr
 
 
+def _component(s: str) -> str:
+    """A key as a namespace component. The server refuses an empty component, and SQLAlchemyChatStore
+    accepts an empty key: "" is stored as "~", and a key that begins with "~" gets one more "~" in front."""
+    return "~" if s == "" else "~" + s if s.startswith("~") else s
+
+
+def _uncomponent(c: str) -> str:
+    return "" if c == "~" else c[1:] if c.startswith("~~") else c
+
+
 class OliviaDBChatStore(AsyncDBChatStore):
     _c: Any = PrivateAttr()
     _root: list = PrivateAttr()
@@ -30,7 +40,7 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return "OliviaDBChatStore"
 
     def _ns(self, key: str) -> list[str]:
-        return [*self._root, key]
+        return [*self._root, _component(key)]
 
     def _all(self, key: str) -> list[dict]:
         return list(self._c.iter_state_list(self._ns(key)))
@@ -74,7 +84,7 @@ class OliviaDBChatStore(AsyncDBChatStore):
         self, key: str, messages: list[ChatMessage], status: MessageStatus = MessageStatus.ACTIVE
     ) -> None:
         def go():
-            self._c.state_delete(self._ns(key), None, True)
+            self._c.state_clear(self._ns(key))
             self._add(key, messages, status)
 
         await asyncio.to_thread(go)
@@ -92,7 +102,7 @@ class OliviaDBChatStore(AsyncDBChatStore):
     async def delete_messages(self, key: str, status: MessageStatus | None = None) -> None:
         def go():
             if status is None:
-                self._c.state_delete(self._ns(key), None, True)
+                self._c.state_clear(self._ns(key))
                 return
             for i in self._sel(key, status):
                 self._c.state_delete(self._ns(key), i["key"])
@@ -123,4 +133,10 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return await asyncio.to_thread(go)
 
     async def get_keys(self) -> list[str]:
-        return await asyncio.to_thread(lambda: [n[-1] for n in self._c.iter_state_namespaces(prefix=self._root)])
+        return await asyncio.to_thread(
+            lambda: [
+                _uncomponent(n[-1])
+                for n in self._c.iter_state_namespaces(prefix=self._root)
+                if len(n) == len(self._root) + 1
+            ]
+        )

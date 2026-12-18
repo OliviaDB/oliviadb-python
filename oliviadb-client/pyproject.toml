@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb"
-version = "0.5.5"
+version = "0.6.0"
 description = "Client for OliviaDB's network API: agent memory and layer-1 reads"
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,6 +21,9 @@ Issues = "https://github.com/OliviaDB/oliviadb/issues"
 
 [project.scripts]
 oliviadb-schema = "oliviadb.schema:main"
+
+[project.entry-points.pytest11]
+oliviadb = "oliviadb.pytest_plugin"
 
 [tool.setuptools.packages.find]
 where = ["src"]

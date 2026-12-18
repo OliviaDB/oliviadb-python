@@ -76,6 +76,28 @@ class AsyncNative(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await within(c.txn({})), (200, {"ok": True}))
         srv.close()
 
+    async def test_find_is_route_0x15_with_by_and_key(self):
+        # OliviaDB/oliviadb#114: the FIND route, the type as the path, `by` and `key` as parameters.
+        async def h(r, w, seen):
+            while (f := await read_frame(r)) is not None:
+                if f[0] == REQUEST:
+                    seen.put_nowait(f)
+                    w.write(frame(JSON, f[1], answer({"index": "i", "results": []})))
+                    await w.drain()
+
+        srv, port, seen = await serve(h)
+        async with await AsyncNativeClient.connect_tcp("127.0.0.1", port, "token", "k") as c:
+            self.assertEqual(
+                await within(c.find("Shelf/Book", ["isbn"], ["a,b"], {"limit": "5"})),
+                (200, {"index": "i", "results": []}),
+            )
+            with self.assertRaises(ValueError):
+                await c.find("Shelf", ["a", "b"], ["1"])
+            body = (await within(seen.get()))[2]
+            self.assertEqual(body[:2], bytes([0x15, len("Shelf/Book")]))
+            self.assertIn(b"a%2Cb", body)
+        srv.close()
+
     async def test_requests_are_answered_in_any_order_on_one_connection(self):
         async def h(r, w, seen):
             a = await read_frame(r)

@@ -38,32 +38,49 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
-from typing import Any, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast, overload
 
 from . import OliviaDbError, _Batch, dsl
 from .dsl import (
+    AsOf,
     Batch,
     Change,
     Db,
     DecodeError,
     Deletable,
+    Field,
+    Filterable,
     Gettable,
+    Group,
+    H,
+    Included,
     Insertable,
     InsertedMany,
     ItemOutcome,
+    Listable,
+    LookupHit,
     M,
+    Many,
     N,
     Node,
     P,
     Page,
     Path,
     Puttable,
+    R,
+    Ref,
+    Scored,
     Searchable,
+    SumField,
+    T,
+    Treeable,
     Txn,
+    Unique,
     Updatable,
+    W,
     Written,
     _AConn,
     _insert_op,
@@ -71,9 +88,46 @@ from .dsl import (
 )
 from .native_async import AsyncNativeClient, CallToken, ReconnectingAsyncNativeClient, SyncBridge
 
-__all__ = ["AsyncDb"]
+__all__ = ["AsyncDb", "AsyncWatchStream"]
 
 _T = TypeVar("_T")
+_List = list  # ``list`` is a method of AsyncDb inside the class body
+
+
+class AsyncWatchStream(Generic[_T]):
+    """A change stream opened by :meth:`AsyncDb.watch_started`: ``async for change in stream``;
+    ``start_position`` is where the server fixed the start (``None``: it did not say)."""
+
+    def __init__(self, inner: Any, sync: Any, types: Any, layouts: Any) -> None:
+        self._inner = inner
+        self._sync = sync
+        self._types = types
+        self._layouts = layouts
+        self.start_position: str | None = (inner if inner is not None else sync).start_position
+
+    @property
+    def start_confirmed(self) -> bool:
+        return self.start_position is not None
+
+    def __aiter__(self) -> AsyncWatchStream[_T]:
+        return self
+
+    async def __anext__(self) -> Change[Any]:
+        if self._sync is not None:
+            c = await asyncio.to_thread(next, self._sync, _END)
+            if c is _END:
+                raise StopAsyncIteration
+            return cast("Change[Any]", c)
+        return change_of((await self._inner.__anext__()).to_json(), self._types, self._layouts)
+
+    async def aclose(self) -> None:
+        if self._sync is not None:
+            with suppress(ValueError):
+                await asyncio.to_thread(self._sync.close)
+        else:
+            await self._inner.aclose()
+
+
 _END: Any = object()
 
 
@@ -126,52 +180,209 @@ class AsyncDb:
             return await self.db._adrive(self.db._g(name, *a, **k), self._aconn)
         return await self._run(getattr(self.db, name), *a, **k)
 
-    # reads
+    # reads: the signatures and overloads of ``Db`` (OliviaDB/oliviadb#262), so a type checker
+    # sees the same result types on both sides.
+    @overload
+    async def get(
+        self, p: Treeable[M], *, tree: Literal[True], each: int | None = None, as_of: AsOf | None = None
+    ) -> M: ...
+    @overload
+    async def get(self, p: Gettable[M], *, tree: Literal[False] = False, as_of: AsOf | None = None) -> M: ...
     async def get(self, p: Gettable[M], **kw: Any) -> M:
         return cast(M, await self._call("get", p, **kw))
 
+    @overload
+    async def get_versioned(
+        self, p: Treeable[M], *, tree: Literal[True], each: int | None = None, as_of: AsOf | None = None
+    ) -> tuple[M, int]: ...
+    @overload
+    async def get_versioned(
+        self, p: Gettable[M], *, tree: Literal[False] = False, as_of: AsOf | None = None
+    ) -> tuple[M, int]: ...
     async def get_versioned(self, p: Gettable[M], **kw: Any) -> tuple[M, int]:
         return cast("tuple[M, int]", await self._call("get_versioned", p, **kw))
 
-    async def get_many(self, paths: Iterable[Gettable[M]], **kw: Any) -> Batch[M]:
-        return cast("Batch[M]", await self._call("get_many", list(paths), **kw))
+    async def get_many(
+        self, paths: Iterable[Gettable[M]], *, tree: bool = False, each: int | None = None, as_of: AsOf | None = None
+    ) -> Batch[M]:
+        return cast("Batch[M]", await self._call("get_many", list(paths), tree=tree, each=each, as_of=as_of))
 
     async def get_cuts(self, p: Any, **kw: Any) -> Any:
         return await self._call("get_cuts", p, **kw)
 
-    async def list(self, c: Any, **kw: Any) -> Page[Any]:
-        page = cast("Page[Any]", await self._call("list", c, **kw))
+    @overload
+    async def list(
+        self,
+        c: Filterable[M, Any, W],
+        *,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        where: W | None = None,
+        order: str | None = None,
+        from_: Any = None,
+    ) -> Page[M]: ...
+    @overload
+    async def list(
+        self,
+        c: Listable[M, Any],
+        *,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        where: None = None,
+        order: str | None = None,
+        from_: Any = None,
+    ) -> Page[M]: ...
+    async def list(self, c: Listable[M, Any], **kw: Any) -> Page[M]:
+        page = cast("Page[M]", await self._call("list", c, **kw))
         if self._aconn is not None and page._more is not None:
             # The page's own continuation is blocking code; this is not.
             page = replace(page, _more=_no_blocking_next)
         return page
 
-    async def list_include(self, c: Any, field: Callable[[Any], Any], of: Callable[[Any], Any], **kw: Any) -> Any:
-        return await self._call("list_include", c, field, of, **kw)
+    async def list_include(
+        self,
+        c: Listable[M, Any],
+        field: Callable[[M], Ref[T]],
+        of: Callable[[Ref[T]], Gettable[T]],
+        **kw: Any,
+    ) -> Included[M, T]:
+        return cast("Included[M, T]", await self._call("list_include", c, field, of, **kw))
 
-    async def lookup(self, k: Any) -> Any:
-        return await self._call("lookup", k)
+    @overload
+    async def lookup(self, k: Unique[R]) -> LookupHit[R] | None: ...
+    @overload
+    async def lookup(self, k: Many[R]) -> _List[LookupHit[R]]: ...
+    async def lookup(self, k: Unique[R] | Many[R]) -> LookupHit[R] | _List[LookupHit[R]] | None:
+        return cast("LookupHit[R] | _List[LookupHit[R]] | None", await self._call("lookup", k))
 
-    async def count(self, c: Any, **kw: Any) -> int:
+    @overload
+    async def count(
+        self,
+        c: Filterable[M, Any, W],
+        *,
+        where: W | None = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+    ) -> int: ...
+    @overload
+    async def count(
+        self,
+        c: Listable[M, Any],
+        *,
+        where: None = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+    ) -> int: ...
+    async def count(self, c: Listable[M, Any], **kw: Any) -> int:
         return cast(int, await self._call("count", c, **kw))
 
-    async def sum(self, c: Any, field: Any, **kw: Any) -> Any:
-        return await self._call("sum", c, field, **kw)
+    async def group_by(
+        self,
+        c: Listable[M, Any],
+        fields: Field[M, Any] | str | Sequence[Field[M, Any] | str],
+        *,
+        sum: SumField[M, Any] | None = None,
+        where: Any = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+    ) -> _List[Group]:
+        """``Db.group_by`` as a coroutine."""
+        return cast(
+            "_List[Group]",
+            await self._call(
+                "group_by", c, fields, sum=sum, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix
+            ),
+        )
 
-    async def min(self, c: Any, field: Any, **kw: Any) -> Any:
-        return await self._call("min", c, field, **kw)
+    async def sum(
+        self,
+        c: Listable[M, Any],
+        field: SumField[M, Any],
+        *,
+        where: Any = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+    ) -> Any:
+        return await self._call(
+            "sum", c, field, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix
+        )
 
-    async def max(self, c: Any, field: Any, **kw: Any) -> Any:
-        return await self._call("max", c, field, **kw)
+    async def min(
+        self,
+        c: Listable[M, Any],
+        field: Field[M, T],
+        *,
+        where: Any = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+    ) -> T | None:
+        return cast(
+            "T | None",
+            await self._call("min", c, field, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix),
+        )
 
-    async def lookup_page(self, k: Any, **kw: Any) -> Page[Any]:
-        return cast("Page[Any]", await self._call("lookup_page", k, **kw))
+    async def max(
+        self,
+        c: Listable[M, Any],
+        field: Field[M, T],
+        *,
+        where: Any = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        after: Any = None,
+        to: Any = None,
+        prefix: Any = None,
+    ) -> T | None:
+        return cast(
+            "T | None",
+            await self._call("max", c, field, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix),
+        )
 
-    async def lookup_count(self, k: Any, **kw: Any) -> int:
-        return cast(int, await self._call("lookup_count", k, **kw))
+    async def lookup_page(
+        self,
+        k: Many[R],
+        *,
+        from_: Any = None,
+        to: Any = None,
+        prefix: str | None = None,
+        after: Any = None,
+        limit: int | None = None,
+    ) -> Page[LookupHit[R]]:
+        return cast(
+            "Page[LookupHit[R]]",
+            await self._call("lookup_page", k, from_=from_, to=to, prefix=prefix, after=after, limit=limit),
+        )
 
-    async def search(self, s: Searchable[Any], text: str, **kw: Any) -> Any:
-        return await self._call("search", s, text, **kw)
+    async def lookup_count(
+        self, k: Many[R], *, from_: Any = None, to: Any = None, prefix: str | None = None, limit: int | None = None
+    ) -> int:
+        return cast(int, await self._call("lookup_count", k, from_=from_, to=to, prefix=prefix, limit=limit))
+
+    async def search(
+        self, s: Searchable[H], text: str, *, budget: int | None = None, limit: int | None = None
+    ) -> _List[Scored[H]]:
+        return cast("_List[Scored[H]]", await self._call("search", s, text, budget=budget, limit=limit))
 
     async def get_untyped(self, p: Path, **kw: Any) -> Node:
         return cast(Node, await self._call("get_untyped", p, **kw))
@@ -179,7 +390,7 @@ class AsyncDb:
     async def list_untyped(self, p: Path, **kw: Any) -> Page[Node]:
         return cast("Page[Node]", await self._call("list_untyped", p, **kw))
 
-    async def list_all(self, c: Any, **kw: Any) -> AsyncIterator[Any]:
+    async def list_all(self, c: Listable[M, Any], **kw: Any) -> AsyncIterator[M]:
         """``async for node in adb.list_all(path)``: every node of a listing as one snapshot (a page
         is one request; over a blocking client one hop to a thread)."""
         if self._aconn is not None:
@@ -218,6 +429,20 @@ class AsyncDb:
                 return
             for node in page.nodes:
                 yield node
+
+    async def watch_started(self, *paths: Any, from_: str = "now") -> AsyncWatchStream[Any]:
+        """``stream = await adb.watch_started(path)``: ``Db.watch_started`` as a coroutine. It returns
+        when the server has fixed the stream's start (a write made after it returns is on the stream);
+        ``stream.start_position`` is that position, ``None`` against a server older than 0.6 (OliviaDB/oliviadb#379).
+        ``async for change in stream``; ``await stream.aclose()`` ends it."""
+        if self._aconn is not None:
+            dsl._watchable(paths)
+            types = {k: m for p in paths for k, m in p.watch_types().items()}
+            inner = self._aconn.client.changes([p.path.text for p in paths], from_)
+            await inner.started()
+            return AsyncWatchStream(inner, None, types, self.db._layout_fields)
+        stream = await asyncio.to_thread(self.db.watch_started, *paths, from_=from_)
+        return AsyncWatchStream(None, stream, {}, None)
 
     async def watch_stream(self, *paths: Any, from_: str = "now") -> AsyncIterator[Change[Any]]:
         """``async for change in adb.watch_stream(path)``: the changes as they come over the native
@@ -307,7 +532,9 @@ class AsyncDb:
     async def delete(self, p: Deletable[M], **kw: Any) -> Written:
         return cast(Written, await self._call("delete", p, **kw))
 
-    async def run_txn(self, f: Callable[[Txn], Any], *, retries: int | None = None) -> Written:
+    async def run_txn(
+        self, f: Callable[[Txn], Any], *, retries: int | None = None, idempotency_key: str | None = None
+    ) -> Written:
         """``f``'s operations as one transaction, run again on a 412 (at most ``retries`` times,
         default ``dsl.TXN_RETRIES``, read at each call, like ``Db.run_txn``). ``f`` is an ``async
         def`` taking the transaction (it may ``await t.get_async(..)``), or a plain function, which
@@ -317,32 +544,39 @@ class AsyncDb:
         commit a transaction without operations (OliviaDB/oliviadb#347); pass the ``async def``
         itself."""
         if not inspect.iscoroutinefunction(f):
-            return await self._run(self.db.run_txn, f, retries=retries)
+            return await self._run(self.db.run_txn, f, retries=retries, idempotency_key=idempotency_key)
         n = dsl.TXN_RETRIES if retries is None else retries
         if n < 0:
             raise ValueError("retries must not be negative")
+        idempotency_key = dsl.check_idempotency_key(idempotency_key)
         last: OliviaDbError | None = None
+        failed_ops: _List[dsl.Json] | None = None
         for attempt in range(1, n + 2):
             t = Txn(self.db)
+            t.idempotency_key = idempotency_key
             t._async = self
             t.attempt = attempt
             try:
                 await f(t)
+                if last is not None and t.ops == failed_ops:
+                    raise last  # the refused request again cannot succeed (OliviaDB/oliviadb#262)
                 return cast(Written, await self._call("_commit", t))
             except OliviaDbError as e:
-                if e.status != 412 or e.problem.get("field") is not None:
+                if e is last or e.status != 412 or e.problem.get("field") is not None:
                     raise
                 last = e
+                failed_ops = t.ops
             finally:
                 t._seal()
         assert last is not None
         raise last
 
     @asynccontextmanager
-    async def txn(self) -> AsyncIterator[Txn]:
+    async def txn(self, *, idempotency_key: str | None = None) -> AsyncIterator[Txn]:
         """``async with adb.txn() as t``: operations collected in memory, committed (awaited) at the
-        end of the block, none when it raises."""
+        end of the block, none when it raises. ``idempotency_key``: as ``Db.txn``."""
         t = Txn(self.db)
+        t.idempotency_key = dsl.check_idempotency_key(idempotency_key)
         t._async = self
         try:
             yield t

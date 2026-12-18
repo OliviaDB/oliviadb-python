@@ -23,6 +23,9 @@ class OliviaDBMemoryBlock(BaseMemoryBlock[str]):
     client: Any = Field(exclude=True)
     thread: str = Field(default="llamaindex")
     budget: int = Field(default=400)
+    # True: recall only the episodes of `thread` (facts carry no thread and are left out). False: any
+    # thread of the key can be recalled.
+    thread_only: bool = Field(default=False)
 
     async def _aget(self, messages: list[ChatMessage] | None = None, **block_kwargs: Any) -> str:
         if not messages:
@@ -30,7 +33,10 @@ class OliviaDBMemoryBlock(BaseMemoryBlock[str]):
         query = next((m.content for m in reversed(messages) if m.content), "")
         if not query:
             return ""
-        r = await asyncio.to_thread(self.client.recall, query, self.budget, None)
+        if self.thread_only:
+            r = await asyncio.to_thread(self.client.recall, query, self.budget, self.thread, thread_only=True)
+        else:
+            r = await asyncio.to_thread(self.client.recall, query, self.budget, None)
         return r.get("text", "")
 
     async def _aput(self, messages: list[ChatMessage]) -> None:

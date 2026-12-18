@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-import time
+import threading
 import unittest
 from typing import Any
 
@@ -41,39 +41,42 @@ class AsyncDbTest(unittest.IsolatedAsyncioTestCase):
             [x async for x in AsyncDb(n).list_all(COLL)]
 
     async def test_a_slow_request_does_not_block_the_event_loop(self) -> None:
+        # Ordering, not time: the request waits (in its worker thread) until the event loop has
+        # run a task of its own. A blocked loop never sets the flag, and the wait times out.
         n = FakeNative()
+        loop_ran = threading.Event()
+        saw_loop_run: list[bool] = []
 
         def slow(path: str, params: Any) -> Rows:
-            time.sleep(0.3)
+            saw_loop_run.append(loop_ran.wait(timeout=30))
             return Rows({"nodes": [NODE], "version": 7})
 
         n.get = slow  # type: ignore[method-assign]
-        ticks = 0
 
-        async def ticker() -> None:
-            nonlocal ticks
-            while True:
-                await asyncio.sleep(0.02)
-                ticks += 1
+        async def other_task() -> None:
+            await asyncio.sleep(0)
+            loop_ran.set()
 
-        t = asyncio.create_task(ticker())
+        t = asyncio.create_task(other_task())
         page = await AsyncDb(n).list(COLL)
-        t.cancel()
+        await t
         self.assertEqual(len(page.nodes), 1)
-        self.assertGreater(ticks, 5, "the loop ran while the request waited")
+        self.assertEqual(saw_loop_run, [True], "the loop ran while the request waited")
 
     async def test_requests_run_at_the_same_time(self) -> None:
+        # Concurrency, not time: five requests meet at a barrier, which only opens when all five
+        # are inside the call at once.
         n = FakeNative()
+        barrier = threading.Barrier(5, timeout=30)
 
         def slow(path: str, params: Any) -> Rows:
-            time.sleep(0.2)
+            barrier.wait()
             return Rows({"nodes": [NODE], "version": 7})
 
         n.get = slow  # type: ignore[method-assign]
         adb = AsyncDb(n)
-        t0 = time.monotonic()
-        await asyncio.gather(*(adb.list(COLL) for _ in range(5)))
-        self.assertLess(time.monotonic() - t0, 0.7)
+        pages = await asyncio.gather(*(adb.list(COLL) for _ in range(5)))
+        self.assertEqual(len(pages), 5)
 
     async def test_an_async_transaction_commits_at_the_end_of_the_block_and_not_when_it_raises(self) -> None:
         n = FakeNative()
@@ -123,6 +126,7 @@ class AsyncDbTest(unittest.IsolatedAsyncioTestCase):
 
         async def f(t: Txn) -> None:
             seen.append(t.attempt)
+            t.ops.append({"op": "unchanged", "path": "/Note/a", "since": t.attempt})  # read afresh each run
 
         old = dsl.TXN_RETRIES
         dsl.TXN_RETRIES = 0
@@ -136,6 +140,30 @@ class AsyncDbTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen, [1, 2, 3])
         finally:
             dsl.TXN_RETRIES = old
+
+    async def test_a_version_the_caller_gave_is_not_sent_again(self) -> None:
+        """OliviaDB/oliviadb#262: a function that builds the refused request again (its
+        ``unchanged_since`` version is the caller's) does not send it again: one request, not four."""
+        from oliviadb import OliviaDbError
+
+        class Conflict(FakeNative):
+            def txn(self, body: Any) -> tuple[int, Any]:
+                self.txns.append(body)
+                raise OliviaDbError(412, {"title": "precondition failed"})
+
+        n = Conflict()
+        adb = AsyncDb(n)
+
+        async def f(t: Txn) -> None:
+            t.ops.append({"op": "unchanged", "path": "/Note/a", "since": 5})
+
+        with self.assertRaises(OliviaDbError):
+            await adb.run_txn(f)
+        self.assertEqual(len(n.txns), 1)
+        n.txns.clear()
+        with self.assertRaises(OliviaDbError):
+            await adb.run_txn(lambda t: t.ops.append({"op": "unchanged", "path": "/Note/a", "since": 5}))
+        self.assertEqual(len(n.txns), 1)
 
     async def test_a_blocking_read_on_the_event_loop_thread_is_refused_and_does_not_hang(self) -> None:
         # OliviaDB/oliviadb#347: SyncBridge waited for a task of the loop it was running on.

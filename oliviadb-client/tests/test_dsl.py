@@ -22,12 +22,15 @@ from oliviadb.dsl import (
     DecodeError,
     F,
     ModelType,
+    NodePath,
     Path,
+    Ref,
     SchemaMismatchError,
     Twin,
     adapt,
     c_date,
     c_dec,
+    c_ref_keyed,
     c_str,
     c_ts,
     change_of,
@@ -308,6 +311,26 @@ class CutTreeTest(unittest.TestCase):
 
         self.assertEqual(_list_params(got[0].next, None, None, 5, None), {"limit": "5"})
         self.assertEqual(_list_params(got[1].next, None, None, None, None), {"after": "b~02"})
+
+    def test_a_reference_is_built_from_a_typed_path_and_gives_its_key(self) -> None:
+        # OliviaDB/oliviadb#344 (spec/path-keys.md: key parts percent-encoded, joined by ",").
+        path = Path.root("Customer").key("S 1").child("Account").key("A/2")
+        ref: Ref[Account] = Ref.to(NodePath(path, ACCOUNT))
+        self.assertEqual(ref.text, "S%201/A%2F2")
+        self.assertEqual(ref, Ref("S%201/A%2F2"))
+        self.assertEqual(ref.key_parts, ("S 1", "A/2"))
+        self.assertEqual(to_json(ref), "S%201/A%2F2")
+        self.assertEqual(Ref("a%2Cb").key_parts, ("a,b",))
+        self.assertEqual(Ref("a,b").key_parts, ("a", "b"))
+        self.assertEqual(Ref("").key_parts, ())
+
+    def test_ref_key_is_the_typed_key_where_there_is_one(self) -> None:
+        path = NodePath(Path.root("Customer").key("S 1").child("Account").key("A1"), ACCOUNT)
+        self.assertIs(Ref.to(path).key(), path)
+        made = c_ref_keyed(lambda r: ("key", r.text))("S%201")
+        self.assertEqual(made.key(), ("key", "S%201"))
+        with self.assertRaisesRegex(ValueError, "no typed key"):
+            Ref("S%201").key()
 
 
 if __name__ == "__main__":

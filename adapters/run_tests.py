@@ -62,6 +62,9 @@ def python(name, venvs):
         pkgs = ["--no-deps", *pkgs]
     if run(inst + pkgs, env=INSTALL_ENV):
         return 1
+    # An adapter whose standard tests are pytest classes (langchain-tests) says so in its pyproject.
+    if "[tool.pytest.ini_options]" in meta:
+        return run([str(py), "-m", "pytest", "tests", "-v"], cwd=HERE / name)
     return run([str(py), "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=HERE / name)
 
 

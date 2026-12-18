@@ -20,7 +20,7 @@ fi
 "$VENVS/lint/bin/ruff" format --check .
 python3 tools/check_install_docs.py
 python3 -m unittest tools/test_free_port.py tools/test_adapter_docs.py tools/test_project_urls.py
-"$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py
+MYPYPATH=oliviadb-client/src "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py oliviadb-client/tests/typecheck_aio.py
 step "decoder fuzzing (Hypothesis)"
 (cd oliviadb-client && PYTHONPATH=src "$VENVS/lint/bin/python" -m unittest -v tests.test_fuzz)
 step "live server"

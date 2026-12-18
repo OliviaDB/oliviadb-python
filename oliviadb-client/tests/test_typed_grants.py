@@ -195,6 +195,25 @@ class TypedGrantsTest(unittest.TestCase):
             Db(n).run_txn(lambda t: None)
         self.assertEqual(len(calls), 1)
 
+    def test_a_version_the_caller_gave_is_not_sent_again(self) -> None:
+        """OliviaDB/oliviadb#262: the function builds the refused request again: one request, not four."""
+        n = FakeNative()
+        calls = []
+
+        def txn(body: Any) -> tuple[int, Any]:
+            calls.append(body)
+            return 412, {"type": "precondition-failed"}
+
+        n.txn = txn  # type: ignore[method-assign]
+        with self.assertRaises(OliviaDbError):
+            Db(n).run_txn(lambda t: t.ops.append({"op": "unchanged", "path": "/S/a", "since": 5}))
+        self.assertEqual(len(calls), 1)
+        # A version read afresh by each run is sent again, up to the retries.
+        calls.clear()
+        with self.assertRaises(OliviaDbError):
+            Db(n).run_txn(lambda t: t.ops.append({"op": "unchanged", "path": "/S/a", "since": t.attempt}), retries=2)
+        self.assertEqual(len(calls), 3)
+
 
 class ListAllTest(unittest.TestCase):
     """#104: every page, as one snapshot, ended after the last page."""

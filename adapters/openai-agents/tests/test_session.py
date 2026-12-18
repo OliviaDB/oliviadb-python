@@ -22,6 +22,61 @@ def session(sid=None, **kw):
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class SessionProtocol(unittest.TestCase):
+    def test_two_pops_at_once_return_two_items(self):
+        # OliviaDB/oliviadb#386: both callers got the newest item. SQLiteSession claims and
+        # deletes the tail in one statement, so two pops return two different items.
+        async def go():
+            for _ in range(10):
+                sid = uuid.uuid4().hex
+                await session(sid).add_items([{"role": "user", "content": "m1"}, {"role": "user", "content": "m2"}])
+                a, b = await asyncio.gather(session(sid).pop_item(), session(sid).pop_item())
+                self.assertEqual(sorted([a["content"], b["content"]]), ["m1", "m2"])
+                self.assertEqual(await session(sid).get_items(), [])
+
+        asyncio.run(go())
+
+    def test_a_refused_item_leaves_none_of_the_batch(self):
+        # Refs OliviaDB/oliviadb#397: SQLiteSession writes a batch in one transaction; a batch
+        # with one refused item (413) leaves nothing behind.
+        from oliviadb import OliviaDbError
+
+        s = session()
+
+        async def go():
+            with self.assertRaises(OliviaDbError):
+                await s.add_items([{"role": "user", "content": "m1"}, {"role": "user", "content": "x" * 2_000_000}])
+            self.assertEqual(await s.get_items(), [])
+            await s.add_items([{"role": "user", "content": "m1"}])
+            self.assertEqual(len(await s.get_items()), 1)
+
+        asyncio.run(go())
+
+    def test_concurrent_batches_do_not_interleave(self):
+        s = session()
+
+        async def go():
+            a = [{"role": "user", "content": f"A{i}"} for i in range(15)]
+            b = [{"role": "user", "content": f"B{i}"} for i in range(15)]
+            await asyncio.gather(s.add_items(a), s.add_items(b))
+            got = "".join(i["content"][0] for i in await s.get_items())
+            self.assertIn(got, ["A" * 15 + "B" * 15, "B" * 15 + "A" * 15])
+
+        asyncio.run(go())
+
+    def test_clear_does_not_reach_a_session_under_a_nested_root(self):
+        base = ("oa-test", uuid.uuid4().hex)
+        inner = session("s", root=(*base, "x"))
+        outer = session("x", root=base)
+
+        async def go():
+            await inner.add_items([{"role": "user", "content": "inner"}])
+            await outer.add_items([{"role": "user", "content": "outer"}])
+            await outer.clear_session()
+            self.assertEqual(await outer.get_items(), [])
+            self.assertEqual(len(await inner.get_items()), 1)
+
+        asyncio.run(go())
+
     def test_items_limit_pop_clear(self):
         async def go():
             from agents.memory import Session
@@ -84,6 +139,23 @@ class ExampleAgent(unittest.TestCase):
         a, b, n = asyncio.run(go())
         self.assertEqual((a, b), ("I have seen 1 user messages.", "I have seen 2 user messages."))
         self.assertEqual(n, 4)  # two user messages and two replies
+
+    def test_empty_and_tilde_ids_and_the_protocol(self):
+        # Refs OliviaDB/oliviadb#397: SQLiteSession accepts "" as a session id; the server refuses
+        # an empty namespace component. "" and "~" are distinct sessions.
+        from agents.memory import Session, SessionABC
+
+        async def go():
+            root = ("oa-empty", uuid.uuid4().hex)
+            e, t = session("", root=root), session("~", root=root)
+            await e.add_items([{"role": "user", "content": "empty"}])
+            await t.add_items([{"role": "user", "content": "tilde"}])
+            self.assertEqual([i["content"] for i in await e.get_items()], ["empty"])
+            self.assertEqual([i["content"] for i in await t.get_items()], ["tilde"])
+            self.assertIsInstance(e, Session)
+            self.assertNotIsInstance(e, SessionABC)
+
+        asyncio.run(go())
 
 
 if __name__ == "__main__":

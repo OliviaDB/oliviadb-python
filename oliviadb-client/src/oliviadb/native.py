@@ -34,6 +34,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.parse
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -63,7 +64,7 @@ _T = TypeVar("_T")
 _HEADER = 10
 _MORE = 0x02
 _HELLO, _READY, _AUTH, _AUTH_OK = 0x01, 0x02, 0x03, 0x04
-_REQUEST, _DESCRIBE, _ROWS, _JSON, _ERROR, _CHANGE, _END, _UNDESCRIBE = (
+_REQUEST, _DESCRIBE, _ROWS, _JSON, _ERROR, _CHANGE, _END, _UNDESCRIBE, _STARTED = (
     0x10,
     0x11,
     0x12,
@@ -72,6 +73,7 @@ _REQUEST, _DESCRIBE, _ROWS, _JSON, _ERROR, _CHANGE, _END, _UNDESCRIBE = (
     0x15,
     0x16,
     0x17,
+    0x18,
 )
 _CANCEL = 0x20
 _PING = 0x21
@@ -1018,14 +1020,35 @@ def _lost(r: _Closed, mutating: bool) -> OliviaDbError:
     return _unavailable(f"the connection ended: {r.why}")
 
 
+def find_params(by: Sequence[str], key: Sequence[str], params: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The query of ``GET /v1/find/{type}``: the fields ``by`` and their values ``key`` (each
+    percent-encoded, joined by commas) with the parameters of ``lookup``."""
+    if not by or len(by) != len(key):
+        raise ValueError("find: one value in key for each field in by")
+    return {
+        **(params or {}),
+        "by": ",".join(by),
+        "key": ",".join(urllib.parse.quote(str(k), safe="") for k in key),
+    }
+
+
 def _mutating(route: int, params: Mapping[str, str]) -> bool:
     """Whether a request on this route can change data (and so may have been applied when no
     answer came)."""
-    if route in (0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0D, 0x0E, 0x12):
+    if route in (0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0D, 0x0E, 0x12, 0x15):
+        return False
+    if route == 0x04 and "idempotency-key" in params:
+        # A transaction under an idempotency key may be sent again: the server answers a repeat
+        # with the stored result (OliviaDB/oliviadb#322).
         return False
     if route == 0x08:
         return params.get("method") != "GET"
     return True
+
+
+def _txn_params(body: Mapping[str, Any]) -> dict[str, str]:
+    k = body.get("idempotency_key")
+    return {"idempotency-key": k} if isinstance(k, str) and k else {}
 
 
 _ALPN = "oliviadb/1"
@@ -1130,6 +1153,8 @@ class _Link:
         #: accepts on a connection (defaults of spec ``native-protocol.md`` section 3).
         self.max_frame = 1 << 20
         self.max_streams = 1024
+        #: From READY: the server sends STARTED first on a change stream (it repeats ``change_started=1``).
+        self.change_started = False
         #: Signalled when a stream ends or the connection does; shares ``slock``.
         self.slots = threading.Condition(self.slock)
         #: Requests waiting for a stream slot, in the order they came: a slot goes to the first.
@@ -1260,7 +1285,15 @@ class NativeClient:
         self._streams = link.streams
         self._layouts = link.layouts
         # HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        hello = b"\x00\x01\x00\x01" + _varint(1) + _lp(b"client") + _lp(b"oliviadb-python 0.5.5")
+        hello = (
+            b"\x00\x01\x00\x01"
+            + _varint(2)
+            + _lp(b"client")
+            + _lp(b"oliviadb-python 0.6.0")
+            # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
+            + _lp(b"change_started")
+            + _lp(b"1")
+        )
         auth = _lp(scheme.encode()) + _lp(credential.encode())
         try:
             sock.sendall(_frame(_HELLO, 1, hello) + _frame(_AUTH, 1, auth))
@@ -1283,6 +1316,8 @@ class NativeClient:
                         k, v = r.str(), r.str()
                         if k == "max_streams" and v.isdigit() and int(v) > 0:
                             link.max_streams = int(v)
+                        if k == "change_started":
+                            link.change_started = v == "1"
         except BaseException as e:
             # A failed handshake leaves no open socket behind.
             link.rfile.close()
@@ -1536,6 +1571,20 @@ class NativeClient:
         """``GET /v1/lookup/{index}``."""
         return self._rows(0x02, index, params or {}, b"")
 
+    def find(
+        self,
+        type: str,
+        by: Sequence[str],
+        key: Sequence[str],
+        params: Mapping[str, str] | None = None,
+    ) -> tuple[int, Any]:
+        """``GET /v1/find/{type}``: ask a node type (its path, ``Customer/Card``) by the value of
+        the fields ``by``; the server chooses the index (no synchronous index of the type that
+        starts with those fields: 422 ``no-index``, never a scan). The status and the JSON of a
+        lookup, whose ``index`` names the index used; ``params`` are those of ``lookup``
+        (``limit``, ``after``, ``from``, ``to``, ``prefix``, ``count``)."""
+        return self._json(0x15, type, find_params(by, key, params), None)
+
     def search(self, aggregate: str, body: Mapping[str, Any]) -> Rows:
         """``POST /v1/search/{aggregate}`` with the HTTP body."""
         return self._rows(0x03, aggregate, {}, json.dumps(body).encode())
@@ -1561,8 +1610,10 @@ class NativeClient:
             self._done(s)
 
     def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
-        """``POST /v1/txn``: the HTTP route's status and answer."""
-        return self._json(0x04, "", {}, body)
+        """``POST /v1/txn``: the HTTP route's status and answer. A body with an ``idempotency_key`` is
+        also sent as the request parameter ``idempotency-key``, and may then be sent again after a
+        connection was lost (OliviaDB/oliviadb#322)."""
+        return self._json(0x04, "", _txn_params(body), body)
 
     def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/aggregates:batchGet`` (route ``BATCH_GET``): several nodes in one snapshot.
@@ -1643,9 +1694,27 @@ class NativeClient:
 
     def changes(self, paths: list[str], start: str) -> Changes:
         """The change stream of native aggregates under ``paths``, from a position (``start``,
-        ``now`` or a record's), until the returned ``Changes`` is closed."""
+        ``now`` or a record's), until the returned ``Changes`` is closed. It returns when the server
+        has fixed the stream's start (``STARTED``): ``Changes.start_position`` is that position, and
+        a write made after this returns is on the stream. A server older than 0.6 sends no
+        acknowledgement: ``start_position`` is ``None`` and the start was fixed when the server first
+        read the log, so a write made right after may fall before it."""
         s, q = self._send(0x06, "", {"path": " ".join(paths), "from": start}, b"")
-        return Changes(self, s, q)
+        position: str | None = None
+        if self._link.change_started:
+            # The server fixes the start before it answers: a write made after this returns is on the
+            # stream (spec native-protocol.md 4, "Starting a change stream").
+            try:
+                o, _, b, _ = self._take(q, s, False)
+                if o == _ERROR:
+                    raise _problem(b)
+                if o != _STARTED:
+                    raise NativeProtocolError(f"opcode {o:#04x} before STARTED")
+                position = _Rd(b).str()
+            except BaseException:
+                self._done(s)
+                raise
+        return Changes(self, s, q, position)
 
     def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
         """The fields of a writer layout a descriptor of this connection described: (number, name,
@@ -1755,17 +1824,30 @@ class Changes:
     """A change stream (``CHANGES``): its records as they come. Read by one thread at a time; it
     shares the connection with other requests, and ``close()`` cancels it."""
 
-    def __init__(self, conn: NativeClient, stream: int, q: queue.Queue[_Received]) -> None:
+    def __init__(self, conn: NativeClient, stream: int, q: queue.Queue[_Received], start: str | None = None) -> None:
+        #: The position the stream starts after, as the server fixed it; ``None`` when it did not say.
+        self.start_position = start
         self._conn = conn
         self._stream = stream
         self._q = q
         self._ended = False
         self._closed = False
 
+    @property
+    def start_confirmed(self) -> bool:
+        """Whether the server acknowledged the start (``start_position`` is not ``None``)."""
+        return self.start_position is not None
+
     def __iter__(self) -> Iterator[Change]:
         return self
 
     def __next__(self) -> Change:
+        while True:
+            r = self._next_frame()
+            if r is not None:
+                return r
+
+    def _next_frame(self) -> Change | None:
         if self._ended or self._closed:
             raise StopIteration
         r = self._q.get()
@@ -1779,6 +1861,8 @@ class Changes:
         o, _, b, d = r
         if o == _CHANGE:
             return Change(b, d)
+        if o == _STARTED:
+            return None
         self._ended = True
         if o == _END:
             raise StopIteration

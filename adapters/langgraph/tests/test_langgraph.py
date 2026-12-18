@@ -33,7 +33,10 @@ class Conformance(unittest.TestCase):
 
         report = asyncio.run(validate(saver))
         report.print_report()
-        self.assertTrue(report.passed_all_base())
+        self.assertTrue(
+            report.passed_all(),
+            "extended capabilities too: delete_for_runs, copy_thread, prune, delta history, transcript",
+        )
 
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
@@ -108,6 +111,59 @@ class Store(unittest.TestCase):
             saver.put({"configurable": {"thread_id": t, "checkpoint_ns": ""}}, empty_checkpoint(), {}, {})
         listed = [c.config["configurable"]["thread_id"] for c in saver.list(None)]
         self.assertEqual(sorted(listed), threads)
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class ListOrder(unittest.TestCase):
+    def test_a_listing_over_all_threads_is_newest_first_overall(self):
+        """OliviaDB/oliviadb#431: `list(None, limit=n)` gives the n newest checkpoints of all threads
+        (PostgresSaver orders by checkpoint id over every thread), not the newest of the first thread."""
+        from langgraph.checkpoint.base import empty_checkpoint
+        from oliviadb_langgraph import OliviaDBSaver
+
+        saver = OliviaDBSaver(client(), root=("lg-order", uuid.uuid4().hex))
+        made = []
+        for t in ["m", "a", "z", "a", "m", "z", "a"]:  # the thread names are not in time order
+            ck = empty_checkpoint()
+            saver.put({"configurable": {"thread_id": t, "checkpoint_ns": ""}}, ck, {}, {})
+            made.append((t, ck["id"]))
+        newest = [
+            (c.config["configurable"]["thread_id"], c.config["configurable"]["checkpoint_id"])
+            for c in saver.list(None, limit=3)
+        ]
+        self.assertEqual(newest, list(reversed(made))[:3])
+        everything = [c.config["configurable"]["checkpoint_id"] for c in saver.list(None)]
+        self.assertEqual(everything, [i for _, i in reversed(made)])
+        one = [c.config["configurable"]["checkpoint_id"] for c in saver.list({"configurable": {"thread_id": "a"}})]
+        self.assertEqual(one, [i for t, i in reversed(made) if t == "a"])
+
+
+class StoreTtlConfig(unittest.TestCase):
+    """OliviaDB/oliviadb#431: `ttl=` of the constructor and `ttl_config` are the default TTL, in minutes."""
+
+    def test_constructor_takes_a_default_ttl_and_refuses_a_bad_one(self):
+        from oliviadb_langgraph import OliviaDBStore
+
+        s = OliviaDBStore(None, ttl={"default_ttl": 5})
+        self.assertEqual(s.ttl_config, {"default_ttl": 5})
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                OliviaDBStore(None, ttl={"default_ttl": bad})
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class StoreDefaultTtl(unittest.TestCase):
+    def test_default_ttl_applies_to_a_put_without_ttl_and_ttl_none_keeps_forever(self):
+        from oliviadb_langgraph import OliviaDBStore
+
+        s = OliviaDBStore(client(), root=["lgttl", uuid.uuid4().hex], ttl={"default_ttl": 0.0001})  # 6 ms
+        s.put(("t",), "default", {"v": 1})
+        s.put(("t",), "forever", {"v": 1}, ttl=None)
+        time.sleep(0.1)
+        self.assertIsNone(s.get(("t",), "default"))
+        self.assertIsNotNone(s.get(("t",), "forever"))
+        with self.assertRaises(ValueError):
+            s.put(("t",), "bad", {"v": 1}, ttl=-1)
 
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")

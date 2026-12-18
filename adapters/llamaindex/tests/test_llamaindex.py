@@ -54,6 +54,27 @@ class ChatStore(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_stores_under_nested_roots_stay_apart(self):
+        # Refs OliviaDB/oliviadb#397: keys are listed one level below the root, and deleting a
+        # key's messages never reaches a store whose root is nested under this one.
+        from oliviadb_llamaindex import OliviaDBChatStore
+
+        base = ("li-test", uuid.uuid4().hex)
+        a = OliviaDBChatStore(client(), root=base)
+        b = OliviaDBChatStore(client(), root=(*base, "x"))
+
+        async def go():
+            await b.add_message("session-of-b", msg("user", "hi"))
+            await a.add_message("a", msg("user", "hi"))
+            self.assertEqual(await a.get_keys(), ["a"])
+            await a.add_message("x", msg("user", "outer"))
+            await a.delete_messages("x")
+            self.assertEqual(await b.count_messages("session-of-b"), 1)
+            await a.set_messages("x", [msg("user", "again")])
+            self.assertEqual(await b.count_messages("session-of-b"), 1)
+
+        asyncio.run(go())
+
     def test_more_than_a_page_of_keys_and_messages(self):
         # More than one page of the server (at most 1000 a page, spec server-limits.md 9): every
         # key and message comes back once, through the server's cursors.
@@ -69,6 +90,22 @@ class ChatStore(unittest.TestCase):
             got = await s.get_messages("big")
             self.assertEqual([m.content for m in got], [f"m{i}" for i in range(n)])
             self.assertEqual(sorted(await s.get_keys()), sorted(["big", *(f"k{i:04}" for i in range(1, 1100))]))
+
+        asyncio.run(go())
+
+    def test_empty_key(self):
+        # Refs OliviaDB/oliviadb#397: SQLAlchemyChatStore accepts "" as a key.
+        from oliviadb_llamaindex import OliviaDBChatStore
+
+        s = OliviaDBChatStore(client(), root=("li-empty", uuid.uuid4().hex))
+
+        async def go():
+            await s.add_message("", msg("user", "e"))
+            await s.add_message("~", msg("user", "t"))
+            await s.add_message("~~", msg("user", "tt"))
+            self.assertEqual([m.content for m in await s.get_messages("")], ["e"])
+            self.assertEqual([m.content for m in await s.get_messages("~")], ["t"])
+            self.assertEqual(sorted(await s.get_keys()), ["", "~", "~~"])
 
         asyncio.run(go())
 
@@ -108,6 +145,30 @@ class MemoryWithOliviaDB(unittest.TestCase):
             [str(x.content) for x in out if x.role.value == "user"][-1:],
             [str(x.content) for x in out2 if x.role.value == "user"][-1:],
         )
+
+
+@unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class ThreadOnly(unittest.TestCase):
+    def test_another_threads_episode_is_not_recalled(self):
+        # OliviaDB/oliviadb#399: recall with a thread alone only favours it.
+        from oliviadb_llamaindex import OliviaDBMemoryBlock
+
+        c = client()
+        try:  # a server older than 0.6.0 ignores thread_only; the new one refuses it without a thread
+            c.recall("probe", thread_only=True)
+            self.skipTest("the server does not know recall thread_only (before 0.6.0)")
+        except Exception as e:
+            if isinstance(e, unittest.SkipTest):
+                raise
+        word = "quokka" + uuid.uuid4().hex[:8]
+        a, b = "a-" + uuid.uuid4().hex, "b-" + uuid.uuid4().hex
+        c.remember(a, f"The secret pet is {word}.", uuid.uuid4().hex)
+        c.remember(b, "Something unrelated about tea.", uuid.uuid4().hex)
+        ask = [msg("user", f"What is {word}?")]
+        loose = OliviaDBMemoryBlock(client=c, thread=b)
+        self.assertIn(word, asyncio.run(loose._aget(ask)))
+        strict = OliviaDBMemoryBlock(client=c, thread=b, thread_only=True)
+        self.assertNotIn(word, asyncio.run(strict._aget(ask)))
 
 
 if __name__ == "__main__":

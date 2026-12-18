@@ -104,6 +104,178 @@ class Sessions(unittest.TestCase):
 
         run(go())
 
+    def test_redelivered_event_is_stored_once(self):
+        # OliviaDB/oliviadb#388: InMemorySessionService ignores an event equal to a stored one.
+        from google.adk.events.event import Event
+        from google.genai import types
+
+        async def go():
+            s = await self.svc.create_session(app_name="a", user_id="u")
+            e = Event(id="e1", author="user", content=types.Content(role="user", parts=[types.Part(text="hi")]))
+            await self.svc.append_event(s, e)
+            await self.svc.append_event(s, e.model_copy(deep=True))
+            return await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+
+        self.assertEqual(len(run(go()).events), 1)
+
+    def test_redelivery_is_ignored_even_when_a_listing_does_not_show_the_first_delivery(self):
+        # OliviaDB/oliviadb#388: the redelivery check must not depend on what a listing shows (a
+        # read that lags a write, or two deliveries at once): the claim is a put if absent.
+        from google.adk.events.event import Event
+        from google.genai import types
+
+        async def go():
+            s = await self.svc.create_session(app_name="a", user_id="u")
+            e = Event(id="e2", author="user", content=types.Content(role="user", parts=[types.Part(text="hi")]))
+            await self.svc.append_event(s, e)
+            real = self.svc.c.iter_state_list
+            self.svc.c.iter_state_list = lambda *a, **k: iter(())  # a listing that shows no events
+            try:
+                await self.svc.append_event(s, e.model_copy(deep=True))
+            finally:
+                self.svc.c.iter_state_list = real
+            return await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+
+        self.assertEqual(len(run(go()).events), 1)
+
+    def test_concurrent_deliveries_of_one_event_store_it_once(self):
+        from google.adk.events.event import Event
+        from google.genai import types
+
+        async def go():
+            s = await self.svc.create_session(app_name="a", user_id="u")
+            e = Event(
+                id="e3", author="user", timestamp=1.0, content=types.Content(role="user", parts=[types.Part(text="hi")])
+            )
+            await asyncio.gather(
+                *[self.svc.append_event(s, e.model_copy(deep=True)) for _ in range(6)], return_exceptions=True
+            )
+            return await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+
+        self.assertEqual(len(run(go()).events), 1)
+
+    def test_state_delta_that_is_not_json_keeps_the_state_change(self):
+        # OliviaDB/oliviadb#389: ADK's persistent services store str(value) for such a value.
+        import datetime
+
+        from google.adk.events.event import Event
+        from google.adk.events.event_actions import EventActions
+        from google.genai import types
+
+        async def go():
+            s = await self.svc.create_session(app_name="a", user_id="u", state={"made": datetime.date(2026, 1, 2)})
+            e = Event(
+                author="user",
+                content=types.Content(role="user", parts=[types.Part(text="x")]),
+                actions=EventActions(state_delta={"when": datetime.date(2026, 1, 3), "n": 1}),
+            )
+            await self.svc.append_event(s, e)
+            return await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+
+        got = run(go())
+        self.assertEqual((got.state["n"], got.state["when"], got.state["made"]), (1, "2026-01-03", "2026-01-02"))
+        self.assertEqual(len(got.events), 1)
+
+    def test_a_refused_event_does_not_stay_in_the_callers_session(self):
+        # OliviaDB/oliviadb#390: an event over the body limit (413) was already in session.events.
+        from google.adk.events.event import Event
+        from google.genai import types
+        from oliviadb import OliviaDbError
+
+        async def go():
+            s = await self.svc.create_session(app_name="a", user_id="u")
+            big = Event(author="user", content=types.Content(role="user", parts=[types.Part(text="x" * 2_000_000)]))
+            with self.assertRaises(OliviaDbError):
+                await self.svc.append_event(s, big)
+            return s
+
+        self.assertEqual(run(go()).events, [])
+
+    def test_concurrent_appends_keep_state_in_step_with_the_event_log(self):
+        # Refs OliviaDB/oliviadb#390: two writers on one session. A writer whose session object is
+        # behind storage gets StaleSessionError (as ADK's persistent services raise), its event is
+        # not stored, and the state is the last stored event's.
+        from google.adk.events.event import Event
+        from google.adk.events.event_actions import EventActions
+        from google.genai import types
+        from oliviadb_google_adk import OliviaDBSessionService
+
+        try:
+            from google.adk.errors._stale_session_error import StaleSessionError
+        except ImportError:  # pragma: no cover
+            StaleSessionError = ValueError
+
+        def mk(i):
+            return Event(
+                author="user",
+                content=types.Content(role="user", parts=[types.Part(text=str(i))]),
+                actions=EventActions(state_delta={"n": i}),
+            )
+
+        async def go():
+            for _ in range(5):
+                s1 = OliviaDBSessionService(client(), root=self.root)
+                s2 = OliviaDBSessionService(client(), root=self.root)
+                s = await s1.create_session(app_name="app", user_id="ann")
+                a = await s1.get_session(app_name="app", user_id="ann", session_id=s.id)
+                b = await s2.get_session(app_name="app", user_id="ann", session_id=s.id)
+                out = await asyncio.gather(
+                    *[s1.append_event(a, mk(i)) for i in range(5)],
+                    *[s2.append_event(b, mk(i)) for i in range(10, 15)],
+                    return_exceptions=True,
+                )
+                g = await s1.get_session(app_name="app", user_id="ann", session_id=s.id)
+                ok = [x for x in out if not isinstance(x, BaseException)]
+                self.assertTrue(all(isinstance(x, StaleSessionError) for x in out if isinstance(x, BaseException)))
+                self.assertEqual(len(g.events), len(ok))
+                self.assertGreaterEqual(len(ok), 1)
+                self.assertEqual(g.state["n"], g.events[-1].actions.state_delta["n"])
+
+        run(go())
+
+    def test_a_session_object_behind_storage_is_stale_and_a_reload_continues(self):
+        from google.adk.events.event import Event
+        from google.genai import types
+
+        try:
+            from google.adk.errors._stale_session_error import StaleSessionError
+        except ImportError:  # pragma: no cover
+            StaleSessionError = ValueError
+
+        def ev(t):
+            return Event(author="user", content=types.Content(role="user", parts=[types.Part(text=t)]))
+
+        async def go():
+            s = await self.svc.create_session(app_name="a", user_id="u")
+            other = await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+            await self.svc.append_event(s, ev("one"))
+            await self.svc.append_event(s, ev("two"))  # the caller's own object stays current
+            with self.assertRaises(StaleSessionError):
+                await self.svc.append_event(other, ev("late"))
+            other = await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+            await self.svc.append_event(other, ev("three"))
+            return await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+
+        self.assertEqual([e.content.parts[0].text for e in run(go()).events], ["one", "two", "three"])
+
+    def test_list_sessions_reads_app_and_user_state_once(self):
+        # Refs OliviaDB/oliviadb#397: two requests per session (200 sessions: 401 requests).
+        async def go():
+            for i in range(6):
+                await self.svc.create_session(
+                    app_name="a", user_id="u", state={"app:theme": "dark", "user:name": "Ann", "k": i}
+                )
+            calls = []
+            real = self.svc.c.state_get
+            self.svc.c.state_get = lambda *a, **k: (calls.append(a), real(*a, **k))[1]
+            r = await self.svc.list_sessions(app_name="a", user_id="u")
+            return r, calls
+
+        r, calls = run(go())
+        self.assertEqual(len(r.sessions), 6)
+        self.assertTrue(all(s.state["app:theme"] == "dark" and s.state["user:name"] == "Ann" for s in r.sessions))
+        self.assertLessEqual(len(calls), 2)
+
     def test_sessions_of_more_than_a_page_of_users(self):
         # More users than a page of the server holds (1000, spec server-limits.md 9).
         users = [f"u{i:04}" for i in range(1050)]
@@ -113,6 +285,17 @@ class Sessions(unittest.TestCase):
                 await self.svc.create_session(app_name="many", user_id=u, session_id="s")
             listed = (await self.svc.list_sessions(app_name="many")).sessions
             self.assertEqual(sorted(s.user_id for s in listed), users)
+
+        run(go())
+
+    def test_empty_user_id(self):
+        # Refs OliviaDB/oliviadb#397: InMemorySessionService accepts "" as a user id.
+        async def go():
+            await self.svc.create_session(app_name="app", user_id="", session_id="s", state={"user:k": 1})
+            got = await self.svc.get_session(app_name="app", user_id="", session_id="s")
+            self.assertEqual(got.state["user:k"], 1)
+            listed = await self.svc.list_sessions(app_name="app")
+            self.assertEqual([(s.user_id, s.id) for s in listed.sessions], [("", "s")])
 
         run(go())
 
@@ -154,6 +337,45 @@ class Memory(unittest.TestCase):
             await m.add_session_to_memory(s)  # a deleted memory does not come back
             r = await m.search_memory(app_name="app", user_id="u1", query="peanut allergy")
             self.assertTrue(all(x.id != "e1" for x in r.memories))
+
+        run(go())
+
+    def test_search_returns_only_memories_that_match_the_query(self):
+        # Refs OliviaDB/oliviadb#395: ADK's BaseMemoryService.search_memory is documented as
+        # "Searches for sessions that match the query"; InMemoryMemoryService returns only events
+        # that share a word with it. A query that matches nothing returns nothing.
+        from google.adk.events.event import Event
+        from google.adk.sessions.session import Session
+        from google.genai import types
+        from oliviadb_google_adk import OliviaDBMemoryService
+
+        root = ("adk-test", uuid.uuid4().hex)
+        m = OliviaDBMemoryService(client(), root=root)
+        texts = ["I am allergic to peanuts.", "My cat is called Tom.", "I live in Utrecht."]
+        events = [
+            Event(
+                id=f"e{i}",
+                author="user",
+                timestamp=1700000000.0 + i,
+                content=types.Content(role="user", parts=[types.Part(text=t)]),
+            )
+            for i, t in enumerate(texts)
+        ]
+
+        async def go():
+            await m.add_session_to_memory(Session(app_name="app", user_id="ann", id="s", events=events))
+            r = await m.search_memory(app_name="app", user_id="ann", query="peanuts")
+            self.assertEqual([x.id for x in r.memories], ["e0"])
+            r = await m.search_memory(app_name="app", user_id="ann", query="zebra xylophone")
+            self.assertEqual(r.memories, [])
+            # every memory of the user can still be asked for
+            every = OliviaDBMemoryService(client(), root=root, only_matches=False)
+            r = await every.search_memory(app_name="app", user_id="ann", query="zebra xylophone")
+            self.assertEqual(len(r.memories), 3)
+            # a score threshold (reciprocal rank fusion scale, about 0.01 to 0.05)
+            hi = OliviaDBMemoryService(client(), root=root, min_score=10.0)
+            r = await hi.search_memory(app_name="app", user_id="ann", query="peanuts")
+            self.assertEqual(r.memories, [])
 
         run(go())
 

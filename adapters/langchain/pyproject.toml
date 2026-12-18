@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "langchain-oliviadb"
+version = "0.6.0"
+description = "LangChain vector store and chat message history backed by OliviaDB"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+# Built and tested against langchain-core 1.9.5 and langchain-tests 1.2.0.
+dependencies = ["oliviadb>=0.6.0", "langchain-core>=1.0,<2", "httpx>=0.27"]
+
+[project.optional-dependencies]
+test = ["langchain-tests>=1.2,<2", "pytest>=8", "pytest-asyncio>=0.24"]
+
+[project.urls]
+Homepage = "https://olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/"
+Source = "https://github.com/OliviaDB/oliviadb-python"
+Changelog = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/OliviaDB/oliviadb/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+langchain_oliviadb = ["py.typed"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

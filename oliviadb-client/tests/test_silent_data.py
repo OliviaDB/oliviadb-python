@@ -105,6 +105,23 @@ class SilentDataTest(unittest.TestCase):
                 t.update_checked(self.node, lambda a, c=change: dataclasses.replace(a, **c))  # type: ignore[misc]
         self.assertEqual(self.n.txns, [], "nothing is sent")
 
+    def test_update_checked_refuses_a_field_the_grant_does_not_let_update(self) -> None:
+        # The profile's update grant is `fields(balance)`: `overdraft` is a field of the model the
+        # profile reads, not one it writes (OliviaDB/oliviadb#339). Nothing is sent.
+        granted = dataclasses.replace(ACCT, granted=("balance",))
+        node: Updatable[Acct, Patch] = Updatable(Path.root("Account").key("a"), granted)
+        with (
+            self.assertRaisesRegex(RequestRefusedError, "overdraft is not a field the profile lets update"),
+            self.db.txn() as t,
+        ):
+            t.update_checked(node, lambda a: dataclasses.replace(a, overdraft=1))
+        self.assertEqual(self.n.txns, [], "nothing is sent")
+        # A granted field goes through; code generated before 0.6 (granted=None) leaves it to the server.
+        with self.db.txn() as t:
+            t.update_checked(node, lambda a: dataclasses.replace(a, balance=11))
+        with self.db.txn() as t:
+            t.update_checked(self.node, lambda a: dataclasses.replace(a, overdraft=1))
+
     # ---- #350 ----
     def test_a_required_field_given_as_none_is_refused_not_left_out(self) -> None:
         with self.assertRaisesRegex(TypeError, "balance: the field is required"):

@@ -117,6 +117,36 @@ class InsertManyTest(unittest.TestCase):
         self.assertEqual(sizes, [3, 1, 1, 1])
         self.assertTrue(out.all_inserted)
 
+    def test_a_chunk_above_the_transaction_bound_is_halved_after_a_413(self) -> None:
+        # Issue 269: a chunk above `txn scope ... max N records` is refused (413 `txn-too-large`,
+        # nothing applied): it is sent again in halves instead of failing every node.
+        class Bounded(Fake):
+            def txn(self, body: Any) -> tuple[int, Any]:
+                if len(body["ops"]) > 3:
+                    self.txns.append(body)
+                    raise OliviaDbError.of(413, {"type": "https://olivia-db.com/problems/txn-too-large", "detail": "x"})
+                return super().txn(body)
+
+        f = Bounded()
+        r = Db(f).insert_many(COLL, items(10), chunk=100)
+        self.assertEqual([len(t["ops"]) for t in f.txns], [10, 5, 3, 2, 5, 3, 2])
+        self.assertTrue(r.all_inserted)
+        self.assertEqual(r.inserted, 10)
+
+        # One node that is still too large is a failed outcome, not a loop; a plain 413 is not halved.
+        class Never(Fake):
+            def txn(self, body: Any) -> tuple[int, Any]:
+                self.txns.append(body)
+                raise OliviaDbError.of(413, {"type": self.kind, "detail": "x"})
+
+        for kind, sent in (("txn-too-large", [4, 2, 1]), ("payload-too-large", [4])):
+            n = Never()
+            n.kind = kind  # type: ignore[attr-defined]
+            r = Db(n).insert_many(COLL, items(4), chunk=100)
+            self.assertEqual([len(t["ops"]) for t in n.txns], sent)
+            self.assertEqual(r.inserted, 0)
+            self.assertIsInstance(r.items[0].error, OliviaDbError)
+
     def test_in_order_the_first_failed_chunk_stops_the_rest(self) -> None:
         f = Fake(fail_chunk=1)
         r = Db(f).insert_many(COLL, items(25), chunk=10)
