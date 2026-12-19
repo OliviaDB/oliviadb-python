@@ -12,7 +12,7 @@ The tests need an OliviaDB server: `tools/test-server.sh` starts one from a Dock
 its own virtual environment under `.venvs` (`OLIVIADB_VENVS`) with its pinned framework
 versions; frameworks that need another Python are installed with
 [`uv`](https://docs.astral.sh/uv/). The linters are pinned in `requirements-lint.txt`
-(`.venvs/lint`):
+(`.venvs/lint`); a kept environment is rebuilt when its adapter's pins change:
 
 ```sh
 .venvs/lint/bin/ruff check . && .venvs/lint/bin/ruff format --check .
@@ -35,3 +35,18 @@ linters and the sign-off check.
 
 Report security issues as [`SECURITY.md`](SECURITY.md) says. Everyone taking part follows
 the [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+
+## Refreshing the pins
+
+Every adapter has a `requirements-test.in` (the exact framework and test dependencies) and a
+`requirements-test.txt` compiled from it with every hash. `adapters/run_tests.py` (so
+`check.sh` and CI) installs the adapter's tests from that file with `--require-hashes` and
+refuses an adapter without one. To move to a newer framework release, change the version in
+`requirements-test.in` and the "built and tested against" line of the adapter's
+`pyproject.toml`, run `python3 tools/refresh_pins.py <adapter>` (needs `uv`), then the
+adapter's tests, and commit both files.
+
+The nightly workflow `adapters-latest` runs each adapter on the newest releases its
+`pyproject.toml` allows, unpinned (`OLIVIADB_LATEST=1 python3 adapters/run_tests.py <adapter>`).
+It only reports: a red run means a framework release needs a look (a new pin, a fix in the
+adapter, or a tighter range in `pyproject.toml`); it does not gate pull requests or releases.

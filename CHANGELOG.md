@@ -8,6 +8,10 @@ server releases).
 
 ## [Unreleased]
 
+### Changed
+
+- Every Python adapter's tests run on exact, hashed framework versions (`requirements-test.in` and `requirements-test.txt` per adapter, `tools/refresh_pins.py` recompiles them), and a kept test environment is rebuilt when its pins change; the nightly `adapters-latest` workflow reports when a newer framework release breaks an adapter.
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

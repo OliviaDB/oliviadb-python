@@ -15,6 +15,7 @@ Exit status: the number of adapters whose tests failed.
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -42,6 +43,19 @@ def python(name, venvs):
     # [tool.oliviadb] python = "3.13": a framework that does not run on the default Python gets
     # that version through uv.
     want = re.search(r'\[tool\.oliviadb\][^\[]*?python\s*=\s*"([0-9.]+)"', meta, re.S)
+    pinned = HERE / name / "requirements-test.txt"
+    latest = bool(os.environ.get("OLIVIADB_LATEST"))
+    # Every adapter runs on exactly its pins; a missing file is an error, not a fallback to
+    # whatever the index serves today.
+    if not pinned.exists() and not latest:
+        print(f"{name}: no requirements-test.txt (see CONTRIBUTING.md, Refreshing the pins)")
+        return 1
+    # A venv kept from an earlier run is rebuilt when the pins changed or when it was last
+    # installed unpinned (a stale venv hid a framework release that broke the tests).
+    stamp = v / "requirements-test.installed"
+    wanted = "latest" if latest else pinned.read_text()
+    if py.exists() and (not stamp.exists() or stamp.read_text() != wanted):
+        shutil.rmtree(v)
     if not py.exists():
         cmd = (
             ["uv", "venv", "-q", "-p", want.group(1), str(v)]
@@ -55,13 +69,21 @@ def python(name, venvs):
     inst = ["uv", "pip", "install", "-q", "-p", str(py)] if want else [str(py), "-m", "pip", "install", "-q"]
     # An adapter with requirements-test.txt runs on exactly those versions (every hash
     # checked); the adapter and the client then go in without dependencies of their own.
-    pinned = HERE / name / "requirements-test.txt"
-    if pinned.exists():
+    # OLIVIADB_LATEST=1 (the nightly adapters-latest workflow) installs the newest releases the
+    # adapter's own pyproject.toml allows instead: no pins, to see a framework release break
+    # before the pins are refreshed.
+    if not latest:
         if run([*inst, "--require-hashes", "-r", str(pinned)], env=INSTALL_ENV):
             return 1
         pkgs = ["--no-deps", *pkgs]
+    if latest:
+        inst = [*inst, "--upgrade"]
     if run(inst + pkgs, env=INSTALL_ENV):
         return 1
+    if latest:
+        # What "latest" was today, for the log.
+        run(["uv", "pip", "list", "-p", str(py)] if want else [str(py), "-m", "pip", "list"], env=INSTALL_ENV)
+    stamp.write_text(wanted)
     # An adapter whose standard tests are pytest classes (langchain-tests) says so in its pyproject.
     if "[tool.pytest.ini_options]" in meta:
         return run([str(py), "-m", "pytest", "tests", "-v"], cwd=HERE / name)

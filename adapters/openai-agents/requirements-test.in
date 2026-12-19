@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# What the adapter's tests run on (adapters/run_tests.py installs it with --require-hashes,
+# then the adapter and the local client without dependencies). requirements-test.txt is
+# generated from this file with every hash; after a change:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes requirements-test.in -o requirements-test.txt
+# (or: python3 tools/refresh_pins.py, which does it for every adapter).
+# Built and tested against openai-agents 0.26.0 (pyproject.toml).
+openai-agents==0.26.0

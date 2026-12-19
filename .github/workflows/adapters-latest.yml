@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+# Nightly: every framework adapter's tests on the NEWEST framework releases its pyproject.toml
+# allows, unpinned (adapters/run_tests.py with OLIVIADB_LATEST=1), against the core image.
+# ci.yml runs on the exact, hashed versions of requirements-test.txt; this one reports when a
+# new framework release breaks an adapter, before the pins are refreshed (CONTRIBUTING.md,
+# "Refreshing the pins"). It reports only: nothing here gates a pull request or a release.
+name: adapters-latest
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OLIVIADB_IMAGE: ${{ vars.OLIVIADB_IMAGE || 'ghcr.io/oliviadb/oliviadb:main' }}
+jobs:
+  latest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        adapter: [agent-framework, crewai, google-adk, langchain, langgraph, llamaindex, mem0-compat, openai-agents]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tests on the latest releases
+        env:
+          OLIVIADB_LATEST: "1"
+          ADAPTER: ${{ matrix.adapter }}
+        run: |
+          . tools/test-server.sh
+          python3 adapters/run_tests.py "$ADAPTER" --venvs "$RUNNER_TEMP/venvs"
