@@ -8,9 +8,16 @@ server releases).
 
 ## [Unreleased]
 
+### Added
+
+- `release.yml` has a manual run (`workflow_dispatch`, inputs `tag` and `project`) that builds a release that is out from its tag and publishes one PyPI project of it, without touching the GitHub Release: how `langchain-oliviadb` 0.6.0 reaches PyPI after its pending publisher was registered. Refs OliviaDB/oliviadb#534
+
 ### Fixed
 
 - `langchain-oliviadb` is built into the GitHub Release and published to PyPI by the release workflow: it was in neither list for 0.6.0, though its changelog entry announced it. `tools/check_publish_list.py` (in `check.sh`) fails when a package directory with a `pyproject.toml` is missing from the build or the publish list, unless it says `# not-published`. RELEASING.md says a new PyPI project needs a pending publisher first. Refs OliviaDB/oliviadb#534
+### Performance
+
+- `OliviaDBSaver.list` / `alist` (`get_state_history`) reads a history in pages and in batches instead of per checkpoint: the checkpoints come a page at a time (a listing with `limit` stops at its last checkpoint and names no namespaces when `checkpoint_ns` is given), the channel values of up to 50 checkpoints in one `state_get_many` per 100 distinct blobs (a blob is stored once per channel version, so neighbouring checkpoints share most of theirs and each is read once per listing), and, for a listing without `limit`, the pending writes of every checkpoint of the thread with one prefix `state_search` instead of one listing per checkpoint. Measured with a counting stand-in for the state routes, a thread of 120 checkpoints with 4 channels: `get_state_history` 242 requests before, 5 now; `list(limit=10)` 22 before, 12 now (the pending writes of a limited listing stay one listing per checkpoint, because the prefix listing would read the whole thread); on a live server a history of 25 checkpoints takes 3 requests. Tests: `adapters/langgraph/tests/test_history_requests.py`. Writing a step already costs one `state_put` per changed channel, one for the checkpoint and one per pending write (3 for one changed channel and one write, measured; the get before each compare-and-set was dropped earlier): the server has no multi-document put (`/v1/state/put` writes one document), so a step cannot be batched further from the client; a `state_put_many` route is the missing piece. Needs the server's `/v1/state/get_many` (0.6.1) for the blob batching; an older server is read key by key. Refs OliviaDB/oliviadb#430
 
 ### Changed
 

@@ -56,6 +56,8 @@ from ._aio import AsyncStates, SyncState, drive
 # Characters of base64 in one document: a quarter of the 1 MiB request body limit, so that the
 # JSON envelope, the key and the encoding of the body never get near it.
 CHUNK = 256 * 1024
+_ALL = 1 << 62  # no limit: a search reads its pages to the end
+BATCH = 50  # checkpoints of a listing whose blobs are read together
 
 
 def _ns(ns: str) -> str:
@@ -144,19 +146,46 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
 
     # ---- storage reads (io: SyncState or AsyncStateClient) ------------------------------
 
-    async def _blobs(self, io: Any, thread: str, ns: str, versions: ChannelVersions) -> dict[str, Any]:
+    async def _blobs(
+        self, io: Any, thread: str, ns: str, versions: ChannelVersions, known: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """The channel values of one checkpoint: one request for the blobs of all its channels. With
+        ``known`` (a dict that lives as long as one listing: a blob is stored once per channel version,
+        so neighbouring checkpoints share most of theirs) the blobs read before are not read again."""
         out: dict[str, Any] = {}
-        # One request for every channel of the checkpoint (a request per channel before).
         keys = [json.dumps([ch, str(ver)]) for ch, ver in versions.items()]
-        found = await io.state_get_many(self._p("blobs", thread, _ns(ns)), keys)
-        for ch, it in zip(versions, found, strict=True):
+        cache = known if known is not None else {}
+        await self._fetch_blobs(io, thread, ns, [k for k in keys if k not in cache], cache)
+        for ch, k in zip(versions, keys, strict=True):
+            it = cache[k]
             if it is None or it["value"].get("empty"):
                 continue
             out[ch] = await self._load(io, it["value"], thread, ns)
         return out
 
-    async def _writes(self, io: Any, thread: str, ns: str, cid: str) -> list[tuple[str, str, Any]]:
-        items = await self._all(io, self._p("writes", thread, _ns(ns), cid))
+    async def _fetch_blobs(self, io: Any, thread: str, ns: str, keys: list[str], cache: dict[str, Any]) -> None:
+        keys = list(dict.fromkeys(keys))
+        if keys:
+            found = await io.state_get_many(self._p("blobs", thread, _ns(ns)), keys)
+            cache.update(zip(keys, found, strict=True))
+
+    async def _writes_of_thread(self, io: Any, thread: str, ns: str) -> dict[str, list[dict]]:
+        """The pending writes of every checkpoint of a thread namespace, by checkpoint id: one
+        prefix listing (pages of 1,000 documents) instead of one listing per checkpoint."""
+        prefix = self._p("writes", thread, _ns(ns))
+        out: dict[str, list[dict]] = {}
+        for it in await io.state_search_all(prefix, limit=_ALL):
+            where = it["namespace"]
+            if len(where) == len(prefix) + 1:
+                out.setdefault(where[-1], []).append(it)
+        return out
+
+    async def _writes(
+        self, io: Any, thread: str, ns: str, cid: str, known: dict[str, list[dict]] | None = None
+    ) -> list[tuple[str, str, Any]]:
+        items = (
+            known.get(cid, []) if known is not None else await self._all(io, self._p("writes", thread, _ns(ns), cid))
+        )
         ws = [i["value"] for i in items]
         ws.sort(key=lambda w: writes_sort_key(w["task_path"], w["task_id"], w["idx"]))
         return [(w["task_id"], w["channel"], await self._load(io, w["v"], thread, ns)) for w in ws]
@@ -168,20 +197,29 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         return await io.state_namespaces_all(prefix, max_depth)
 
     async def _tuple(
-        self, io: Any, thread: str, ns: str, item: dict, config: RunnableConfig | None = None
+        self,
+        io: Any,
+        thread: str,
+        ns: str,
+        item: dict,
+        config: RunnableConfig | None = None,
+        blobs: dict[str, Any] | None = None,
+        writes: dict[str, list[dict]] | None = None,
+        ck: Checkpoint | None = None,
     ) -> CheckpointTuple:
         v = item["value"]
         cid = item["key"]
-        ck: Checkpoint = await self._load(io, v["c"], thread, ns)
+        if ck is None:
+            ck = await self._load(io, v["c"], thread, ns)
         parent = v.get("parent")
         return CheckpointTuple(
             config=config or {"configurable": {"thread_id": thread, "checkpoint_ns": ns, "checkpoint_id": cid}},
-            checkpoint={**ck, "channel_values": await self._blobs(io, thread, ns, ck["channel_versions"])},
+            checkpoint={**ck, "channel_values": await self._blobs(io, thread, ns, ck["channel_versions"], blobs)},
             metadata=await self._load(io, v["m"], thread, ns),
             parent_config={"configurable": {"thread_id": thread, "checkpoint_ns": ns, "checkpoint_id": parent}}
             if parent
             else None,
-            pending_writes=await self._writes(io, thread, ns, cid),
+            pending_writes=await self._writes(io, thread, ns, cid, writes),
         )
 
     # ---- get_tuple, list ----------------------------------------------------------------
@@ -216,32 +254,94 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         # streams by checkpoint id, so `limit` gives the newest checkpoints overall, as PostgresSaver
         # does (ordered by checkpoint id over every thread), not the newest of the first thread by
         # name (OliviaDB/oliviadb#431). Checkpoint ids are time-ordered (UUIDv6).
-        streams: list[list[tuple[str, str, dict]]] = []
+        streams: list[tuple[str, str, str]] = []  # (thread, namespace, its encoded name)
         for thread in threads:
-            spaces = [n[-1] for n in await self._spaces(io, self._p("ckpt", thread))]
-            for enc in spaces:
-                ns = _unns(enc)
-                if want_ns is not None and ns != want_ns:
-                    continue
-                items = await self._all(io, self._p("ckpt", thread, enc), reverse=True)
-                streams.append(
-                    [
-                        (thread, ns, item)
-                        for item in items
-                        if (not want_id or item["key"] == want_id) and not (before_id and item["key"] >= before_id)
-                    ]
-                )
-        merged = streams[0] if len(streams) == 1 else heapq.merge(*streams, key=lambda e: e[2]["key"], reverse=True)
-        for thread, ns, item in merged:
-            if filter:
-                md = await self._load(io, item["value"]["m"], thread, ns)
-                if not all(md.get(k) == v for k, v in filter.items()):
-                    continue
-            if limit is not None:
-                if limit <= 0:
-                    return
-                limit -= 1
-            yield await self._tuple(io, thread, ns, item)
+            if want_ns is not None:
+                streams.append((thread, want_ns, _ns(want_ns)))  # named: no listing of the namespaces
+                continue
+            for enc in [n[-1] for n in await self._spaces(io, self._p("ckpt", thread))]:
+                streams.append((thread, _unns(enc), enc))
+        # A listing without a limit reads the whole history: its checkpoints' pending writes come
+        # from one prefix listing per namespace. With a limit they are read per checkpoint (the
+        # thread may hold far more checkpoints than are asked for).
+        scan = limit is None
+        page = BATCH if limit is None else max(1, min(limit, 1000))
+        sources = [
+            self._ckpt_stream(io, thread, ns, enc, want_id, before_id, 1000 if scan else page)
+            for thread, ns, enc in streams
+        ]
+        merged = sources[0] if len(sources) == 1 else self._merge(sources)
+        blobs: dict[tuple[str, str], dict[str, Any]] = {}
+        writes: dict[tuple[str, str], dict[str, list[dict]]] = {}
+        done = limit is not None and limit <= 0
+        try:
+            while not done:
+                batch: list[tuple[str, str, dict]] = []
+                # The next checkpoints (at most BATCH), after the metadata filter and the limit.
+                while len(batch) < BATCH and not done:
+                    try:
+                        thread, ns, item = await merged.__anext__()
+                    except StopAsyncIteration:
+                        done = True
+                        break
+                    if filter:
+                        md = await self._load(io, item["value"]["m"], thread, ns)
+                        if not all(md.get(k) == v for k, v in filter.items()):
+                            continue
+                    batch.append((thread, ns, item))
+                    if limit is not None:
+                        limit -= 1
+                        if limit <= 0:  # the last one asked for: no page beyond it is read
+                            done = True
+                # Their channel values: the distinct blobs of the whole batch, in pages of 100 keys.
+                cks = [await self._load(io, item["value"]["c"], thread, ns) for thread, ns, item in batch]
+                wanted: dict[tuple[str, str], list[str]] = {}
+                for (thread, ns, _), ck in zip(batch, cks, strict=True):
+                    cache = blobs.setdefault((thread, ns), {})
+                    wanted.setdefault((thread, ns), []).extend(
+                        k
+                        for k in (json.dumps([ch, str(ver)]) for ch, ver in ck["channel_versions"].items())
+                        if k not in cache
+                    )
+                for (thread, ns), keys in wanted.items():
+                    await self._fetch_blobs(io, thread, ns, keys, blobs[thread, ns])
+                if scan:
+                    for thread, ns, _ in batch:
+                        if (thread, ns) not in writes:
+                            writes[thread, ns] = await self._writes_of_thread(io, thread, ns)
+                for (thread, ns, item), ck in zip(batch, cks, strict=True):
+                    yield await self._tuple(
+                        io, thread, ns, item, blobs=blobs[thread, ns], writes=writes.get((thread, ns)), ck=ck
+                    )
+        finally:
+            await merged.aclose()
+
+    async def _ckpt_stream(
+        self, io: Any, thread: str, ns: str, enc: str, want_id: str | None, before_id: str | None, page: int
+    ) -> AsyncGenerator[tuple[str, str, dict], None]:
+        """The checkpoints of one (thread, namespace), newest first, read a page at a time."""
+        after = None
+        while True:
+            r = await io.state_list_page(self._p("ckpt", thread, enc), after, page, True)
+            for item in r["items"]:
+                if (not want_id or item["key"] == want_id) and not (before_id and item["key"] >= before_id):
+                    yield thread, ns, item
+            after = r.get("next")
+            if not after or not r["items"]:
+                return
+
+    async def _merge(
+        self, sources: list[AsyncGenerator[tuple[str, str, dict], None]]
+    ) -> AsyncGenerator[tuple[str, str, dict], None]:
+        """The streams in order of checkpoint id, newest first (read to the end, then merged)."""
+        lists: list[list[tuple[str, str, dict]]] = []
+        for src in sources:
+            entries = []
+            async for e in src:
+                entries.append(e)
+            lists.append(entries)
+        for e in heapq.merge(*lists, key=lambda e: e[2]["key"], reverse=True):
+            yield e
 
     # ---- put, put_writes ------------------------------------------------------------------
 
