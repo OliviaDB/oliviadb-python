@@ -27,7 +27,7 @@ jobs:
         run: |
           v="${TAG#v}"
           for d in oliviadb-client adapters/agent-framework adapters/crewai adapters/google-adk \
-                   adapters/langgraph adapters/llamaindex adapters/openai-agents; do
+                   adapters/langchain adapters/langgraph adapters/llamaindex adapters/openai-agents; do
             have=$(sed -n 's/^version = "\(.*\)"/\1/p' "$d/pyproject.toml")
             [ "$have" = "$v" ] || { echo "::error::$d/pyproject.toml has version $have, the tag says $v"; exit 1; }
             uv build --out-dir dist "$d"
@@ -100,6 +100,7 @@ jobs:
           - {project: oliviadb-dli, environment: pypi-dli, publish: true}
           - {project: oliviadb-crewai, environment: pypi-crewai, publish: true}
           - {project: oliviadb-google-adk, environment: pypi-google-adk, publish: true}
+          - {project: langchain-oliviadb, environment: pypi-langchain, publish: true}
           - {project: oliviadb-langgraph, environment: pypi-langgraph, publish: true}
           - {project: oliviadb-llamaindex, environment: pypi-llamaindex, publish: true}
           - {project: oliviadb-openai-agents, environment: pypi-openai-agents, publish: true}

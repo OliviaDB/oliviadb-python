@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# not-published (a test project: tools/check_publish_list.py)
 # Compatibility tests of OliviaDB's Mem0-compatible API with Mem0's own client (mem0ai 2.2.1).
 # Nothing to install on the application side: point MemoryClient(host=...) at OliviaDB.
 [build-system]

@@ -16,6 +16,15 @@ A release is a tag `vX.Y.Z` on `main`, the same version as the core release it g
 
 ## PyPI
 
+A new PyPI project needs a "pending publisher" (trusted publishing) registered by the owner
+before the first tag that publishes it: on pypi.org, Your projects, Publishing, add a pending
+publisher with owner `OliviaDB`, repository `oliviadb-python`, workflow `release.yml` and the
+project's environment (the table below); create that environment on the repository. Without
+it the project's job of the `pypi` matrix fails at the upload (the GitHub Release is still
+made) and the package is not on PyPI. `tools/check_publish_list.py` fails when a package
+directory is in neither the build list nor the matrix. `langchain-oliviadb` (environment
+`pypi-langchain`) has `publish: true`: it was not built or published for 0.6.0, so its first upload is the next release, and its pending publisher must exist before that tag.
+
 PyPI ties a trusted publisher to the repository, the workflow and the environment, refuses a
 second pending publisher with the same three, and holds at most three pending publishers at
 once. So each project is published from its own environment, listed in the `pypi` job of

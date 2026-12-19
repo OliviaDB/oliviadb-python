@@ -8,6 +8,10 @@ server releases).
 
 ## [Unreleased]
 
+### Fixed
+
+- `langchain-oliviadb` is built into the GitHub Release and published to PyPI by the release workflow: it was in neither list for 0.6.0, though its changelog entry announced it. `tools/check_publish_list.py` (in `check.sh`) fails when a package directory with a `pyproject.toml` is missing from the build or the publish list, unless it says `# not-published`. RELEASING.md says a new PyPI project needs a pending publisher first. Refs OliviaDB/oliviadb#534
+
 ### Changed
 
 - Every Python adapter's tests run on exact, hashed framework versions (`requirements-test.in` and `requirements-test.txt` per adapter, `tools/refresh_pins.py` recompiles them), and a kept test environment is rebuilt when its pins change; the nightly `adapters-latest` workflow reports when a newer framework release breaks an adapter.
