@@ -17,7 +17,7 @@ from google.adk.sessions.session import Session
 from google.genai import types
 from oliviadb import OliviaDbClient
 
-from ._ids import _component
+from ._ids import _component, _legacy_shaped, adopt_legacy
 
 MAX_RESULTS = 10
 
@@ -61,10 +61,20 @@ class OliviaDBMemoryService(BaseMemoryService):
         drops memories scoring below it (reciprocal rank fusion scores, about 0.01 to 0.05)."""
         self.c = client
         self.root = list(root)
+        self._adopted: set[tuple[str, frozenset[str] | None]] = set()
         self.only_matches = only_matches
         self.min_score = min_score
 
+    def _adopt(self, app: str, ids: set[str] | None) -> None:
+        """Ids of 0.5.5 that begin with one "~" are stored under another name in 0.6.0: they are
+        moved to it before the first use of the id (OliviaDB/oliviadb#537). ``ids`` None: every id of the app."""
+        key = (app, None if ids is None else frozenset(ids))
+        if (ids is None or ids) and key not in self._adopted:
+            adopt_legacy(self.c, self.root, app, ids)
+            self._adopted.add(key)
+
     def _p(self, app: str, *rest: str) -> list[str]:
+        self._adopt(app, {c for c in (app, *rest) if _legacy_shaped(c)})
         return [*self.root, *(_component(c) for c in (app, *rest))]
 
     def _deleted(self, app: str, user: str) -> set[str]:

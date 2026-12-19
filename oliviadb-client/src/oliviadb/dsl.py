@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar, cast, overload
 
-from . import InvalidRequestError, OliviaDbClient, OliviaDbError, _send_batch
+from . import ConditionFailedError, InvalidRequestError, OliviaDbClient, OliviaDbError, _send_batch
 from .native import NativeProtocolError
 
 __all__ = [
@@ -621,9 +621,10 @@ def decode(mt: ModelType[M], node: Json, layouts: Layouts | None = None) -> M:
         out[prop] = _read(v, key, f, True)
     if mt.twin and isinstance(key.get("~"), str):
         out["ordinal"] = key["~"]
-    # The node's path as the server named it: ``X.node()`` makes the typed path from it.
+    # The node's path as the server named it: ``X.node()`` makes the typed path from it. It is a
+    # ``ServerPath``, which ``dataclasses.replace(model, balance=..)`` keeps and a path put in by hand is not.
     if isinstance(v.get("path"), str) and "path" in getattr(mt.cls, "__dataclass_fields__", {}):
-        out["path"] = v["path"]
+        out["path"] = ServerPath(v["path"])
     _read_fields(v, mt.fields, out)
     if mt.children:
         kids = v.get("children")
@@ -635,6 +636,24 @@ def decode(mt: ModelType[M], node: Json, layouts: Layouts | None = None) -> M:
             for prop, (t, m) in mt.children.items():
                 out[prop] = [decode(m(), c, layouts) for c in kids.get(t) or []]
     return mt.cls(**out)
+
+
+class ServerPath(str):
+    """The path of a node as the server named it in the answer a model was read from. ``decode`` gives
+    every model one; a model's ``node()`` refuses a ``path`` that is not one (a model built by a program, a
+    path replaced with ``dataclasses.replace(model, path=...)``, a model made from JSON), at every
+    level of the path and also for a type with no key (OliviaDB/oliviadb#557)."""
+
+    __slots__ = ()
+
+
+def require_server_path(path: str | None, type_name: str) -> None:
+    """What a generated ``X.node()`` calls first: ``path`` is the server's, not one put in afterwards."""
+    if not isinstance(path, ServerPath):
+        raise RequestRefusedError(
+            f"{path}: not the path of the {type_name} node this model was read as (the model was built, or its path "
+            "changed after the read); read the node again instead of building the model"
+        )
 
 
 _LIMIT = re.compile(r"(?:(string|bytes)\((\d+)(?:,[^)]*)?\)|decimal\((\d+),(\d+)\)|(u?)int(\d+))")
@@ -1458,6 +1477,149 @@ class Cmp(Generic[T]):
         if all(v is None for v in (self.eq, self.ne, self.gt, self.ge, self.lt, self.le)):
             # `Cmp()` sent `{}` and checked nothing (OliviaDB/oliviadb#338).
             raise TypeError("Cmp() has no comparison: give one of eq, ne, gt, ge, lt, le")
+
+
+@dataclass(frozen=True)
+class Operand:
+    """A value of a comparison in a ``where`` or ``after`` that is computed from the node
+    (``fld``, ``neg``, ``plus``, ``minus``, ``coalesce``; spec ``native-protocol.md`` 4.11)."""
+
+    wire: Json
+
+
+def _operand(v: Any) -> Any:
+    """The wire form of an operand: a literal as ``to_json`` writes it, or an operand's own."""
+    if isinstance(v, Operand):
+        return v.wire
+    if isinstance(v, Cmp):
+        raise TypeError("a Cmp is a condition, not an operand")
+    return to_json(v)
+
+
+def fld(field: str | Field[Any, Any]) -> Operand:
+    """The value of a field of the same node (``{"field": name}``): ``Cmp(ge=fld("limit"))``. A field
+    of another node is not part of this version."""
+    return Operand({"field": field.name if isinstance(field, Field) else str(field)})
+
+
+def neg(x: Any) -> Operand:
+    """The negation of an integer, decimal or float64 operand."""
+    return Operand({"neg": _operand(x)})
+
+
+def plus(x: Any, y: Any, *more: Any) -> Operand:
+    """The sum of 2 to 8 operands (integers and decimals exact; integers and floats do not mix)."""
+    return Operand({"plus": [_operand(v) for v in (x, y, *more)]})
+
+
+def minus(x: Any, y: Any) -> Operand:
+    """``x`` minus ``y``."""
+    return Operand({"minus": [_operand(x), _operand(y)]})
+
+
+def coalesce(x: Any, y: Any, *more: Any) -> Operand:
+    """The first of 2 to 8 operands that is not absent: how a rule gives an absent field a value
+    (``balance >= -coalesce(overdraft, 0)``)."""
+    return Operand({"coalesce": [_operand(v) for v in (x, y, *more)]})
+
+
+@dataclass(frozen=True)
+class Named:
+    """A condition with a name, which the refusal repeats (``ConditionFailedError.condition_name``):
+    ``Named("open", {"status": "open"})``; the condition is a mapping of fields to a value or a
+    ``Cmp`` as in ``check``, whose values may be operands."""
+
+    name: str
+    cond: Mapping[str, Any]
+
+
+MAX_CONDITIONS = 16
+
+
+def _condition(t: ModelType[Any], what: str, where: Mapping[str, Any]) -> Json:
+    """One condition object: each field a value or a ``Cmp`` (all must hold); ``and``, ``or`` and
+    ``not`` nest conditions. A field the type does not have is refused before any request."""
+    w: Json = {}
+    for prop, x in where.items():
+        if prop in ("and", "or"):
+            w[prop] = [_condition(t, what, c) for c in x]
+            continue
+        if prop == "not":
+            w[prop] = _condition(t, what, x)
+            continue
+        f = t.fields.get(prop)
+        if f is None:
+            raise RequestRefusedError(f"{what}: {t.tpath} has no field {prop}")
+        if x is None:
+            raise RequestRefusedError(
+                f"{what}: {prop} is None, which checks nothing; give a value or a Cmp (a field that must be "
+                "absent cannot be expressed: leave it out)"
+            )
+        if isinstance(x, Cmp):
+            w[f.name] = {k: _operand(v) for k, v in vars(x).items() if v is not None}
+        else:
+            w[f.name] = _operand(x)
+    return w
+
+
+def _condition_list(t: ModelType[Any], what: str, conds: Any) -> list[Json]:
+    items = [conds] if isinstance(conds, (Named, Mapping)) else list(conds)
+    if not items:
+        raise RequestRefusedError(f"{what}: no condition given")
+    if len(items) > MAX_CONDITIONS:
+        raise RequestRefusedError(f"{what}: at most {MAX_CONDITIONS} conditions, not {len(items)}")
+    out: list[Json] = []
+    for c in items:
+        if isinstance(c, Named):
+            if not c.name:
+                raise RequestRefusedError(f"{what}: a condition's name is not empty")
+            out.append({"name": c.name, "cond": _condition(t, what, c.cond)})
+        elif isinstance(c, Mapping):
+            out.append(_condition(t, what, c))
+        else:
+            raise TypeError(f"{what}: a condition is a Named or a mapping of fields, not {type(c).__name__}")
+    return out
+
+
+def _guards(
+    t: ModelType[Any],
+    *,
+    where: Any = None,
+    after: Any = None,
+    if_version: Any = None,
+    scope: str | None = None,
+    returning: Any = None,
+) -> Json:
+    """The members of an update or delete operation that state what must hold in the same transaction
+    (``where``: the node as it is; ``after``: as the update leaves it; ``if_version``: the node has not
+    changed since that version, with ``scope`` ``"aggregate"`` nor anything below it; ``returning``: ``True``
+    or the names of the fields whose values after the update the answer holds). Spec ``native-protocol.md``
+    4.11. Empty when none is given."""
+    g: Json = {}
+    if where is not None:
+        g["where"] = _condition_list(t, "where", where)
+    if after is not None:
+        g["after"] = _condition_list(t, "after", after)
+    if if_version is not None:
+        g["if_version"] = to_json(if_version)
+    if scope is not None:
+        if scope not in ("node", "aggregate"):
+            raise ValueError("scope is 'node' or 'aggregate'")
+        if if_version is None:
+            raise ValueError("scope needs if_version")
+        g["scope"] = scope
+    if returning is not None and returning is not False:
+        if returning is True:
+            g["returning"] = True
+        else:
+            names = []
+            for n in returning:
+                f = t.fields.get(n)
+                if f is None:
+                    raise RequestRefusedError(f"returning: {t.tpath} has no field {n}")
+                names.append(f.name)
+            g["returning"] = names
+    return g
 
 
 @dataclass(frozen=True)
@@ -2602,17 +2764,55 @@ class Db:
         return _written((yield _req("txn", {"ops": [{"op": "put", "path": path.text, **body}]})))
 
     @_sansio
-    def update(self, p: Updatable[M, P], patch: P) -> Written:  # type: ignore[misc]
-        return _written((yield _req("write", "PATCH", _stable(p), _patch_body(p.type, patch))))
+    def update(  # type: ignore[misc]
+        self,
+        p: Updatable[M, P],
+        patch: P,
+        *,
+        where: Any = None,
+        after: Any = None,
+        if_version: Any = None,
+        scope: str | None = None,
+        returning: Any = None,
+    ) -> Written:
+        """Change fields of a node. Conditions are stated in the write, in the same transaction and with no
+        read before it (a server of 0.6.0 or later; the profile must grant a ``get`` of the node):
+        ``where`` (a ``Named`` or a mapping, or a list of up to 16: the node as it is), ``after`` (the same,
+        as the update leaves it), ``if_version`` (the node has not changed since that version; ``scope="aggregate"``
+        also nothing below it) and ``returning`` (``True`` or field names: their values after the update are
+        in ``Written.values``). A refusal is a ``ConditionFailedError`` or a ``StaleRecordError``
+        (``native-protocol.md`` 4.11)."""
+        path = _stable(p)
+        body = _patch_body(p.type, patch)
+        g = _guards(p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning)
+        if g:
+            # One operation of a transaction: its answer holds the values ``returning`` asks for (the
+            # answer of a single PATCH does not).
+            return _written((yield _req("txn", {"ops": [{"op": "update", "path": path.text, **body, **g}]})))
+        return _written((yield _req("write", "PATCH", path, body)))
 
     @_sansio
-    def delete(self, p: Deletable[M], *, if_exists: bool = False) -> Written:  # type: ignore[misc]
-        """``if_exists``: a missing node deletes nothing instead of answering 404 (in a transaction)."""
+    def delete(  # type: ignore[misc]
+        self,
+        p: Deletable[M],
+        *,
+        if_exists: bool = False,
+        where: Any = None,
+        if_version: Any = None,
+        scope: str | None = None,
+    ) -> Written:
+        """``if_exists``: a missing node deletes nothing instead of answering 404 (in a transaction).
+        ``where``, ``if_version`` and ``scope`` as for ``update`` (a delete has no ``after``)."""
         _stable(p)
-        if if_exists:
-            return Written(
-                _version((yield _req("txn", {"ops": [{"op": "delete", "path": p.path.text, "if_exists": True}]})))
-            )
+        g = _guards(p.type, where=where, if_version=if_version, scope=scope)
+        if if_exists or g:
+            # A transaction of one operation: the body of an HTTP DELETE is not where every server
+            # reads conditions from.
+            op: Json = {"op": "delete", "path": p.path.text, **g}
+            if if_exists:
+                op["if_exists"] = True
+            v = yield _req("txn", {"ops": [op]})
+            return _written(v) if g else Written(_version(v))
         return _written((yield _req("write", "DELETE", p.path, {})))
 
     def watch(self, *paths: Watchable[C], from_: str = "now", limit: int | None = None) -> Changes[C]:
@@ -2752,7 +2952,12 @@ class Db:
             except OliviaDbError as e:
                 # A failed ``check`` names the field and fails again the same way: only
                 # ``unchanged`` runs again.
-                if e is last or e.status != 412 or e.problem.get("field") is not None:
+                if (
+                    e is last
+                    or e.status != 412
+                    or e.problem.get("field") is not None
+                    or isinstance(e, ConditionFailedError)  # the condition would fail again
+                ):
                     raise
                 last = e
                 failed_ops = t.ops
@@ -2833,11 +3038,37 @@ class Txn:
         path, body = _insert_op(c, new, None)
         self._add({"op": "put", "path": path.text, **body})
 
-    def update(self, p: Updatable[M, P], patch: P) -> None:
-        self._add({"op": "update", "path": _stable(p).text, **_patch_body(p.type, patch)})
+    def update(
+        self,
+        p: Updatable[M, P],
+        patch: P,
+        *,
+        where: Any = None,
+        after: Any = None,
+        if_version: Any = None,
+        scope: str | None = None,
+        returning: Any = None,
+    ) -> None:
+        """An update; ``where``, ``after``, ``if_version``, ``scope`` and ``returning`` as for ``Db.update``."""
+        path = _stable(p).text
+        g = _guards(p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning)
+        self._add({"op": "update", "path": path, **_patch_body(p.type, patch), **g})
 
-    def delete(self, p: Deletable[M], *, if_exists: bool = False) -> None:
-        op: Json = {"op": "delete", "path": _stable(p).text}
+    def delete(
+        self,
+        p: Deletable[M],
+        *,
+        if_exists: bool = False,
+        where: Any = None,
+        if_version: Any = None,
+        scope: str | None = None,
+    ) -> None:
+        """A delete; ``where``, ``if_version`` and ``scope`` as for ``Db.delete``."""
+        op: Json = {
+            "op": "delete",
+            "path": _stable(p).text,
+            **_guards(p.type, where=where, if_version=if_version, scope=scope),
+        }
         if if_exists:
             op["if_exists"] = True
         self._add(op)
@@ -2863,16 +3094,30 @@ class Txn:
                 w[f.name] = to_json(x)
         self._add({"op": "check", "path": p.path.text, "where": w})
 
-    def update_as(self, p: Updatable[M, P], patch: P, name: str, field: str) -> Bound:
+    def update_as(
+        self,
+        p: Updatable[M, P],
+        patch: P,
+        name: str,
+        field: str,
+        *,
+        where: Any = None,
+        after: Any = None,
+        if_version: Any = None,
+        scope: str | None = None,
+        returning: Any = None,
+    ) -> Bound:
         """An update whose ``add`` of one field is bound to ``name`` (letters, digits, ``_``) for
-        later operations of this transaction; the new value is ``bound.value_in(answer)``."""
+        later operations of this transaction; the new value is ``bound.value_in(answer)``. The
+        conditions and ``returning`` are as for ``Db.update``."""
         _stable(p)
+        g = _guards(p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning)
         body = _patch_body(p.type, cast(Patch, patch))
         f = p.type.fields.get(field)
         wire = f.name if f is not None else field
         if wire not in (body.get("add") or {}):
             raise RequestRefusedError(f"update_as: the patch has no add of {field}")
-        self._add({"op": "update", "path": p.path.text, **body, "as": {name: wire}})
+        self._add({"op": "update", "path": p.path.text, **body, **g, "as": {name: wire}})
         self._names.add(name)
         return Bound(name, len(self.ops) - 1, wire)
 

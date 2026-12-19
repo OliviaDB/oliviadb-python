@@ -20,12 +20,14 @@ fi
 "$VENVS/lint/bin/ruff" format --check .
 python3 tools/check_install_docs.py
 python3 tools/check_publish_list.py
-python3 -m unittest tools/test_free_port.py tools/test_adapter_docs.py tools/test_project_urls.py
-MYPYPATH=oliviadb-client/src "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py oliviadb-client/tests/typecheck_aio.py
+python3 -m unittest tools/test_free_port.py tools/test_spawn_server.py tools/test_adapter_docs.py tools/test_project_urls.py
+MYPYPATH=oliviadb-client/src "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py tools/embedded_wheels.py oliviadb-client/tests/typecheck_aio.py
 step "decoder fuzzing (Hypothesis)"
 (cd oliviadb-client && PYTHONPATH=src "$VENVS/lint/bin/python" -m unittest -v tests.test_fuzz)
 step "live server"
 . tools/test-server.sh
+step "embedded library"
+. tools/embedded-lib.sh
 step oliviadb-client
 (cd oliviadb-client && python3 -m unittest discover -s tests -v)
 step "native example"
@@ -42,6 +44,22 @@ rm -rf "$_wheels"
 _py=$(cd "$VENVS/dli/bin" && pwd)/python
 (cd oliviadb-dli/tests && env -u OLIVIADB_DLI_LIB OLIVIADB_REQUIRE_DLI=1 OLIVIADB_REQUIRE_BUNDLED=1 \
   "$_py" -m unittest -v test_basic test_randomizer test_call_layout test_replace test_call_group)
+step oliviadb-embedded
+# The wheel of oliviadb-embedded carrying the library, installed with the client in its own environment: the
+# tests find the library in oliviadb/_native/ (OLIVIADB_EMBEDDED_LIB unset), as a user's would.
+_wheels=$(mktemp -d)
+env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE python3 tools/embedded_wheels.py --local "$OLIVIADB_EMBEDDED_LIB" "$_wheels"
+python3 -m venv "$VENVS/embedded"
+env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE "$VENVS/embedded/bin/python" -m pip install -q --disable-pip-version-check --force-reinstall ./oliviadb-client
+env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE "$VENVS/embedded/bin/python" -m pip install -q --disable-pip-version-check --force-reinstall --no-deps "$_wheels"/*.whl
+rm -rf "$_wheels"
+_py=$(cd "$VENVS/embedded/bin" && pwd)/python
+# (the test is run from a copy elsewhere: beside the checkout it would put the source tree first on sys.path)
+_t=$(mktemp -d)
+cp oliviadb-client/tests/test_embedded.py "$_t/"
+(cd "$_t" && env -u OLIVIADB_EMBEDDED_LIB "$_py" -c "import oliviadb.embedded as e; p = e.library_path(); assert '_native' in str(p), p; print('embedded library:', p)" &&
+  env -u OLIVIADB_EMBEDDED_LIB OLIVIADB_REQUIRE_EMBEDDED=1 "$_py" -m unittest -v test_embedded)
+rm -rf "$_t"
 step adapters
 python3 adapters/run_tests.py --venvs "$VENVS"
 step "adapter types"

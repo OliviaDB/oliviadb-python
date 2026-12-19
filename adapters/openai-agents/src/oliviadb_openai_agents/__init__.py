@@ -4,7 +4,7 @@ OliviaDB: the conversation items of a session are OliviaDB agent-state documents
 order, so a session survives processes and is shared by every worker that can reach OliviaDB.
 
     from agents import Agent, Runner
-    from oliviadb import OliviaDbClient
+    from oliviadb import OliviaDbClient, OliviaDbError
     from oliviadb_openai_agents import OliviaDBSession
     session = OliviaDBSession("user-42", OliviaDbClient(url, token=...))
     await Runner.run(agent, "Hello", session=session)
@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from agents.memory.session_settings import SessionSettings, resolve_session_limit
-from oliviadb import OliviaDbClient
+from oliviadb import OliviaDbClient, OliviaDbError
 
 __all__ = ["OliviaDBSession"]
 
@@ -42,6 +42,36 @@ def _component(s: str) -> str:
     return "~" if s == "" else "~" + s if s.startswith("~") else s
 
 
+def _legacy_shaped(c: str) -> bool:
+    """An id of 0.5.5 that 0.6.0 stores under another name: it begins with exactly one "~" (0.5.5
+    stored every id as it was; 0.6.0 gives "~x" the name "~~x" and keeps "~x" free, so a component
+    of this shape was written by 0.5.5 and by nothing else). An id "~~x" or "~" has the same stored
+    name in both versions as another id of 0.6.0 ("~x" or ""): they cannot be told apart and stay."""
+    return len(c) > 1 and c[0] == "~" and c[1] != "~"
+
+
+def _adopt_legacy(c: OliviaDbClient, root: Sequence[str], legacy: str) -> int:
+    """Move the documents 0.5.5 stored under the component ``legacy`` to the name 0.6.0 reads
+    (OliviaDB/oliviadb#537): each is put if absent under the new name, then deleted. A document in
+    the way with another value is an error and nothing is deleted for it. Returns how many moved."""
+    old, new = [*root, legacy], [*root, _component(legacy)]
+    moved = 0
+    for item in list(c.iter_state_list(old)):
+        try:
+            c.state_put(new, item["key"], item["value"], expected_revision=0, index=False)
+        except OliviaDbError as e:
+            if e.status not in (409, 412):
+                raise
+            there = c.state_get(new, item["key"])
+            if there is None or there["value"] != item["value"]:
+                raise RuntimeError(
+                    f"cannot move {old}/{item['key']} to {new}: another document is there (OliviaDB/oliviadb#537)"
+                ) from None
+        c.state_delete(old, item["key"])
+        moved += 1
+    return moved
+
+
 class OliviaDBSession:
     """An `agents.memory.Session` (the protocol, which `isinstance(s, Session)` checks); not a
     subclass of `SessionABC`, which the SDK documents as for its internal use."""
@@ -58,10 +88,21 @@ class OliviaDBSession:
         self.session_id = session_id
         self.session_settings = session_settings
         self.c = client
-        self.ns = [*list(root), _component(session_id)]
+        self._root = list(root)
+        self.ns = [*self._root, _component(session_id)]
         self.ttl_ms = ttl_ms
+        self._adopted = not _legacy_shaped(session_id)
+
+    def _adopt(self) -> None:
+        """The items 0.5.5 stored under an id of the form "~x" are moved to the name 0.6.0 reads
+        before the first use (OliviaDB/oliviadb#537)."""
+        if not self._adopted:
+            with _lock(self.ns):
+                _adopt_legacy(self.c, self._root, self.session_id)
+            self._adopted = True
 
     def _get(self, limit: int | None) -> list[Any]:
+        self._adopt()
         n = resolve_session_limit(limit, self.session_settings)
         if n is None:
             return [i["value"] for i in self.c.iter_state_list(self.ns)]
@@ -76,6 +117,7 @@ class OliviaDBSession:
 
     async def add_items(self, items: list[Any]) -> None:
         def add():
+            self._adopt()
             # A batch that fails part way leaves nothing behind (SQLiteSession writes a batch in one
             # transaction): the items already appended are deleted again before the error is raised.
             with _lock(self.ns):
@@ -93,6 +135,7 @@ class OliviaDBSession:
 
     async def pop_item(self) -> Any | None:
         def pop():
+            self._adopt()
             # Two workers popping at once must not both get the newest item: the delete says
             # whether this caller removed it (SQLiteSession claims the tail in one statement).
             while True:
@@ -105,4 +148,8 @@ class OliviaDBSession:
         return await asyncio.to_thread(pop)
 
     async def clear_session(self) -> None:
-        await asyncio.to_thread(self.c.state_clear, self.ns)
+        def clear():
+            self._adopt()
+            self.c.state_clear(self.ns)
+
+        await asyncio.to_thread(clear)

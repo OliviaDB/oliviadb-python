@@ -103,6 +103,82 @@ def test_from_texts_and_document_roundtrip() -> None:
     s.delete()
 
 
+def test_mismatched_list_lengths_are_a_value_error(topics: OliviaDBVectorStore) -> None:
+    # The same refusal as langchain-core's InMemoryVectorStore (ValueError naming the lengths), not a bare IndexError.
+    with pytest.raises(ValueError, match=r"Got 1 metadatas and 2 texts"):
+        topics.add_texts(["cat", "dog"], [{"a": 1}])
+    with pytest.raises(ValueError, match=r"Got 1 ids and 2 texts"):
+        topics.add_texts(["cat", "dog"], ids=["only"])
+    with pytest.raises(ValueError, match=r"Got 3 metadatas and 2 texts"):
+        asyncio.run(topics.aadd_texts(["cat", "dog"], [{}, {}, {}]))
+    assert topics.get_by_ids(["only"]) == []
+
+
+def test_inputs_are_checked_before_any_request(topics: OliviaDBVectorStore) -> None:
+    import datetime
+
+    for bad in ("a\x00b", "a\x01b"):
+        with pytest.raises(ValueError, match="id must be"):
+            topics.add_texts(["cat"], ids=[bad])
+    with pytest.raises(ValueError, match="metadata"):
+        topics.add_texts(["cat"], [{"when": datetime.datetime(2026, 1, 1)}], ids=["dt"])
+    with pytest.raises(ValueError, match="finite"):
+        topics.similarity_search_by_vector([float("nan"), 0.0, 1.0])
+    with pytest.raises(ValueError, match="finite"):
+        asyncio.run(topics.asimilarity_search_with_score_by_vector([float("inf"), 0.0, 1.0]))
+    assert topics.get_by_ids(["dt"]) == []
+
+
+def test_relevance_scores_are_in_zero_to_one(topics: OliviaDBVectorStore) -> None:
+    # Cosine similarity runs from -1 to 1; LangChain wants relevance in [0, 1] (the cosine is mapped to (1 + c) / 2).
+    from langchain_core.embeddings import FakeEmbeddings
+
+    class Flip(FakeEmbeddings):
+        def embed_query(self, text: str) -> list[float]:
+            return [-1.0, 0.0, 0.0] if text == "flip" else [1.0, 0.0, 0.0]
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [self.embed_query(t) for t in texts]
+
+    s = OliviaDBVectorStore(client(), Flip(size=3), namespace=("lcrel", uuid.uuid4().hex))
+    s.add_texts(["same", "flip"], ids=["same", "flip"])
+    raw = {d.id: sc for d, sc in s.similarity_search_with_score("same", k=2)}
+    assert raw["same"] == pytest.approx(1.0) and raw["flip"] == pytest.approx(-1.0)
+    rel = {d.id: sc for d, sc in s.similarity_search_with_relevance_scores("same", k=2)}
+    assert rel["same"] == pytest.approx(1.0) and rel["flip"] == pytest.approx(0.0)
+    s.delete()
+
+
+def test_async_clients_are_closed(topics: OliviaDBVectorStore) -> None:
+    async def go() -> None:
+        async with topics:
+            await topics.asimilarity_search("alps", k=1)
+            http = topics._async.get()._http
+            assert not http.is_closed
+        assert http.is_closed
+        # Used again after a close, the store makes a new client for the loop.
+        assert [d.id for d in await topics.asimilarity_search("alps", k=1)]
+        await topics.aclose()
+
+    asyncio.run(go())
+
+
+def test_max_marginal_relevance(topics: OliviaDBVectorStore) -> None:
+    # Carbonell and Goldstein's MMR (the definition langchain-core's maximal_marginal_relevance implements): the
+    # first pick is the nearest, each next one maximises lambda * sim(query) - (1 - lambda) * max sim(picked).
+    # Query "cat alps" = [1, 0, 1]: d = [1, 0, 1] is nearest; b (peanut) is orthogonal to it, so with lambda 0
+    # b is the most different; with lambda 1 the order is by similarity alone (d, then a or c).
+    div = topics.max_marginal_relevance_search("cat alps", k=2, fetch_k=4, lambda_mult=0.0)
+    assert [d.id for d in div] == ["d", "b"]
+    near = topics.max_marginal_relevance_search("cat alps", k=3, fetch_k=4, lambda_mult=1.0)
+    assert near[0].id == "d" and {d.id for d in near[1:]} == {"a", "c"}
+    assert [d.id for d in topics.max_marginal_relevance_search("cat alps", k=1, filter={"kind": "pet"})] == ["d"]
+    got = asyncio.run(topics.amax_marginal_relevance_search("cat alps", k=2, fetch_k=4, lambda_mult=0.0))
+    assert [d.id for d in got] == ["d", "b"]
+    retr = topics.as_retriever(search_type="mmr", search_kwargs={"k": 2, "fetch_k": 4, "lambda_mult": 0.0})
+    assert [d.id for d in retr.invoke("cat alps")] == ["d", "b"]
+
+
 class TestHistory:
     def setup_method(self) -> None:
         self.root = ("lchist", uuid.uuid4().hex)
@@ -139,3 +215,46 @@ class TestHistory:
     def test_empty_session_id_is_refused(self) -> None:
         with pytest.raises(ValueError):
             OliviaDBChatMessageHistory(client(), "")
+
+    def test_session_id_with_control_bytes_is_refused_before_a_request(self) -> None:
+        for bad in ("a\x00b", "a\x01b"):
+            with pytest.raises(ValueError, match="NUL and U\\+0001"):
+                OliviaDBChatMessageHistory(client(), bad, root=self.root)
+
+
+def test_store_sees_and_deletes_only_its_own_namespace() -> None:
+    # Refs OliviaDB/oliviadb#548: a namespace is the way to keep stores apart; the server's search reads
+    # a namespace prefix and delete(prefix=True) removes everything below it, so the store narrows both.
+    c = client()
+    emb = DeterministicFakeEmbedding(size=8)
+    base = ("lcnest", uuid.uuid4().hex)
+    parent = OliviaDBVectorStore(c, emb, namespace=base)
+    child = OliviaDBVectorStore(c, emb, namespace=(*base, "child"))
+    try:
+        parent.add_texts(["cat parent"])
+        child.add_texts(["cat child"])
+        assert [d.page_content for d in parent.similarity_search("cat", k=5)] == ["cat parent"]
+        assert [d.page_content for d in child.similarity_search("cat", k=5)] == ["cat child"]
+        parent.delete()
+        assert [d.page_content for d in child.similarity_search("cat", k=5)] == ["cat child"]
+        assert parent.similarity_search("cat", k=5) == []
+    finally:
+        child.delete()
+        parent.delete()
+
+
+def test_history_clear_leaves_nested_histories() -> None:
+    # Refs OliviaDB/oliviadb#548
+    root = ("lcnest", uuid.uuid4().hex)
+    outer = OliviaDBChatMessageHistory(client(), "s", root=root)
+    inner = OliviaDBChatMessageHistory(client(), "t", root=(*root, "s"))
+    try:
+        outer.add_messages([HumanMessage("outer")])
+        inner.add_messages([HumanMessage("inner")])
+        assert [m.content for m in outer.messages] == ["outer"]
+        outer.clear()
+        assert outer.messages == []
+        assert [m.content for m in inner.messages] == ["inner"]
+    finally:
+        inner.clear()
+        outer.clear()

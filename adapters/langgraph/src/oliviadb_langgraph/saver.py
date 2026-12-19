@@ -76,7 +76,10 @@ def _seq(n: int) -> str:
 def _thread_id(config: RunnableConfig) -> str:
     """The thread id of a config, refused up front when the server could not keep it: it becomes a
     namespace component, which must be non-empty and without the bytes 0 and 1."""
-    t = config["configurable"]["thread_id"]
+    return _check_thread(config["configurable"]["thread_id"])
+
+
+def _check_thread(t: Any) -> str:
     if not isinstance(t, str) or t == "" or "\x00" in t or "\x01" in t:
         raise ValueError(f"thread_id must be a non-empty string without NUL and U+0001, got {t!r}")
     return t
@@ -653,6 +656,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
     # ---- delete, copy, prune -----------------------------------------------------------------
 
     async def _delete_thread(self, io: Any, thread_id: str) -> None:
+        _check_thread(thread_id)
         # The checkpoints go first: a thread that is half deleted has no checkpoint to resume from.
         for kind in ("ckpt", "claims", "writes", "blobs", "parts", "te", "tr"):
             await io.state_delete(self._p(kind, thread_id), prefix=True)
@@ -683,6 +687,8 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
                     await self._drop_parts(io, thread_ns[0], _unns(thread_ns[1]), {h["key"]})
 
     async def _copy_thread(self, io: Any, src: str, dst: str) -> None:
+        _check_thread(src)
+        _check_thread(dst)
         # Data before the checkpoints that point at it, so the target never shows a checkpoint
         # whose values are missing.
         for kind in ("parts", "blobs", "writes", "tr", "te", "claims", "ckpt"):
@@ -694,6 +700,8 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
     async def _prune(self, io: Any, thread_ids: Sequence[str], strategy: str) -> None:
         if strategy not in ("keep_latest", "delete"):
             raise ValueError(f"unknown prune strategy {strategy!r}")
+        for thread in thread_ids:  # all of them first: a bad one must not leave the others half done
+            _check_thread(thread)
         for thread in thread_ids:
             if strategy == "delete":
                 await self._delete_thread(io, thread)

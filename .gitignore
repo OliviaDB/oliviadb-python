@@ -9,3 +9,9 @@ dist/
 oliviadb-dli/src/oliviadb_dli/lib/
 oliviadb-dli/LICENSE-native.md
 oliviadb-dli/THIRD_PARTY-native.md
+# The library and its licence files the oliviadb-embedded wheels carry (tools/embedded_wheels.py, check.sh)
+oliviadb-embedded/src/oliviadb/_native/*.so
+oliviadb-embedded/src/oliviadb/_native/*.dylib
+oliviadb-embedded/src/oliviadb/_native/*.dll
+oliviadb-embedded/LICENSE-native.md
+oliviadb-embedded/THIRD_PARTY-native.md

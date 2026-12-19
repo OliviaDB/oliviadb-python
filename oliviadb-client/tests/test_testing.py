@@ -331,6 +331,28 @@ class ServerProcess(unittest.TestCase):
             srv.start()
         self.assertIsNone(srv._dir, "the directory of a failed start is removed")
 
+    def test_a_port_range_of_two_ports_includes_its_upper_bound(self) -> None:
+        # OliviaDB/oliviadb#571: the range's bounds are both candidates; the start then fails only because
+        # the binary does not exist, not because "no free port" was found.
+        import socket
+
+        low = 18400
+        while True:
+            with socket.socket() as a, socket.socket() as b:
+                try:
+                    a.bind(("127.0.0.1", low))
+                    b.bind(("127.0.0.1", low + 1))
+                    break
+                except OSError:
+                    low += 2
+        srv = OliviaDbServer("/nonexistent/oliviadb-server", name="olv-range", port_range=(low, low + 1))
+        with self.assertRaises((OSError, subprocess.CalledProcessError)):
+            srv.start()
+        self.assertEqual({srv._http_port, srv._native_port}, {low, low + 1})
+        # a relative path to the binary is made absolute: the server starts in its own directory
+        self.assertTrue(os.path.isabs(OliviaDbServer("./bin/oliviadb-server")._binary))
+        self.assertEqual(OliviaDbServer("oliviadb-server")._binary, "oliviadb-server")
+
     def test_the_configuration_is_ephemeral_with_the_digest_of_the_key(self) -> None:
         srv = OliviaDbServer("bin", schema=SCHEMA)
         cfg = json.loads(srv._config())

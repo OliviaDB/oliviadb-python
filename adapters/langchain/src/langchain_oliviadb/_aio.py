@@ -102,6 +102,15 @@ class _StateOps:
             {"namespace": list(namespace), "after": after, "limit": limit, "reverse": reverse or None},
         )
 
+    async def state_clear(self, namespace: list[str]) -> int:
+        """Delete every document of this namespace and of no other (``state_delete(..., prefix=True)``
+        also deletes the namespaces below it). Returns how many were deleted."""
+        keys = [i["key"] for i in await self.state_list_all(namespace)]
+        n = 0
+        for k in keys:
+            n += await self.state_delete(namespace, k)
+        return n
+
     async def state_list(
         self, namespace: list[str], after: str | None = None, limit: int = 100, reverse: bool = False
     ) -> list[dict[str, Any]]:
@@ -158,9 +167,13 @@ class _StateOps:
         offset: int = 0,
         limit: int = 10,
         only_matches: bool | None = None,
+        exact: bool = False,
     ) -> list[dict[str, Any]]:
         """``limit`` hits after ``offset``: pages are followed by the server's cursors, so any offset
-        and limit are read as far as needed (a page is at most 1000)."""
+        and limit are read as far as needed (a page is at most 1000). The server searches a namespace
+        prefix; with ``exact`` only the documents of ``namespace_prefix`` itself are counted (the ones
+        of namespaces below it are dropped from each page, and ``offset`` and ``limit`` count what is
+        left)."""
         out: list[dict[str, Any]] = []
         after: str | None = None
         skip = offset
@@ -179,11 +192,12 @@ class _StateOps:
                 },
             )
             items = r["items"]
+            kept = [i for i in items if list(i.get("namespace", [])) == list(namespace_prefix)] if exact else items
             if skip:
-                take = items[skip:]
-                skip = max(0, skip - len(items))
+                take = kept[skip:]
+                skip = max(0, skip - len(kept))
             else:
-                take = items
+                take = kept
             out.extend(take[: limit - len(out)])
             after = r.get("next")
             if not after or not items:
@@ -326,3 +340,9 @@ class AsyncStates:
         if c is None:
             c = self._by_loop[loop] = AsyncStateClient.of(self.client)
         return c
+
+    async def aclose(self) -> None:
+        """Closes the client of the running event loop and forgets it."""
+        c = self._by_loop.pop(asyncio.get_running_loop(), None)
+        if c is not None:
+            await c.aclose()

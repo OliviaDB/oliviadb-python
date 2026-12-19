@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# The wheels for Linux x86_64/aarch64 and macOS arm64/x86_64 carry liboliviadb_embedded_ffi in
+# oliviadb/_native/ (tools/embedded_wheels.py puts it there from the core's GitHub Release), next to the
+# oliviadb package, which finds it there (oliviadb.embedded). The sdist carries no library
+# (oliviadb.embedded then loads OLIVIADB_EMBEDDED_LIB).
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oliviadb-embedded"
+version = "0.6.0"
+description = "The OliviaDB aggregate engine in the Python process, for tests and tools: the native library of oliviadb.embedded"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "*-native.md"]
+requires-python = ">=3.10"
+dependencies = ["oliviadb==0.6.0"]
+
+[project.urls]
+Homepage = "https://olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/embedded-aggregates/"
+Source = "https://github.com/OliviaDB/oliviadb-python"
+Changelog = "https://github.com/OliviaDB/oliviadb/releases"
+"Binding changes" = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/OliviaDB/oliviadb/issues"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["oliviadb._native"]
+
+[tool.setuptools.package-data]
+"oliviadb._native" = ["*.so", "*.dylib", "*.dll"]

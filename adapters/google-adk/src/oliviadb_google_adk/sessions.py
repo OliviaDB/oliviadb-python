@@ -9,6 +9,11 @@ State documents are updated with compare-and-set on their version (retried). An 
 appended with one compare-and-set of the session document, which carries a revision: a Session
 object that is behind storage (another writer appended since it was loaded) gets ADK's
 StaleSessionError, as ADK's persistent services raise, and its event is not stored.
+  <root>/<app>/delivered/<user>/<session> a claim per delivered event (content hash, 24 h)
+An event is claimed first; the session document lists the claims it has applied (the last 64). A
+delivery that finds its claim there is a re-delivery and is ignored. One that finds the claim
+without the session document having taken it (the connection dropped after the event append)
+finishes that write instead, once the claim is older than CLAIM_GRACE_S (OliviaDB/oliviadb#535).
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -30,7 +36,7 @@ from google.adk.sessions.state import State
 from oliviadb import OliviaDbClient, OliviaDbError
 from pydantic_core import to_jsonable_python
 
-from ._ids import _component, _uncomponent
+from ._ids import _component, _legacy_shaped, _uncomponent, adopt_legacy
 
 try:
     from google.adk.errors._stale_session_error import StaleSessionError
@@ -44,6 +50,8 @@ STALE_MESSAGE = (
     "The session has been modified in storage since it was loaded. "
     "Please reload the session before appending more events."
 )
+DELIVERED_KEEP = 64  # claims a session document remembers as applied
+CLAIM_GRACE_S = 10.0  # how long a claim without a finished write is taken as one still in flight
 DELIVERED_TTL_MS = 24 * 3600 * 1000  # how long a delivered event is remembered, to ignore a re-delivery
 
 
@@ -77,12 +85,34 @@ def _mark(session: Session, revision: int) -> Session:
     return session
 
 
+def _append_lock(session: Session) -> asyncio.Lock:
+    """The lock that makes the appends of one ``Session`` object take turns (OliviaDB/oliviadb#536).
+    It lives on the object, so appends of two objects of one stored session still conflict (the one
+    behind gets StaleSessionError), and it is made again when the object is used from another loop."""
+    held = getattr(session, "_oliviadb_append_lock", None)
+    loop = asyncio.get_running_loop()
+    if held is None or held[0] is not loop:
+        held = (loop, asyncio.Lock())
+        session._oliviadb_append_lock = held  # type: ignore[attr-defined]
+    return held[1]
+
+
 class OliviaDBSessionService(BaseSessionService):
     def __init__(self, client: OliviaDbClient, *, root: Sequence[str] = ("google-adk",)):
         self.c = client
         self.root = list(root)
+        self._adopted: set[tuple[str, frozenset[str] | None]] = set()
+
+    def _adopt(self, app: str, ids: set[str] | None) -> None:
+        """Ids of 0.5.5 that begin with one "~" are stored under another name in 0.6.0: they are
+        moved to it before the first use of the id (OliviaDB/oliviadb#537). ``ids`` None: every id of the app."""
+        key = (app, None if ids is None else frozenset(ids))
+        if (ids is None or ids) and key not in self._adopted:
+            adopt_legacy(self.c, self.root, app, ids)
+            self._adopted.add(key)
 
     def _p(self, app: str, *rest: str) -> list[str]:
+        self._adopt(app, {c for c in (app, *rest) if _legacy_shaped(c)})
         return [*self.root, *(_component(c) for c in (app, *rest))]
 
     def _update(self, ns: list[str], key: str, change: Callable[[dict], dict]) -> dict:
@@ -91,7 +121,7 @@ class OliviaDBSessionService(BaseSessionService):
             cur = self.c.state_get(ns, key)
             new = change(dict(cur["value"]) if cur else {})
             try:
-                self.c.state_put(ns, key, new, expected_version=cur["version"] if cur else 0, index=False)
+                self.c.state_put(ns, key, new, expected_revision=cur["version"] if cur else 0, index=False)
                 return new
             except OliviaDbError as e:
                 if e.status != 409:
@@ -103,6 +133,7 @@ class OliviaDBSessionService(BaseSessionService):
         return d["value"] if d else {}
 
     def _user_state(self, app: str, user: str) -> dict:
+        self._adopt(app, {c for c in (app, user) if _legacy_shaped(c)})
         d = self.c.state_get(self._p(app, "users"), _component(user))
         return d["value"] if d else {}
 
@@ -118,6 +149,7 @@ class OliviaDBSessionService(BaseSessionService):
         if deltas["app"]:
             self._update(self._p(app, "app"), "state", lambda d: {**d, **deltas["app"]})
         if deltas["user"]:
+            self._adopt(app, {c for c in (app, user) if _legacy_shaped(c)})
             self._update(self._p(app, "users"), _component(user), lambda d: {**d, **deltas["user"]})
 
     # ---- sync implementations (run on worker threads) -----------------------------
@@ -127,7 +159,7 @@ class OliviaDBSessionService(BaseSessionService):
         deltas = _json_safe_delta(state or {})
         doc = {"state": deltas["session"], "last_update_time": __import__("time").time(), "revision": 0}
         try:
-            self.c.state_put(self._p(app, "sessions", user), sid, doc, expected_version=0, index=False)
+            self.c.state_put(self._p(app, "sessions", user), sid, doc, expected_revision=0, index=False)
         except OliviaDbError as e:
             if e.status == 409:
                 raise AlreadyExistsError(f"Session with id {sid} already exists.") from None
@@ -164,6 +196,7 @@ class OliviaDBSessionService(BaseSessionService):
 
     def _list(self, app: str, user: str | None) -> ListSessionsResponse:
         if user is None:
+            self._adopt(app, None)
             users = sorted({_uncomponent(n[-1]) for n in self.c.iter_state_namespaces(prefix=self._p(app, "sessions"))})
         else:
             users = [user]
@@ -217,38 +250,106 @@ class OliviaDBSessionService(BaseSessionService):
         claim = hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
         cns = self._p(app, "delivered", user, sid)
         try:
-            self.c.state_put(cns, claim, {"id": event.id}, expected_version=0, index=False, ttl_ms=DELIVERED_TTL_MS)
+            self.c.state_put(
+                cns,
+                claim,
+                {"id": event.id, "at": time.time()},
+                expected_revision=0,
+                index=False,
+                ttl_ms=DELIVERED_TTL_MS,
+            )
         except OliviaDbError as e:
             if e.status in (409, 412):
-                return False
+                return self._redelivered(session, event, doc, claim, cns, ens, sns)
             raise
         try:
-            self._write_event(session, event, doc, cur, ens, sns, sid, revision)
+            self._write_event(session, event, doc, cur, ens, sns, sid, revision, claim, cns, None)
         except BaseException:
             with contextlib.suppress(Exception):
                 self.c.state_delete(cns, claim)
             raise
         return True
 
-    def _write_event(self, session, event, doc, cur, ens, sns, sid, revision) -> None:
+    def _redelivered(self, session, event, doc, claim, cns, ens, sns) -> bool:
+        """The claim of this event exists. A write that finished is a re-delivery to ignore. A
+        write that was cut off (the connection dropped after the event was appended, so the clean-up
+        could not run either) is finished here: the session document did not take the claim, so the
+        event is found in the log (or appended) and the session document is written with the claim
+        in it (OliviaDB/oliviadb#535). Of several recoveries one wins the claim document."""
+        sid = session.id
+        while True:
+            mine = self.c.state_get(cns, claim)
+            if mine is None:  # expired between the two calls: the event is new again
+                return self._store_event(session, event, session.last_update_time)
+            if mine["value"].get("done"):
+                return False
+            cur = self.c.state_get(sns, sid)
+            if cur is None:
+                raise SessionNotFoundError(f"Session {sid} not found.")
+            if claim in cur["value"].get("delivered", []):
+                self._mark_done(cns, claim, event, mine["version"])
+                return False
+            # Another delivery may be in flight right now: it gets the grace time to finish
+            # before its claim is taken over, so that one event is never written twice.
+            wait = mine["value"].get("at", 0) + CLAIM_GRACE_S - time.time()
+            if wait <= 0:
+                break
+            time.sleep(min(wait, 0.2))
+        revision = int(cur["value"].get("revision", 0))
+        marker = getattr(session, "_storage_update_marker", None)
+        if marker is not None and marker != str(revision):
+            raise StaleSessionError(STALE_MESSAGE)
+        try:
+            self.c.state_put(
+                cns, claim, {"id": event.id, "at": time.time()}, expected_revision=mine["version"],
+                index=False, ttl_ms=DELIVERED_TTL_MS,
+            )  # fmt: skip
+        except OliviaDbError as e:
+            if e.status in (409, 412):
+                return False  # another delivery is finishing it
+            raise
+        key = next((i["key"] for i in self.c.iter_state_list(ens) if i["value"].get("id") == event.id), None)
+        self._write_event(session, event, doc, cur, ens, sns, sid, revision, claim, cns, key)
+        return True
+
+    def _mark_done(self, cns: list[str], claim: str, event: Event, version: int) -> None:
+        with contextlib.suppress(Exception):  # only a shortcut for later re-deliveries
+            self.c.state_put(
+                cns, claim, {"id": event.id, "done": True}, expected_revision=version, index=False,
+                ttl_ms=DELIVERED_TTL_MS,
+            )  # fmt: skip
+
+    def _write_event(self, session, event, doc, cur, ens, sns, sid, revision, claim, cns, key) -> None:
         app, user = session.app_name, session.user_id
-        key = self.c.state_append(ens, doc)["key"]
+        appended = key is None
+        if key is None:
+            key = self.c.state_append(ens, doc)["key"]
         deltas = _json_safe_delta(event.actions.state_delta if event.actions and event.actions.state_delta else {})
         new = {
             "state": {**cur["value"].get("state", {}), **deltas["session"]},
             "last_update_time": event.timestamp,
             "revision": revision + 1,
+            "delivered": [*cur["value"].get("delivered", []), claim][-DELIVERED_KEEP:],
         }
         try:
-            self.c.state_put(sns, sid, new, expected_version=cur["version"], index=False)
+            self.c.state_put(sns, sid, new, expected_revision=cur["version"], index=False)
         except BaseException as e:
-            with contextlib.suppress(Exception):  # the error below is the one to report
-                self.c.state_delete(ens, key)
+            if isinstance(e, OliviaDbError) and e.status == 409:
+                with contextlib.suppress(Exception):
+                    again = self.c.state_get(sns, sid)
+                    if again is not None and claim in again["value"].get("delivered", []):
+                        return  # a recovery of this event finished it: its entry stays
+            if appended:
+                with contextlib.suppress(Exception):  # the error below is the one to report
+                    self.c.state_delete(ens, key)
             if isinstance(e, OliviaDbError) and e.status == 409:
                 raise StaleSessionError(STALE_MESSAGE) from None
             raise
         _mark(session, revision + 1)
         self._apply_scoped(app, user, deltas)
+        done = self.c.state_get(cns, claim)
+        if done is not None:
+            self._mark_done(cns, claim, event, done["version"])
 
     # ---- BaseSessionService -----------------------------------------------------------
 
@@ -274,9 +375,16 @@ class OliviaDBSessionService(BaseSessionService):
     async def append_event(self, session: Session, event: Event) -> Event:
         if event.partial:
             return event
+        # One Session object takes one append at a time: each append's rollback and revision marker
+        # belong to the object, so appends that overlap would reject one another and undo each other's
+        # events.
+        async with _append_lock(session):
+            return await self._append_event(session, event)
+
+    async def _append_event(self, session: Session, event: Event) -> Event:
         if (
             await asyncio.to_thread(
-                self.c.state_get, self._p(session.app_name, "sessions", session.user_id), session.id
+                lambda: self.c.state_get(self._p(session.app_name, "sessions", session.user_id), session.id)
             )
             is None
         ):

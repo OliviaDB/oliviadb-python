@@ -827,11 +827,24 @@ class ReconnectingAsyncNativeClient:
             self._cur = c
             return c
 
-    async def _call(self, f: Callable[[AsyncNativeClient], Awaitable[_T]]) -> _T:
+    async def _call(self, f: Callable[[AsyncNativeClient], Awaitable[_T]], keyed: bool = False) -> _T:
         c = await self.connection()
         try:
             return await f(c)
         except OliviaDbError as e:
+            from . import OutcomeUnknownError
+
+            if isinstance(e, OutcomeUnknownError) and keyed and not self._closed:
+                # As ReconnectingNativeClient._call (OliviaDB/oliviadb#659).
+                from . import UnavailableError as _Unavail
+
+                try:
+                    return await f(await self.connection())
+                except _Unavail as e1:
+                    raise _outcome_unknown(
+                        f"the first copy got no answer and sending it again failed ({e1.detail})"
+                    ) from e
+
             # As ReconnectingNativeClient._call: only an Unavailable the client marked retryable is
             # sent again, and a connection that is still open is not replaced.
             from . import UnavailableError
@@ -860,7 +873,7 @@ class ReconnectingAsyncNativeClient:
         return await self._call(lambda c: c.search(aggregate, body))
 
     async def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
-        return await self._call(lambda c: c.txn(body))
+        return await self._call(lambda c: c.txn(body), keyed=bool(body.get("idempotency_key")))
 
     async def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return await self._call(lambda c: c.batch_get(body))

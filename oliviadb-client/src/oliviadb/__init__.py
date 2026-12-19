@@ -34,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast, overload
@@ -42,20 +43,29 @@ from ._tls import client_context
 
 __all__ = [
     "ChangeEvents",
+    "ConditionFailedError",
     "ConflictError",
+    "DuplicateKeyError",
     "Event",
     "ForbiddenError",
+    "GoneError",
+    "IdempotencyConflictError",
+    "IntegrityError",
     "InvalidRequestError",
     "NotFoundError",
+    "NotYetVisibleError",
     "OliviaDbClient",
     "OliviaDbError",
     "OutcomeUnknownError",
     "PreconditionFailedError",
     "ReconnectEvent",
+    "ReferencedError",
     "RequestEvent",
     "RetryEvent",
+    "StaleRecordError",
     "TraceparentSource",
     "UnavailableError",
+    "UniqueViolationError",
     "new_traceparent",
     "otel_traceparent",
     "path_template",
@@ -265,8 +275,14 @@ class OliviaDbError(Exception):
     ``NotFoundError``, ``ConflictError``, ``PreconditionFailedError``, ``ForbiddenError``,
     ``InvalidRequestError``, ``UnavailableError`` (not done: sending it again is safe) and
     ``OutcomeUnknownError`` (a write that was sent and whose answer did not come: read before you
-    write again). The problem's members are ``index``, ``existing``, ``grant``, ``limit``,
-    ``field`` and ``target``."""
+    write again). Refusals that say more are subclasses of those: ``ConditionFailedError`` (a
+    ``where`` or ``after`` of the write did not hold), ``StaleRecordError`` (the node changed since
+    ``if_version``), ``NotYetVisibleError`` (412), ``DuplicateKeyError``, ``UniqueViolationError``,
+    ``ReferencedError`` and ``IdempotencyConflictError`` (409), ``GoneError`` (410);
+    ``IntegrityError`` is the base of the ones about the data (``ConditionFailedError``,
+    ``DuplicateKeyError``, ``UniqueViolationError``, ``ReferencedError``). The problem's members are
+    ``index``, ``existing``, ``grant``, ``limit``, ``field``, ``target``, ``op_index``, ``reason``,
+    ``path``, ``phase``, ``condition_name``, ``condition_index``, ``since`` and ``scope``."""
 
     #: True when the server answered with this error, as against a client error for a connection
     #: that ended (the native client sends a retryable refusal again on a new connection).
@@ -289,13 +305,35 @@ class OliviaDbError(Exception):
             if problem.get("retryable") is True:
                 return UnavailableError(status, problem)
             return OutcomeUnknownError(status, problem)
+        reason = problem.get("reason")
+        short = kind.rsplit("/", 1)[-1]
         cls: type[OliviaDbError]
         if status == 404:
             cls = NotFoundError
         elif status == 409:
-            cls = ConflictError
+            # The subclasses are of the class the status gave (ConflictError), so `except` clauses
+            # written for 0.5 go on working (spec native-protocol.md 4.11, "where a refusal came from").
+            if short == "idempotency-conflict":
+                cls = IdempotencyConflictError
+            elif reason == "exists":
+                cls = DuplicateKeyError
+            elif reason == "unique-index":
+                cls = UniqueViolationError
+            elif reason == "referenced":
+                cls = ReferencedError
+            else:
+                cls = ConflictError
         elif status == 412:
-            cls = PreconditionFailedError
+            if short == "condition-failed":
+                cls = ConditionFailedError
+            elif short == "not-yet-visible":
+                cls = NotYetVisibleError
+            elif reason == "changed":
+                cls = StaleRecordError
+            else:
+                cls = PreconditionFailedError
+        elif status == 410:
+            cls = GoneError
         elif status == 403:
             cls = ForbiddenError
         elif status in (400, 422):
@@ -365,6 +403,38 @@ class OliviaDbError(Exception):
         on ``detail``."""
         return self._text("reason")
 
+    @property
+    def path(self) -> str | None:
+        """The node the problem is about."""
+        return self._text("path")
+
+    @property
+    def phase(self) -> str | None:
+        """``where`` or ``after``: which condition list of the operation failed (``condition-failed``)."""
+        return self._text("phase")
+
+    @property
+    def condition_name(self) -> str | None:
+        """The name the caller gave the condition that failed (``Named``)."""
+        return self._text("condition_name")
+
+    @property
+    def condition_index(self) -> int | None:
+        """The place of the failed condition in its ``where`` or ``after`` list (the problem's ``condition``)."""
+        v = self.problem.get("condition")
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+    @property
+    def since(self) -> str | None:
+        """The version an ``if_version`` guard named (reason ``changed``), as the server wrote it."""
+        v = self.problem.get("since")
+        return str(v) if isinstance(v, (str, int)) and not isinstance(v, bool) else None
+
+    @property
+    def scope(self) -> str | None:
+        """``node`` or ``aggregate``: what a version guard covered."""
+        return self._text("scope")
+
 
 class NotFoundError(OliviaDbError):
     """404: no such node, index entry or route."""
@@ -378,6 +448,24 @@ class PreconditionFailedError(OliviaDbError):
     """412: the node changed since the version the write named (``expected_version``)."""
 
 
+class StaleRecordError(PreconditionFailedError):
+    """412, reason ``changed``: the node (with ``scope`` ``aggregate`` its subtree) changed since the
+    version ``if_version`` named (``since``): a lost update; read again and retry."""
+
+
+class NotYetVisibleError(PreconditionFailedError):
+    """412 ``not-yet-visible``: the ``as_of`` is still to come (or a version newer than the transaction
+    reads); asking again once it has passed succeeds."""
+
+
+class IdempotencyConflictError(ConflictError):
+    """409 ``idempotency-conflict``: the idempotency key was used with another request."""
+
+
+class GoneError(OliviaDbError):
+    """410: the version asked for is older than the history kept."""
+
+
 class ForbiddenError(OliviaDbError):
     """403: no grant covers the request."""
 
@@ -387,7 +475,34 @@ class InvalidRequestError(OliviaDbError):
 
 
 class UnavailableError(OliviaDbError):
-    """429 or 503, or a request that never left (no connection): not done, sending it again is safe."""
+    """429 or 503, or a request that never left (no connection): not done, sending it again is safe. A
+    request that was sent and got no answer is never this: it is ``OutcomeUnknownError``, also a transaction
+    under an idempotency key (it is safe to send again under its key, but the first copy may have
+    committed, OliviaDB/oliviadb#659)."""
+
+
+class IntegrityError(OliviaDbError):
+    """The base of the refusals about the data: ``ConditionFailedError``, ``DuplicateKeyError``,
+    ``UniqueViolationError`` and ``ReferencedError`` (each also the class its status gave)."""
+
+
+class DuplicateKeyError(IntegrityError, ConflictError):
+    """409, reason ``exists``: a node with this key is there already (``existing``, ``path``)."""
+
+
+class UniqueViolationError(IntegrityError, ConflictError):
+    """409, reason ``unique-index``: a unique index holds the key (``index``, ``existing``)."""
+
+
+class ReferencedError(IntegrityError, ConflictError):
+    """409, reason ``referenced``: a reference blocks the delete (``target``)."""
+
+
+class ConditionFailedError(IntegrityError, PreconditionFailedError):
+    """412 ``condition-failed``: a ``where`` or ``after`` condition of the write did not hold. A
+    refusal of the data (the condition would fail again), not a lost update: ``Db.run_txn`` does not
+    run its function again. ``phase``, ``condition_name``, ``condition_index``, ``op_index``, ``path``;
+    ``field``, ``op`` and ``expected`` in ``problem`` when the failed condition is a plain comparison."""
 
 
 class OutcomeUnknownError(OliviaDbError):
@@ -963,6 +1078,9 @@ class OliviaDbClient:
         # With several nodes every one gets its turn before the retries run out.
         budget = self.retries * len(self.bases)
         deadline = time.monotonic() + self.retry_for
+        # A write that was sent once and got no answer may have been applied (and is sent again under
+        # its key): whatever then ends the retries is an unknown outcome, not "not done" (#659).
+        maybe_applied = False
 
         def may_retry() -> bool:
             # Failing over takes seconds: a count of attempts alone gave up before it was done.
@@ -1009,14 +1127,20 @@ class OliviaDbClient:
                     if wait:
                         time.sleep(wait)
                     continue
+                if maybe_applied and isinstance(err, UnavailableError):
+                    raise _outcome_unknown(f"{method} {path}: the first copy got no answer, then {err.detail}") from err
                 raise err from None
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
                 sent = not _not_sent(e)
                 if sent and not again:
                     raise _outcome_unknown(f"{method} {path}: no answer ({e})") from e
+                if sent and method != "GET":
+                    maybe_applied = True
                 # A node that is down, or a read that got no answer: the next node (only when
                 # there is another).
                 if len(self.bases) == 1 or not may_retry():
+                    if maybe_applied:
+                        raise _outcome_unknown(f"{method} {path}: no answer ({e})") from e
                     raise _unavailable(f"{method} {path}: {e}", tls=_is_tls_failure(e)) from e
                 attempt += 1
                 self._tl.attempts = attempt + 1
@@ -1306,6 +1430,10 @@ class OliviaDbClient:
         the deprecated name of ``expected_revision``; giving both is an error."""
         if expected_revision is not None and expected_version is not None:
             raise ValueError("give expected_revision or its deprecated alias expected_version, not both")
+        if expected_version is not None:
+            warnings.warn(
+                "state_put(expected_version=) is deprecated: use expected_revision=", DeprecationWarning, stacklevel=2
+            )
         return self._post(
             "/v1/state/put",
             {

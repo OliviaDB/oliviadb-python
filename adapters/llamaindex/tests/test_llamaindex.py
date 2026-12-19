@@ -109,6 +109,28 @@ class ChatStore(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_messages_written_by_0_5_5_under_a_key_that_begins_with_a_tilde_are_read(self):
+        # Refs OliviaDB/oliviadb#537: get_keys() listed "~legacy" while get_messages() of it gave [].
+        from oliviadb_llamaindex import OliviaDBChatStore
+
+        c = client()
+        root = ("li-up", uuid.uuid4().hex)
+        for text in ("a", "b"):  # what 0.5.5 wrote
+            c.state_append(
+                [*root, "~legacy"], {"status": "active", "message": msg("user", text).model_dump(mode="json")}
+            )
+        s = OliviaDBChatStore(c, root=root)
+
+        async def go():
+            keys = await s.get_keys()
+            self.assertEqual(keys, ["~legacy"])
+            self.assertEqual([m.content for m in await s.get_messages("~legacy")], ["a", "b"])
+            await s.add_message("~legacy", msg("user", "c"))
+            self.assertEqual([m.content for m in await s.get_messages("~legacy")], ["a", "b", "c"])
+            self.assertEqual(await s.get_keys(), ["~legacy"])
+
+        asyncio.run(go())
+
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class MemoryWithOliviaDB(unittest.TestCase):

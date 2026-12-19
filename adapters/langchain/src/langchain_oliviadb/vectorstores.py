@@ -7,11 +7,17 @@ its key. Search embeds the query with the store's `Embeddings` and ranks by cosi
 OliviaDB (``/v1/state/search``). A ``filter`` is a dict over the metadata fields, run by the server
 with the search: ``{"source": "a"}``, ``{"n": {"$gt": 1}}``, ``{"$or": [...]}`` (the operators of
 ``/v1/state/search``; each field name is looked up inside ``metadata``). The score returned by
-``similarity_search_with_score`` is the cosine similarity (higher is closer), also the relevance score.
+``similarity_search_with_score`` is the cosine similarity (higher is closer, -1 to 1); the relevance score
+of ``similarity_search_with_relevance_scores`` maps it to 0 to 1 as ``(1 + cosine) / 2``.
+``max_marginal_relevance_search`` takes ``fetch_k`` nearest candidates from the server and embeds their text
+again with the store's `Embeddings` (the server does not return stored vectors), then selects with
+langchain-core's ``maximal_marginal_relevance``.
 """
 
 from __future__ import annotations
 
+import json
+import math
 import uuid
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -19,11 +25,18 @@ from typing import Any
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.vectorstores import VectorStore
+from langchain_core.vectorstores.utils import maximal_marginal_relevance
 from oliviadb import OliviaDbClient
 
 from ._aio import AsyncStates, SyncState, drive
 
 _LOGIC = {"$and", "$or", "$not"}
+
+
+def np_array(v: Sequence[float]) -> Any:
+    import numpy as np  # langchain-core's maximal_marginal_relevance works on numpy arrays
+
+    return np.array(v, dtype=float)
 
 
 def _field(name: str) -> str:
@@ -41,6 +54,37 @@ def _server_filter(f: Any) -> Any:
                 out[_field(k)] = v
         return out
     return f
+
+
+def _check_inputs(texts: list[str], metadatas: Sequence[dict[str, Any]] | None, ids: Sequence[str] | None) -> None:
+    """The refusals of langchain-core's InMemoryVectorStore for lists of different lengths, and the checks
+    the server would make later (a key without the control bytes 0 and 1), before any request."""
+    if metadatas is not None and len(metadatas) != len(texts):
+        raise ValueError(
+            "The number of metadatas must match the number of texts. "
+            f"Got {len(metadatas)} metadatas and {len(texts)} texts."
+        )
+    if ids is not None and len(ids) != len(texts):
+        raise ValueError(
+            f"The number of ids must match the number of texts. Got {len(ids)} ids and {len(texts)} texts."
+        )
+    for i in ids or ():
+        if isinstance(i, str) and ("\x00" in i or "\x01" in i):
+            raise ValueError(f"id must be a string without NUL and U+0001, got {i!r}")
+    for n, md in enumerate(metadatas or ()):
+        try:
+            json.dumps(md, allow_nan=False)
+        except (TypeError, ValueError) as e:
+            raise ValueError(
+                f"metadata of text {n} is not JSON (strings, numbers, booleans, null, lists, dicts): {e}"
+            ) from e
+
+
+def _check_vector(v: Sequence[float]) -> list[float]:
+    out = [float(x) for x in v]
+    if not all(math.isfinite(x) for x in out):
+        raise ValueError("a vector must hold finite numbers (no NaN or infinity)")
+    return out
 
 
 class OliviaDBVectorStore(VectorStore):
@@ -87,7 +131,7 @@ class OliviaDBVectorStore(VectorStore):
                 key,
                 {"page_content": text, "metadata": md},
                 index=["page_content"],
-                vector=[float(x) for x in vec],
+                vector=_check_vector(vec),
             )
             out.append(key)
         return out
@@ -96,13 +140,17 @@ class OliviaDBVectorStore(VectorStore):
         self, io: Any, vector: list[float], k: int, flt: dict[str, Any] | None
     ) -> list[tuple[Document, float]]:
         items = await io.state_search_all(
-            self.namespace, vector=vector, filter=_server_filter(flt) if flt else None, limit=k
+            self.namespace,
+            vector=_check_vector(vector),
+            filter=_server_filter(flt) if flt else None,
+            limit=k,
+            exact=True,
         )
         return [(self._doc(i), float(i.get("score") or 0.0)) for i in items]
 
     async def _delete(self, io: Any, ids: Sequence[str] | None) -> bool:
         if ids is None:
-            await io.state_delete(self.namespace, prefix=True)
+            await io.state_clear(self.namespace)
             return True
         for i in ids:
             await io.state_delete(self.namespace, i)
@@ -127,6 +175,7 @@ class OliviaDBVectorStore(VectorStore):
         **kwargs: Any,
     ) -> list[str]:
         ts = list(texts)
+        _check_inputs(ts, metadatas, ids)
         if not ts:
             return []
         return drive(self._add(self._sync, ts, self._embedding.embed_documents(ts), metadatas, ids))
@@ -160,7 +209,89 @@ class OliviaDBVectorStore(VectorStore):
         return drive(self._get(self._sync, ids))
 
     def _select_relevance_score_fn(self) -> Any:
-        return lambda score: score  # a cosine similarity is already a relevance score
+        # A cosine similarity runs from -1 to 1; a relevance score from 0 to 1 (LangChain warns otherwise).
+        return lambda score: min(1.0, max(0.0, (1.0 + score) / 2.0))
+
+    # ---- maximal marginal relevance ----------------------------------------------------------------
+
+    def _mmr(
+        self,
+        query_vec: list[float],
+        hits: list[tuple[Document, float]],
+        doc_vecs: list[list[float]],
+        k: int,
+        lam: float,
+    ) -> list[Document]:
+        picked = maximal_marginal_relevance(np_array(query_vec), [np_array(v) for v in doc_vecs], lambda_mult=lam, k=k)
+        return [hits[i][0] for i in picked]
+
+    def max_marginal_relevance_search_by_vector(
+        self,
+        embedding: list[float],
+        k: int = 4,
+        fetch_k: int = 20,
+        lambda_mult: float = 0.5,
+        filter: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> list[Document]:
+        hits = self.similarity_search_with_score_by_vector(embedding, max(k, fetch_k), filter)
+        if not hits:
+            return []
+        vecs = self._embedding.embed_documents([d.page_content for d, _ in hits])
+        return self._mmr(embedding, hits, vecs, k, lambda_mult)
+
+    def max_marginal_relevance_search(
+        self,
+        query: str,
+        k: int = 4,
+        fetch_k: int = 20,
+        lambda_mult: float = 0.5,
+        filter: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> list[Document]:
+        return self.max_marginal_relevance_search_by_vector(
+            self._embedding.embed_query(query), k, fetch_k, lambda_mult, filter
+        )
+
+    async def amax_marginal_relevance_search_by_vector(
+        self,
+        embedding: list[float],
+        k: int = 4,
+        fetch_k: int = 20,
+        lambda_mult: float = 0.5,
+        filter: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> list[Document]:
+        hits = await self.asimilarity_search_with_score_by_vector(embedding, max(k, fetch_k), filter)
+        if not hits:
+            return []
+        vecs = await self._embedding.aembed_documents([d.page_content for d, _ in hits])
+        return self._mmr(embedding, hits, vecs, k, lambda_mult)
+
+    async def amax_marginal_relevance_search(
+        self,
+        query: str,
+        k: int = 4,
+        fetch_k: int = 20,
+        lambda_mult: float = 0.5,
+        filter: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> list[Document]:
+        return await self.amax_marginal_relevance_search_by_vector(
+            await self._embedding.aembed_query(query), k, fetch_k, lambda_mult, filter
+        )
+
+    # ---- closing the asynchronous clients -----------------------------------------------------------
+
+    async def aclose(self) -> None:
+        """Closes the httpx client of the running event loop (a later async call makes a new one)."""
+        await self._async.aclose()
+
+    async def __aenter__(self) -> OliviaDBVectorStore:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
 
     @classmethod
     def from_texts(
@@ -191,6 +322,7 @@ class OliviaDBVectorStore(VectorStore):
         **kwargs: Any,
     ) -> list[str]:
         ts = list(texts)
+        _check_inputs(ts, metadatas, ids)
         if not ts:
             return []
         return await self._add(self._async.get(), ts, await self._embedding.aembed_documents(ts), metadatas, ids)

@@ -154,6 +154,73 @@ class Sessions(unittest.TestCase):
 
         self.assertEqual(len(run(go()).events), 1)
 
+    def _cut_after(self, name, nth):
+        """A client whose every call after the ``nth`` successful ``name`` (once armed) fails as an
+        unreachable server does: a connection that dropped right after that request reached the server."""
+        from oliviadb import UnavailableError
+
+        class Cut:
+            def __init__(self, c):
+                self.c, self.down, self.armed, self.n = c, False, False, 0
+
+            def __getattr__(self, attr):
+                f = getattr(self.c, attr)
+
+                def call(*a, **k):
+                    if self.down:
+                        raise UnavailableError(503, {"status": 503, "detail": "connection lost"})
+                    r = f(*a, **k)
+                    if self.armed and attr == name:
+                        self.n += 1
+                        self.down = self.n == nth
+                    return r
+
+                return call
+
+        return Cut(client())
+
+    def _lost_connection(self, after, nth):
+        # OliviaDB/oliviadb#535: the connection drops after the event was appended (or after the
+        # session document took it); the caller retries the same event on a working connection.
+        # The retry completes the write: the event once, the state delta applied.
+        import oliviadb_google_adk.sessions as mod
+        from google.adk.events.event import Event
+        from google.adk.events.event_actions import EventActions
+        from google.genai import types
+        from oliviadb import UnavailableError
+        from oliviadb_google_adk import OliviaDBSessionService
+
+        mod.CLAIM_GRACE_S = 0.3
+        cut = self._cut_after(after, nth)
+
+        async def go():
+            svc = OliviaDBSessionService(cut, root=self.root)
+            s = await svc.create_session(app_name="a", user_id="u")
+            e = Event(
+                id="e535",
+                author="user",
+                content=types.Content(role="user", parts=[types.Part(text="paid")]),
+                actions=EventActions(state_delta={"paid": True}),
+            )
+            cut.armed = True
+            with self.assertRaises(UnavailableError):
+                await svc.append_event(s, e)
+            fresh = OliviaDBSessionService(client(), root=self.root)
+            g = await fresh.get_session(app_name="a", user_id="u", session_id=s.id)
+            await fresh.append_event(g, e)  # the retry
+            g = await fresh.get_session(app_name="a", user_id="u", session_id=s.id)
+            await fresh.append_event(g, e.model_copy(deep=True))  # and a re-delivery after it
+            return await fresh.get_session(app_name="a", user_id="u", session_id=s.id)
+
+        g = run(go())
+        self.assertEqual((len(g.events), g.state.get("paid")), (1, True))
+
+    def test_a_connection_lost_after_the_event_append_is_finished_by_the_retry(self):
+        self._lost_connection("state_append", 1)
+
+    def test_a_connection_lost_after_the_session_write_is_not_applied_twice(self):
+        self._lost_connection("state_put", 2)
+
     def test_state_delta_that_is_not_json_keeps_the_state_change(self):
         # OliviaDB/oliviadb#389: ADK's persistent services store str(value) for such a value.
         import datetime
@@ -233,6 +300,33 @@ class Sessions(unittest.TestCase):
 
         run(go())
 
+    def test_concurrent_appends_on_one_session_object_all_succeed(self):
+        # Refs OliviaDB/oliviadb#536: the appends of one Session object take turns, as with
+        # InMemorySessionService: all are stored, the caller's object holds exactly what is stored.
+        from google.adk.events.event import Event
+        from google.adk.events.event_actions import EventActions
+        from google.genai import types
+
+        def mk(i):
+            return Event(
+                author="user",
+                content=types.Content(role="user", parts=[types.Part(text=f"m{i}")]),
+                actions=EventActions(state_delta={f"k{i}": i}),
+            )
+
+        async def go():
+            s = await self.svc.create_session(app_name="a", user_id="u")
+            out = await asyncio.gather(*[self.svc.append_event(s, mk(i)) for i in range(10)], return_exceptions=True)
+            g = await self.svc.get_session(app_name="a", user_id="u", session_id=s.id)
+            return out, s, g
+
+        out, s, g = run(go())
+        self.assertEqual([x for x in out if isinstance(x, BaseException)], [])
+        self.assertEqual(len(g.events), 10)
+        self.assertEqual(len(s.events), 10)
+        self.assertEqual({e.id for e in s.events}, {e.id for e in g.events})
+        self.assertEqual(g.state, {f"k{i}": i for i in range(10)})
+
     def test_a_session_object_behind_storage_is_stale_and_a_reload_continues(self):
         from google.adk.events.event import Event
         from google.genai import types
@@ -296,6 +390,48 @@ class Sessions(unittest.TestCase):
             self.assertEqual(got.state["user:k"], 1)
             listed = await self.svc.list_sessions(app_name="app")
             self.assertEqual([(s.user_id, s.id) for s in listed.sessions], [("", "s")])
+
+        run(go())
+
+    def test_state_written_by_0_5_5_under_a_user_id_that_begins_with_a_tilde_is_read(self):
+        # Refs OliviaDB/oliviadb#537: 0.5.5 stored the user "~alice" as the component "~alice" (and as
+        # the key of the users document); 0.6.0 names it "~~alice". Moved on first use.
+        c = client()
+        root = self.root
+        c.state_put(
+            [*root, "app", "sessions", "~alice"],
+            "s1",
+            {"state": {"k": 1}, "last_update_time": 1.0, "revision": 0},
+            index=False,
+        )
+        c.state_put([*root, "app", "users"], "~alice", {"lang": "de"}, index=False)
+        c.state_append([*root, "app", "events", "~alice", "s1"], {"id": "e1", "author": "user", "timestamp": 1.0})
+
+        async def go():
+            got = await self.svc.get_session(app_name="app", user_id="~alice", session_id="s1")
+            self.assertEqual((got.state["k"], got.state["user:lang"], [e.id for e in got.events]), (1, "de", ["e1"]))
+            listed = await self.svc.list_sessions(app_name="app")
+            self.assertEqual([(s.user_id, s.id) for s in listed.sessions], [("~alice", "s1")])
+            self.assertEqual(await self.svc.get_user_state(app_name="app", user_id="~alice"), {"lang": "de"})
+            self.assertEqual(
+                sorted(n[-1] for n in c.iter_state_namespaces(prefix=[*root, "app", "sessions"])), ["~~alice"]
+            )
+
+        run(go())
+
+    def test_a_tilde_session_listing_moves_every_legacy_user(self):
+        c = client()
+        c.state_put(
+            [*self.root, "app", "sessions", "~bob"],
+            "s2",
+            {"state": {}, "last_update_time": 1.0, "revision": 0},
+            index=False,
+        )
+
+        async def go():
+            listed = await self.svc.list_sessions(app_name="app")
+            self.assertEqual([(s.user_id, s.id) for s in listed.sessions], [("~bob", "s2")])
+            self.assertIsNotNone(await self.svc.get_session(app_name="app", user_id="~bob", session_id="s2"))
 
         run(go())
 

@@ -157,6 +157,25 @@ class ExampleAgent(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_items_written_by_0_5_5_under_an_id_that_begins_with_a_tilde_are_read(self):
+        # Refs OliviaDB/oliviadb#537: 0.5.5 stored the id "~legacy" as the component "~legacy"; 0.6.0
+        # names it "~~legacy". The items are moved to the new name when the session is first used.
+        from oliviadb import OliviaDbClient
+
+        c = OliviaDbClient(URL, api_key=os.environ["OLIVIADB_API_KEY"])
+
+        async def go():
+            root = ("oa-up", uuid.uuid4().hex)
+            for n in ("a", "b"):  # what 0.5.5 wrote
+                c.state_append([*root, "~legacy"], {"role": "user", "content": n})
+            s = session("~legacy", root=root)
+            self.assertEqual([i["content"] for i in await s.get_items()], ["a", "b"])
+            await s.add_items([{"role": "user", "content": "c"}])
+            self.assertEqual([i["content"] for i in await session("~legacy", root=root).get_items()], ["a", "b", "c"])
+            self.assertEqual(sorted(n[-1] for n in c.iter_state_namespaces(prefix=list(root))), ["~~legacy"])
+
+        asyncio.run(go())
+
 
 if __name__ == "__main__":
     unittest.main()

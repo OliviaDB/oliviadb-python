@@ -25,6 +25,8 @@ class OliviaDBChatMessageHistory(BaseChatMessageHistory):
     def __init__(self, client: OliviaDbClient, session_id: str, *, root: Sequence[str] = ("langchain", "history")):
         if not session_id:
             raise ValueError("session_id must not be empty")
+        if "\x00" in session_id or "\x01" in session_id:
+            raise ValueError(f"session_id must be without NUL and U+0001, got {session_id!r}")
         self.c = client
         self.session_id = session_id
         self.namespace = [*root, session_id]
@@ -40,7 +42,7 @@ class OliviaDBChatMessageHistory(BaseChatMessageHistory):
             await io.state_append(self.namespace, message_to_dict(m))
 
     async def _clear(self, io: Any) -> None:
-        await io.state_delete(self.namespace, prefix=True)
+        await io.state_clear(self.namespace)
 
     @property
     def messages(self) -> list[BaseMessage]:  # type: ignore[override]

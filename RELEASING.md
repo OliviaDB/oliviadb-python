@@ -4,13 +4,13 @@
 A release is a tag `vX.Y.Z` on `main`, the same version as the core release it goes with.
 
 1. `./check.sh` green on `main` against the core release it goes with (`OLIVIADB_CORE`).
-2. Set the version to X.Y.Z (`version` in `oliviadb-client/pyproject.toml`, `oliviadb-dli/pyproject.toml` and each `adapters/*/pyproject.toml`) and move the `[Unreleased]` section of `CHANGELOG.md`
+2. Set the version to X.Y.Z (`version` in `oliviadb-client/pyproject.toml`, `oliviadb-dli/pyproject.toml`, `oliviadb-embedded/pyproject.toml` (also the `oliviadb==` it depends on and the `oliviadb-embedded==` pin of the `embedded` extra in `oliviadb-client/pyproject.toml`) and each `adapters/*/pyproject.toml`) and move the `[Unreleased]` section of `CHANGELOG.md`
    to `[X.Y.Z] - YYYY-MM-DD`: the release notes are taken from it. Commit (`git commit -s`).
 3. `git tag -s vX.Y.Z -m "OliviaDB for Python X.Y.Z"` and `git push origin vX.Y.Z`.
 4. The core's release of the same version must exist first: the wheels of `oliviadb-dli`
    (Linux x86_64 and aarch64, macOS arm64 and x86_64) carry its `liboliviadb_dli`, which
    `tools/dli_wheels.py X.Y.Z dist` takes from that GitHub Release (checked against its
-   `SHA256SUMS`); the release job stops unless there are four.
+   `SHA256SUMS`); the release job stops unless there are four. The wheels of `oliviadb-embedded` carry its `liboliviadb_embedded_ffi` the same way (`tools/embedded_wheels.py X.Y.Z dist`).
 5. The tag runs `.github/workflows/release.yml`: every sdist and wheel, `SHA256SUMS` and an SPDX SBOM on a GitHub Release; then on PyPI by trusted publishing (no token) when the repository variable `OLIVIADB_PYPI_PUBLISH` is `true`: each project of the `pypi` job's list whose `publish` is true, from its own environment.
 6. Check the GitHub Release (archives, `SHA256SUMS`, SBOM) and the registry.
 
@@ -35,6 +35,7 @@ once. So each project is published from its own environment, listed in the `pypi
 | `oliviadb` (the client) | `pypi` | published | published | published | published |
 | `oliviadb-agent-framework` | `pypi-agent-framework` | published | published | published | published |
 | `oliviadb-dli` (the DL/I binding) | `pypi-dli` | published | published | published | published |
+| `oliviadb-embedded` (the library of `oliviadb.embedded`) | `pypi-embedded` | - | - | - | its trusted publisher (environment `pypi-embedded`) must be registered on PyPI before the first tag that has it |
 | `oliviadb-crewai` | `pypi-crewai` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |
 | `oliviadb-google-adk` | `pypi-google-adk` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only (its README says how to install the wheel) | GitHub Release only |
 | `oliviadb-langgraph` | `pypi-langgraph` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |

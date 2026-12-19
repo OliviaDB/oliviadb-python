@@ -8,6 +8,14 @@
   the search (`{"kind": "pet"}`, `{"n": {"$gt": 1}}`, `{"$or": [...]}`), so a selective filter still returns
   `k` results. Sync and async (the async methods run on an httpx client, no thread per call), `from_texts`,
   `get_by_ids`, `delete`. It passes the `langchain-tests` vector store suite.
+  `similarity_search_with_score` returns the cosine similarity (-1 to 1); `similarity_search_with_relevance_scores`
+  maps it to 0 to 1 as `(1 + cosine) / 2`, so `similarity_score_threshold` retrievers compare on that scale.
+  `max_marginal_relevance_search` (and `as_retriever(search_type="mmr")`) takes `fetch_k` nearest candidates and
+  embeds their text again with your `Embeddings`, because the server does not return stored vectors; it costs one
+  `embed_documents` call per search. `add_texts` refuses lists of different lengths, ids with NUL or U+0001,
+  metadata that is not JSON (a `datetime`: convert it first) and a NaN or infinity in a vector with a
+  `ValueError` before any request. Each event loop gets its own httpx client: close it with
+  `await store.aclose()` or `async with store:` when the loop is about to end.
 - `OliviaDBChatMessageHistory`: a `BaseChatMessageHistory`; the messages of a session read back in the
   order they were added.
 

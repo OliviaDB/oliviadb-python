@@ -12,7 +12,7 @@ from typing import Any
 
 from llama_index.core.base.llms.types import ChatMessage
 from llama_index.core.storage.chat_store.base_db import AsyncDBChatStore, MessageStatus
-from oliviadb import OliviaDbClient
+from oliviadb import OliviaDbClient, OliviaDbError
 from pydantic import PrivateAttr
 
 
@@ -22,6 +22,36 @@ def _component(s: str) -> str:
     return "~" if s == "" else "~" + s if s.startswith("~") else s
 
 
+def _legacy_shaped(c: str) -> bool:
+    """An id of 0.5.5 that 0.6.0 stores under another name: it begins with exactly one "~" (0.5.5
+    stored every id as it was; 0.6.0 gives "~x" the name "~~x" and keeps "~x" free, so a component
+    of this shape was written by 0.5.5 and by nothing else). An id "~~x" or "~" has the same stored
+    name in both versions as another id of 0.6.0 ("~x" or ""): they cannot be told apart and stay."""
+    return len(c) > 1 and c[0] == "~" and c[1] != "~"
+
+
+def _adopt_legacy(c: OliviaDbClient, root: Sequence[str], legacy: str) -> int:
+    """Move the documents 0.5.5 stored under the component ``legacy`` to the name 0.6.0 reads
+    (OliviaDB/oliviadb#537): each is put if absent under the new name, then deleted. A document in
+    the way with another value is an error and nothing is deleted for it. Returns how many moved."""
+    old, new = [*root, legacy], [*root, _component(legacy)]
+    moved = 0
+    for item in list(c.iter_state_list(old)):
+        try:
+            c.state_put(new, item["key"], item["value"], expected_revision=0, index=False)
+        except OliviaDbError as e:
+            if e.status not in (409, 412):
+                raise
+            there = c.state_get(new, item["key"])
+            if there is None or there["value"] != item["value"]:
+                raise RuntimeError(
+                    f"cannot move {old}/{item['key']} to {new}: another document is there (OliviaDB/oliviadb#537)"
+                ) from None
+        c.state_delete(old, item["key"])
+        moved += 1
+    return moved
+
+
 def _uncomponent(c: str) -> str:
     return "" if c == "~" else c[1:] if c.startswith("~~") else c
 
@@ -29,6 +59,7 @@ def _uncomponent(c: str) -> str:
 class OliviaDBChatStore(AsyncDBChatStore):
     _c: Any = PrivateAttr()
     _root: list = PrivateAttr()
+    _adopted: set = PrivateAttr(default_factory=set)
 
     def __init__(self, client: OliviaDbClient, root: Sequence[str] = ("llamaindex", "chat"), **kw: Any):
         super().__init__(**kw)
@@ -40,6 +71,9 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return "OliviaDBChatStore"
 
     def _ns(self, key: str) -> list[str]:
+        if _legacy_shaped(key) and key not in self._adopted:
+            _adopt_legacy(self._c, self._root, key)  # written by 0.5.5 (OliviaDB/oliviadb#537)
+            self._adopted.add(key)
         return [*self._root, _component(key)]
 
     def _all(self, key: str) -> list[dict]:
@@ -126,17 +160,21 @@ class OliviaDBChatStore(AsyncDBChatStore):
                     self._ns(key),
                     i["key"],
                     {**i["value"], "status": MessageStatus.ARCHIVED.value},
-                    expected_version=i["version"],
+                    expected_revision=i["version"],
                 )
             return [self._msg(i) for i in old]
 
         return await asyncio.to_thread(go)
 
     async def get_keys(self) -> list[str]:
-        return await asyncio.to_thread(
-            lambda: [
-                _uncomponent(n[-1])
-                for n in self._c.iter_state_namespaces(prefix=self._root)
-                if len(n) == len(self._root) + 1
-            ]
-        )
+        def go() -> list[str]:
+            names = [n[-1] for n in self._c.iter_state_namespaces(prefix=self._root) if len(n) == len(self._root) + 1]
+            for legacy in (c for c in names if _legacy_shaped(c)):
+                self._ns(legacy)  # moves what 0.5.5 stored under it, so that the key can be read
+            if any(_legacy_shaped(c) for c in names):
+                names = [
+                    n[-1] for n in self._c.iter_state_namespaces(prefix=self._root) if len(n) == len(self._root) + 1
+                ]
+            return [_uncomponent(c) for c in names]
+
+        return await asyncio.to_thread(go)

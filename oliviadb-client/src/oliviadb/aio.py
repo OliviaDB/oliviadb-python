@@ -43,7 +43,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from typing import Any, Generic, Literal, TypeVar, cast, overload
 
-from . import OliviaDbError, _Batch, dsl
+from . import ConditionFailedError, OliviaDbError, _Batch, dsl
 from .dsl import (
     AsOf,
     Batch,
@@ -526,8 +526,9 @@ class AsyncDb:
     async def put(self, c: Puttable[M, N], new: N) -> Written:
         return cast(Written, await self._call("put", c, new))
 
-    async def update(self, p: Updatable[M, P], patch: P) -> Written:
-        return cast(Written, await self._call("update", p, patch))
+    async def update(self, p: Updatable[M, P], patch: P, **kw: Any) -> Written:
+        """As ``Db.update``, with ``where``, ``after``, ``if_version``, ``scope`` and ``returning``."""
+        return cast(Written, await self._call("update", p, patch, **kw))
 
     async def delete(self, p: Deletable[M], **kw: Any) -> Written:
         return cast(Written, await self._call("delete", p, **kw))
@@ -562,7 +563,12 @@ class AsyncDb:
                     raise last  # the refused request again cannot succeed (OliviaDB/oliviadb#262)
                 return cast(Written, await self._call("_commit", t))
             except OliviaDbError as e:
-                if e is last or e.status != 412 or e.problem.get("field") is not None:
+                if (
+                    e is last
+                    or e.status != 412
+                    or e.problem.get("field") is not None
+                    or isinstance(e, ConditionFailedError)  # the condition would fail again
+                ):
                     raise
                 last = e
                 failed_ops = t.ops

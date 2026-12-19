@@ -150,6 +150,18 @@ owner = db.lookup(Index.card_by_pan("5500000000000004"))  # Customer | None
   runs its block once and never retries. `t.get` is a plain read of the newest version, not part
   of the transaction; `t.unchanged_since(path, version)` or `t.update_checked` make the commit
   depend on it.
+- Conditions stated in the write (a 0.6 server): `update` takes `where=`, `after=`, `if_version=`,
+  `scope=` and `returning=`, `delete` takes `where=`, `if_version=` and `scope=` (also `Txn.update`,
+  `Txn.update_as`, `Txn.delete`, `AsyncDb`): `db.update(account, patch, where=[Named("open",
+  {"status": "open"})], after=[Named("funds", {"balance": Cmp(ge=neg(coalesce(fld("overdraft"),
+  Decimal("0.00"))))})], returning=["balance"])`. `Named`, `fld`, `neg`, `plus`, `minus` and
+  `coalesce` are in `oliviadb.dsl`. A request with a condition, `if_version` or `returning` is one
+  operation of a transaction (the values of `returning` are in `Written.values`). A refusal is a
+  subclass of the error its status gave: `ConditionFailedError` (a condition did not hold;
+  `phase`, `condition_name`, `condition_index`, `op_index`), `StaleRecordError` (`if_version`
+  failed: `since`, `scope`), `DuplicateKeyError`, `UniqueViolationError`, `ReferencedError`,
+  `IdempotencyConflictError`, `NotYetVisibleError`, `GoneError`; `IntegrityError` is the base of
+  the ones about the data. `run_txn` does not run `f` again after a `ConditionFailedError`.
 - `Db.run_txn` and `AsyncDb.run_txn` refuse (`TypeError`, nothing sent) a function that returns
   a coroutine, such as `lambda t: post(t)` with `async def post`; give the `async def` itself to
   `AsyncDb.run_txn`. A blocking `t.get` on the event loop's thread raises `RuntimeError`; use
@@ -169,6 +181,7 @@ A change stream waits for the server's acknowledgement: `NativeClient.changes`, 
 | Directory | What |
 |---|---|
 | `oliviadb-client/` | distribution `oliviadb`, `import oliviadb` (`oliviadb.OliviaDbClient`): memory (remember, recall, feedback), paths, agent state, native aggregates, change streams; a list of node URLs with failover to the primary |
+| `oliviadb-embedded/` | distribution `oliviadb-embedded`: the wheels carry `liboliviadb_embedded_ffi`, which `oliviadb.embedded` (`Embedded`, `EmbeddedClient`) loads: the aggregate engine in the process for tests and tools, no server; `pip install "oliviadb[embedded]"` ([its README](oliviadb-embedded/README.md)) |
 | `oliviadb-dli/` | distribution `oliviadb-dli`, `import oliviadb_dli`: DL/I calls on OliviaDB's DL/I library (schedule a PSB, GU/GN/ISRT/REPL/DLET with SSAs, PCB masks). Its wheels carry `liboliviadb_dli`; wheel and library are Apache-2.0 ([its README](oliviadb-dli/README.md)) |
 | `adapters/` | LangGraph, LlamaIndex, CrewAI, Google ADK, OpenAI Agents, Microsoft Agent Framework, a Mem0-compatible API; `bench/paths.py` compares the adapter paths with the direct API |
 | `docs/adapters.md` | what each adapter maps and how it was measured |
@@ -176,6 +189,26 @@ A change stream waits for the server's acknowledgement: `NativeClient.changes`, 
 The contract is the network API of the specification repository (`oliviadb-spec`,
 `oliviadb-api.openapi.json`); `COMPATIBILITY.md` there lists which server versions each
 release of this client works with.
+
+## Embedded aggregates
+
+`oliviadb.embedded` runs the aggregate engine in the Python process (the core's `docs/embedded-aggregates.md`):
+`pip install "oliviadb[embedded]"`, then
+
+```python
+from oliviadb.embedded import Embedded
+from oliviadb.dsl import Db
+
+with Embedded(open("ledger.olv").read()) as store:
+    client = store.fresh_tenant("svc")  # a tenant no other client sees
+    client.load_ndjson(open("seed.ndjson").read())
+    db = Db(client)  # the generated typed code runs unchanged
+```
+
+`EmbeddedClient` is an `OliviaDbClient` whose requests go to the library, so a refusal raises the same
+`OliviaDbError` subclass as over HTTP; a failure of the library itself is an `EmbeddedError` (status 0). The
+library is `OLIVIADB_EMBEDDED_LIB`, else `oliviadb/_native/` (the wheel), else `OLIVIADB_EMBEDDED_TARGET`. The
+change stream (`watch`) is not available in process (`NotImplementedError`): use `OliviaDbServer`.
 
 ## Testing
 

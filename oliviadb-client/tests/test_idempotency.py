@@ -74,8 +74,9 @@ class IdempotencyTest(unittest.TestCase):
     def test_native_parameter_and_resend(self) -> None:
         self.assertEqual(_txn_params({"ops": [], "idempotency_key": "k"}), {"idempotency-key": "k"})
         self.assertEqual(_txn_params({"ops": []}), {})
-        # a transaction under a key is not "mutating": a lost connection may send it again
-        self.assertFalse(_mutating(0x04, {"idempotency-key": "k"}))
+        # a transaction under a key may have committed when its answer is lost (#659): it is "mutating"
+        # for the class of the error; the reconnecting clients send it again under the key
+        self.assertTrue(_mutating(0x04, {"idempotency-key": "k"}))
         self.assertTrue(_mutating(0x04, {}))
 
     def test_http_sends_again_only_under_a_key(self) -> None:

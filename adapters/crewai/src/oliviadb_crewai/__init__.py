@@ -58,7 +58,7 @@ class OliviaDBStorage:
             got = self.c.state_get(where, "dimension")
             if got is None and write:
                 try:
-                    self.c.state_put(where, "dimension", {"n": n}, index=False, expected_version=0)
+                    self.c.state_put(where, "dimension", {"n": n}, index=False, expected_revision=0)
                     got = {"value": {"n": n}}
                 except OliviaDbError as e:
                     if e.status not in (409, 412):

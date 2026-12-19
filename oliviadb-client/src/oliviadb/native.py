@@ -43,6 +43,7 @@ from typing import Any, TypeVar
 
 from . import (
     OliviaDbError,
+    OutcomeUnknownError,
     ReconnectEvent,
     RequestEvent,
     RequestHooks,
@@ -1037,10 +1038,10 @@ def _mutating(route: int, params: Mapping[str, str]) -> bool:
     answer came)."""
     if route in (0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0D, 0x0E, 0x12, 0x15):
         return False
-    if route == 0x04 and "idempotency-key" in params:
-        # A transaction under an idempotency key may be sent again: the server answers a repeat
-        # with the stored result (OliviaDB/oliviadb#322).
-        return False
+    # A transaction under an idempotency key may be sent again (the server answers a repeat with the
+    # stored result, OliviaDB/oliviadb#322), but a copy that was sent and got no answer may have been
+    # committed: its failure is OutcomeUnknownError, not "not done" (OliviaDB/oliviadb#659). The
+    # reconnecting clients send it again under the key themselves.
     if route == 0x08:
         return params.get("method") != "GET"
     return True
@@ -2055,10 +2056,22 @@ class ReconnectingNativeClient:
         """Removes a hook added with ``add_listener``."""
         return self.observe(_remove_listener(self._observe[0], fn), self._observe[1])
 
-    def _call(self, f: Callable[[NativeClient], _T]) -> _T:
+    def _call(self, f: Callable[[NativeClient], _T], keyed: bool = False) -> _T:
         c = self.connection()
         try:
             return f(c)
+        except OutcomeUnknownError as e0:
+            # A keyed transaction whose answer was lost: sent again under its key on a new connection
+            # (the server replays the stored result when the first copy committed). When that cannot
+            # be done either, the first copy may still have committed: the outcome stays unknown.
+            if not keyed or self._closed:
+                raise
+            try:
+                return f(self.connection())
+            except UnavailableError as e1:
+                raise _outcome_unknown(
+                    f"the first copy got no answer and sending it again failed ({e1.detail})"
+                ) from e0
         except UnavailableError as e:
             # Unavailable is sent again only where that is safe: a request that never left, or a
             # read that got no answer (the client's own errors, marked retryable, on a connection
@@ -2089,7 +2102,7 @@ class ReconnectingNativeClient:
         return self._call(lambda c: c.search(aggregate, body))
 
     def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
-        return self._call(lambda c: c.txn(body))
+        return self._call(lambda c: c.txn(body), keyed=bool(body.get("idempotency_key")))
 
     def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return self._call(lambda c: c.batch_get(body))

@@ -173,6 +173,31 @@ class SyncOps(unittest.TestCase):
 
 
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
+class ThreadIdChecks(unittest.TestCase):
+    """get_tuple, list and put refuse a thread id the server could not keep (#431); so do the operations that take
+    thread ids directly: an empty one would reach the namespace of every thread."""
+
+    BAD = ("", "a\x00b", "a\x01b")
+
+    def test_delete_copy_and_prune_refuse_bad_thread_ids(self):
+        s = saver()
+        good = uuid.uuid4().hex
+        put_chain(s, good, 1)
+        for bad in self.BAD:
+            with self.assertRaisesRegex(ValueError, "thread_id must be a non-empty string"):
+                s.delete_thread(bad)
+            with self.assertRaisesRegex(ValueError, "thread_id must be a non-empty string"):
+                s.copy_thread(bad, good)
+            with self.assertRaisesRegex(ValueError, "thread_id must be a non-empty string"):
+                s.copy_thread(good, bad)
+            for strategy in ("keep_latest", "delete"):
+                with self.assertRaisesRegex(ValueError, "thread_id must be a non-empty string"):
+                    s.prune([good, bad], strategy=strategy)
+            with self.assertRaisesRegex(ValueError, "thread_id must be a non-empty string"):
+                asyncio.run(s.adelete_thread(bad))
+        self.assertEqual(len(ids(s, good)), 1)  # nothing was deleted on the way
+
+
 class Transcripts(unittest.TestCase):
     def test_write_read_fork_and_conflicts(self):
         from langgraph.checkpoint.base import TranscriptConflictError

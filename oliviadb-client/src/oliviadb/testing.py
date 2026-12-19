@@ -27,7 +27,8 @@ pytest: ``oliviadb.pytest_plugin`` (registered with pytest when the package is i
 session fixtures ``oliviadb_container`` (an ``OliviaDbContainer`` of the image in ``OLIVIADB_IMAGE``;
 the test is skipped without it) and ``oliviadb_server`` (an ``OliviaDbServer``, no Docker; skipped when
 the binary is missing). Override ``oliviadb_container_options`` or ``oliviadb_server_options`` (session
-fixtures returning a dict of constructor arguments) to give a schema, keys, ``name`` or ``port_range``::
+fixtures returning a dict of constructor arguments) to give a schema, ``name`` or ``port_range`` (and, for the
+container, ``keys``; ``OliviaDbServer`` has one key, ``principal=`` and ``profiles=`` set it)::
 
     @pytest.fixture(scope="session")
     def oliviadb_container_options():
@@ -584,8 +585,10 @@ class OliviaDbServer:
     block) stops it and removes the directory. It has the connection side of ``OliviaDbContainer``
     (``http()``, ``connect()``, ``ca_file``, ``http_url``, ``native_port``, ``key``) for one tenant
     (``test``) and one principal (``principal=``, default ``tester``; for a typed schema, the service name its
-    profile is written for). The binary is the ``binary=`` file or the environment variable
-    ``OLIVIADB_SERVER_BIN``; ``openssl`` on the path makes the test certificate::
+    profile is written for). ``port_range=(from, to)`` picks both ports at random from ``from`` to ``to``, both
+    included (a range of two ports is enough; the container's range is ``[from, to)``). The binary is the
+    ``binary=`` file or the environment variable ``OLIVIADB_SERVER_BIN``; ``openssl`` on the path makes the
+    test certificate::
 
         with OliviaDbServer(name="ledger-it-1", port_range=(21100, 21200), schema="bank.olv") as srv:
             http = srv.http()
@@ -597,19 +600,22 @@ class OliviaDbServer:
         *,
         schema: str | os.PathLike[str] | None = None,
         name: str = "oliviadb-test",
-        port_range: tuple[int, int] = (20000, 30000),
+        port_range: tuple[int, int] = (20000, 29999),
         principal: str = "tester",
         profiles: Sequence[str] = ("read", "memory"),
     ) -> None:
         low, high = port_range
-        if not 1 <= low < high <= 65536:
-            raise ValueError(f"port_range {port_range}: need 1 <= from < to <= 65536")
+        if not 1 <= low < high <= 65535:
+            raise ValueError(f"port_range {port_range} (both bounds included): need 1 <= from < to <= 65535")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
             raise ValueError(f"name {name!r}: letters, digits, '_', '.' and '-' only")
         bin_ = binary if binary is not None else os.environ.get("OLIVIADB_SERVER_BIN", "")
         if not str(bin_):
             raise RuntimeError("OliviaDbServer: give the oliviadb-server file with binary= or OLIVIADB_SERVER_BIN")
-        self._binary = str(bin_)
+        # The server starts in its own temporary directory: a path that is relative to this process's
+        # working directory is made absolute here (a bare name is looked up on PATH, as before).
+        has_dir = os.sep in str(bin_) or (os.altsep is not None and os.altsep in str(bin_))
+        self._binary = os.path.abspath(bin_) if has_dir else str(bin_)
         self._schema = schema
         self._name = name
         self._range = port_range
@@ -647,8 +653,9 @@ class OliviaDbServer:
             return self
         try:
             self._dir = tempfile.mkdtemp(prefix=self._name + "-")
-            self._http_port = _free_port(*self._range)
-            self._native_port = _free_port(*self._range, other=self._http_port)
+            # _free_port takes a half-open range; this one includes its upper bound (#571)
+            self._http_port = _free_port(self._range[0], self._range[1] + 1)
+            self._native_port = _free_port(self._range[0], self._range[1] + 1, other=self._http_port)
             subprocess.run(
                 [
                     "openssl",
