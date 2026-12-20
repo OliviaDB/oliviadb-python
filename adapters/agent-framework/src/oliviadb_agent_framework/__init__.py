@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import itertools
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -84,6 +85,8 @@ class OliviaDBMemoryProvider(ContextProvider):
         thread_only: bool = False,
     ):
         super().__init__(source_id or self.DEFAULT_SOURCE_ID)
+        self._run = uuid.uuid4().hex
+        self._runs = 0
         self.c = client
         self.thread = thread
         self.budget = budget
@@ -111,5 +114,9 @@ class OliviaDBMemoryProvider(ContextProvider):
         if not text:
             return
         thread = self.thread or session.session_id or "agent-framework"
-        step = hashlib.sha256((thread + text).encode()).hexdigest()[:32]
+        # This provider's own run id and a count, so the same text in two turns ("user: yes") is two
+        # episodes, not a retry of the first (OliviaDB/oliviadb#539); the client's retries of one call
+        # reuse the step id it was given.
+        self._runs += 1
+        step = hashlib.sha256(f"{thread}\0{self._run}\0{self._runs}\0{text}".encode()).hexdigest()[:32]
         await asyncio.to_thread(self.c.remember, thread, text, step)

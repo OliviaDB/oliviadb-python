@@ -17,7 +17,7 @@
   `ValueError` before any request. Each event loop gets its own httpx client: close it with
   `await store.aclose()` or `async with store:` when the loop is about to end.
 - `OliviaDBChatMessageHistory`: a `BaseChatMessageHistory`; the messages of a session read back in the
-  order they were added.
+  order they were added. `clear()` is one request (0.6.4 server). `add_messages` checks the request limit first and stores a call's messages in one transaction (`state_put` with `items`, 0.6.4 server: all or none, one run of keys); `add_texts` does the same for its documents, a document it replaces included. Against an earlier server both write one by one, delete what they stored when a write fails (a replaced document is not restored) and `add_messages` does not interleave with another call of the same process; a second process can still add messages between a call's messages.
 
 The store works on agent-state documents (`/v1/state/search`), not on the vector indexes a schema declares
 for typed aggregates; use those through the SDK's typed queries.

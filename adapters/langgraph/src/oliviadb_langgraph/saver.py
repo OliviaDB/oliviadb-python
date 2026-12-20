@@ -52,6 +52,9 @@ from langgraph.checkpoint.serde.types import (
 from oliviadb import OliviaDbClient, OliviaDbError
 
 from ._aio import AsyncStates, SyncState, drive
+from .serde import revive_interrupts
+
+INTERRUPT = "__interrupt__"  # the channel of the pending write that holds a node's interrupts
 
 # Characters of base64 in one document: a quarter of the 1 MiB request body limit, so that the
 # JSON envelope, the key and the encoding of the body never get near it.
@@ -191,7 +194,11 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         )
         ws = [i["value"] for i in items]
         ws.sort(key=lambda w: writes_sort_key(w["task_path"], w["task_id"], w["idx"]))
-        return [(w["task_id"], w["channel"], await self._load(io, w["v"], thread, ns)) for w in ws]
+        out = []
+        for w in ws:
+            v = await self._load(io, w["v"], thread, ns)
+            out.append((w["task_id"], w["channel"], revive_interrupts(v) if w["channel"] == INTERRUPT else v))
+        return out
 
     async def _all(self, io: Any, namespace: list[str], reverse: bool = False) -> list[dict]:
         return await io.state_list_all(namespace, reverse=reverse)
@@ -323,7 +330,10 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         self, io: Any, thread: str, ns: str, enc: str, want_id: str | None, before_id: str | None, page: int
     ) -> AsyncGenerator[tuple[str, str, dict], None]:
         """The checkpoints of one (thread, namespace), newest first, read a page at a time."""
-        after = None
+        # A reverse listing may start after a key (the state list's `after`: "a key to list after,
+        # before, reversed"): with `before` it starts there, and no page of newer checkpoints is read
+        # and thrown away (OliviaDB/oliviadb#430: one request per `limit` checkpoints newer than it).
+        after = before_id
         while True:
             r = await io.state_list_page(self._p("ckpt", thread, enc), after, page, True)
             for item in r["items"]:
@@ -803,15 +813,16 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
     ) -> Mapping[str, DeltaChannelHistory]:
         return drive(self._delta_history(self._sync, config, channels))
 
-    def get_next_version(self, current: str | None, channel: None) -> str:
+    def get_next_version(self, current: str | int | None, channel: None) -> str | int:  # type: ignore[override]
+        """A channel's next version: strings that sort as numbers (the integer part plus one, then a random
+        fraction), but a thread whose versions are integers goes on with integers. LangGraph.js 0.6.0 wrote
+        integers, and strings and integers do not compare with each other (``get_new_channel_versions``), so a
+        thread must not mix them (OliviaDB/oliviadb#546). The JavaScript package does the same."""
         import random
 
-        if current is None:
-            v = 0
-        elif isinstance(current, int):
-            v = current
-        else:
-            v = int(str(current).split(".")[0])
+        if isinstance(current, int):
+            return current + 1
+        v = 0 if current is None else int(str(current).split(".")[0])
         return f"{v + 1:032}.{random.random():016}"
 
     # ---- asynchronous: the same coroutines on the httpx client, no thread per call ------------------

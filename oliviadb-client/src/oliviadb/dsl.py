@@ -81,6 +81,7 @@ __all__ = [
     "ModelType",
     "Node",
     "NodePath",
+    "Order",
     "Page",
     "Patch",
     "Path",
@@ -624,7 +625,7 @@ def decode(mt: ModelType[M], node: Json, layouts: Layouts | None = None) -> M:
     # The node's path as the server named it: ``X.node()`` makes the typed path from it. It is a
     # ``ServerPath``, which ``dataclasses.replace(model, balance=..)`` keeps and a path put in by hand is not.
     if isinstance(v.get("path"), str) and "path" in getattr(mt.cls, "__dataclass_fields__", {}):
-        out["path"] = ServerPath(v["path"])
+        out["path"] = ServerPath(v["path"], _mint=_MINT)
     _read_fields(v, mt.fields, out)
     if mt.children:
         kids = v.get("children")
@@ -645,6 +646,26 @@ class ServerPath(str):
     level of the path and also for a type with no key (OliviaDB/oliviadb#557)."""
 
     __slots__ = ()
+
+    def __new__(cls, text: str = "", *, _mint: object = None) -> ServerPath:
+        # Only ``decode`` makes one: a program that calls ``ServerPath("...")`` itself is refused
+        # (the class stays public for ``isinstance`` and annotations; #557).
+        if _mint is not _MINT:
+            raise RequestRefusedError(
+                "ServerPath is made by reading a node: read the node (db.get, a listing) instead of naming its path"
+            )
+        return super().__new__(cls, text)
+
+    def __reduce__(self) -> tuple[Any, tuple[str]]:
+        # ``copy.copy`` and ``deepcopy`` of a model keep the path as read.
+        return (_remint, (str(self),))
+
+
+_MINT = object()
+
+
+def _remint(text: str) -> ServerPath:
+    return ServerPath(text, _mint=_MINT)
 
 
 def require_server_path(path: str | None, type_name: str) -> None:
@@ -1750,7 +1771,11 @@ def where_text(where: Mapping[str, Any]) -> str:
     return json.dumps(dict(where), default=_where_value, separators=(",", ":"))
 
 
-def _order_text(order: str | None) -> str | None:
+Order = Literal["asc", "desc"]
+"""``order`` of a listing: key order (the default) or reverse key order; any other text is a type error."""
+
+
+def _order_text(order: Order | None) -> str | None:
     """``order`` of a listing: ``asc`` (key order, the default) or ``desc`` (reverse key order); anything
     else is refused before a request."""
     if order is not None and order not in ("asc", "desc"):
@@ -1765,7 +1790,7 @@ def _list_params(
     limit: int | None,
     as_of: AsOf | None,
     where: Mapping[str, Any] | None = None,
-    order: str | None = None,
+    order: Order | None = None,
     from_: Any = None,
 ) -> dict[str, str]:
     p: dict[str, str] = {}
@@ -2083,7 +2108,7 @@ class Db:
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: W | None = None,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Page[M]: ...
     @overload
@@ -2097,7 +2122,7 @@ class Db:
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: None = None,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Page[M]: ...
     @_sansio
@@ -2111,7 +2136,7 @@ class Db:
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: Any = None,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Page[M]:
         """A page of a listing; ``after``/``to``/``prefix``: a key's first parts (a value or a
@@ -2145,7 +2170,7 @@ class Db:
         where: Any,
         soft: bool,
         pin: bool,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Any:
         """``list``. ``soft``: the ``as_of`` was pinned by an earlier page, not given by the caller,
@@ -2299,9 +2324,11 @@ class Db:
         """The counts (and, with ``sum``, the exact sums) of a listing per distinct value of one to four
         fields, in one read instead of a ``count`` and a ``sum`` per value (OliviaDB/oliviadb#324)::
 
-            for g in db.group_by(Posting.of(account), Posting.Fields.kind, sum=Posting.Fields.amount,
+            for g in db.group_by(Posting.of(account), "kind", sum=Posting.Fields.amount,
                                  where={"posted": {"ge": start, "lt": end}}):
                 print(g.key["kind"], g.count, g.sum)
+
+        (An enum field such as ``kind`` is not in ``Fields``: name it as a string, as above.)
 
         The listing is read in pages of ``limit`` nodes examined, at one version, and the groups of the
         pages are merged, so a group is never cut at a page. The groups come in the order of the
@@ -2485,7 +2512,7 @@ class Db:
         where: Mapping[str, Any] | None = None,
         resume: str | None = None,
         snapshot: bool = True,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Iterator[Page[M]]:
         """The pages of a listing one after another, as one snapshot when the profile allows ``as_of``
@@ -2594,7 +2621,7 @@ class Db:
         limit: int | None = None,
         as_of: AsOf | None = None,
         snapshot: bool = True,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Iterator[M]:
         """Every node of a listing, page after page, as one snapshot: the first page's version is
@@ -3099,7 +3126,7 @@ class Txn:
         p: Updatable[M, P],
         patch: P,
         name: str,
-        field: str,
+        field: Field[M, Any] | str,
         *,
         where: Any = None,
         after: Any = None,
@@ -3113,10 +3140,15 @@ class Txn:
         _stable(p)
         g = _guards(p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning)
         body = _patch_body(p.type, cast(Patch, patch))
-        f = p.type.fields.get(field)
-        wire = f.name if f is not None else field
+        # A generated field (``Account.Fields.next_seq``) names the wire field itself; a string is the
+        # attribute's name (or the wire name).
+        if isinstance(field, Field):
+            wire = field.name
+        else:
+            f = p.type.fields.get(field)
+            wire = f.name if f is not None else field
         if wire not in (body.get("add") or {}):
-            raise RequestRefusedError(f"update_as: the patch has no add of {field}")
+            raise RequestRefusedError(f"update_as: the patch has no add of {wire}")
         self._add({"op": "update", "path": p.path.text, **body, **g, "as": {name: wire}})
         self._names.add(name)
         return Bound(name, len(self.ops) - 1, wire)

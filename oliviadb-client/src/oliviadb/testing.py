@@ -4,7 +4,7 @@ command only (no dependency is added to the client).
 
     from oliviadb.testing import OliviaDbContainer
 
-    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.1", schema="ledger.olv") as db:
+    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.4", schema="ledger.olv") as db:
         db.add_key("teller")
         db.add_key("support", attrs={"branch": "B1"})
         http = db.http("teller")             # OliviaDbClient
@@ -210,7 +210,7 @@ class OliviaDbContainer:
     ) -> None:
         """``ephemeral=True``: the server runs in its ephemeral mode, for faster tests. Its store is a
         temporary directory inside the container, not synced to disk and thrown away when the server
-        ends. It needs OliviaDB 0.5.0 or newer (``start`` fails with the server's log otherwise). Data
+        ends. It needs OliviaDB 0.6.0 or newer (``start`` fails with the server's log otherwise). Data
         does not survive a restart, so ``restart_with`` is refused: use a normal container for tests
         of a schema's evolution.
 
@@ -258,10 +258,13 @@ class OliviaDbContainer:
         *,
         attrs: Mapping[str, str] | None = None,
         tenant: str | None = None,
-        profiles: Sequence[str] = ("read", "memory"),
+        scopes: Sequence[str] = ("read", "write"),
+        profiles: Sequence[str] | None = None,
     ) -> str:
         """A random key for a principal (of the container's tenant unless ``tenant`` says another);
-        returns it. Keys are part of the configuration: give them before ``start()``."""
+        returns it. Keys are part of the configuration: give them before ``start()``. ``scopes`` are the
+        key's scopes (``read``, ``write``, ``admin``; the configuration member ``scopes`` of 0.6);
+        ``profiles`` is the deprecated name of the same argument (0.5 and older servers)."""
         if self._id is not None:
             raise RuntimeError("add_key: the container is started; keys are configuration")
         t = tenant or self.tenant
@@ -274,7 +277,7 @@ class OliviaDbContainer:
                 "tenant": t,
                 "principal": principal,
                 "attrs": dict(attrs or {}),
-                "profiles": list(profiles),
+                "scopes": list(profiles if profiles is not None else scopes),
                 "secret": secret,
             }
         )
@@ -314,7 +317,7 @@ class OliviaDbContainer:
                     "sha256": hashlib.sha256(k["secret"].encode()).hexdigest(),
                     "tenant": k["tenant"],
                     "principal": k["principal"],
-                    "profiles": k["profiles"],
+                    "scopes": k["scopes"],
                     "attrs": k["attrs"],
                 }
                 for k in self._keys
@@ -368,7 +371,7 @@ class OliviaDbContainer:
             if self.ephemeral and "EPHEMERAL mode" not in self.logs():
                 raise RuntimeError(
                     "OliviaDbContainer(ephemeral=True): the server did not start in its ephemeral mode "
-                    f"(it needs OliviaDB 0.5.0 or newer):\n{self.logs()}"
+                    f"(it needs OliviaDB 0.6.0 or newer):\n{self.logs()}"
                 )
             self._dir = tempfile.mkdtemp(prefix="oliviadb-test-")
             _docker("cp", f"{self._id}:/data/tls/server.pem", self.ca_file)
@@ -588,7 +591,8 @@ class OliviaDbServer:
     profile is written for). ``port_range=(from, to)`` picks both ports at random from ``from`` to ``to``, both
     included (a range of two ports is enough; the container's range is ``[from, to)``). The binary is the
     ``binary=`` file or the environment variable ``OLIVIADB_SERVER_BIN``; ``openssl`` on the path makes the
-    test certificate::
+    test certificate. ``scopes=`` are the key's scopes (default ``read``, ``write``); ``ready_timeout=`` (seconds,
+    default 20) is how long ``start()`` waits for the ports::
 
         with OliviaDbServer(name="ledger-it-1", port_range=(21100, 21200), schema="bank.olv") as srv:
             http = srv.http()
@@ -602,7 +606,9 @@ class OliviaDbServer:
         name: str = "oliviadb-test",
         port_range: tuple[int, int] = (20000, 29999),
         principal: str = "tester",
-        profiles: Sequence[str] = ("read", "memory"),
+        scopes: Sequence[str] = ("read", "write"),
+        profiles: Sequence[str] | None = None,
+        ready_timeout: float = 20.0,
     ) -> None:
         low, high = port_range
         if not 1 <= low < high <= 65535:
@@ -620,7 +626,8 @@ class OliviaDbServer:
         self._name = name
         self._range = port_range
         self._principal = principal
-        self._profiles = list(profiles)
+        self._scopes = list(profiles if profiles is not None else scopes)
+        self._ready_timeout = ready_timeout
         self._dir: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._http_port = 0
@@ -642,7 +649,7 @@ class OliviaDbServer:
                 "sha256": hashlib.sha256(self._key.encode()).hexdigest(),
                 "tenant": "test",
                 "principal": self._principal,
-                "profiles": self._profiles,
+                "scopes": self._scopes,
                 "attrs": {},
             }
         ]
@@ -713,7 +720,7 @@ class OliviaDbServer:
 
     def _wait(self) -> None:
         assert self._proc is not None
-        end = time.monotonic() + 20
+        end = time.monotonic() + self._ready_timeout
         while time.monotonic() < end:
             if self._proc.poll() is not None:
                 raise RuntimeError(f"OliviaDbServer: the server ended with {self._proc.returncode}:\n{self._log()}")
@@ -721,11 +728,11 @@ class OliviaDbServer:
                 if "EPHEMERAL mode" not in self._log():
                     raise RuntimeError(
                         "OliviaDbServer: the server did not start in its ephemeral mode "
-                        f"(it needs OliviaDB 0.5.0 or newer):\n{self._log()}"
+                        f"(it needs OliviaDB 0.6.0 or newer):\n{self._log()}"
                     )
                 return
             time.sleep(0.02)
-        raise RuntimeError(f"OliviaDbServer: not listening after 20 s:\n{self._log()}")
+        raise RuntimeError(f"OliviaDbServer: not listening after {self._ready_timeout:g} s:\n{self._log()}")
 
     def stop(self) -> None:
         """Stops the server and removes its directory; safe to call twice."""

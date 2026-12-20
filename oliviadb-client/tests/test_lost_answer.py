@@ -127,6 +127,45 @@ class LostAnswer(unittest.TestCase):
         with self.assertRaises(OutcomeUnknownError):
             c._request("POST", "/v1/txn", BODY, resend=True)
 
+    def test_http_pooled_connection_reset_after_the_request_then_connect_fails(self) -> None:
+        """The owner's re-check of 659: the reset of a reused pooled connection came after the request
+        was written; the resend on a new connection cannot connect. The first copy may have committed:
+        ``OutcomeUnknownError``, not ``UnavailableError``."""
+        lst = socket.socket()
+        lst.bind(("127.0.0.1", 0))
+        lst.listen(4)
+        port = lst.getsockname()[1]
+
+        def read_request(s: socket.socket) -> None:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += s.recv(65536)
+            head, _, rest = data.partition(b"\r\n\r\n")
+            n = 0
+            for line in head.split(b"\r\n"):
+                if line.lower().startswith(b"content-length:"):
+                    n = int(line.split(b":")[1])
+            while len(rest) < n:
+                rest += s.recv(65536)
+
+        def serve() -> None:
+            s, _ = lst.accept()
+            s.settimeout(5)
+            read_request(s)  # the warm-up read: answered, the connection stays open (pooled)
+            body = b'{"ok": true}'
+            head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+            s.sendall(head % len(body) + body)
+            read_request(s)  # the transaction on the reused connection: read, never answered
+            lst.close()  # down from now on: the resend cannot connect
+            reset(s)
+
+        threading.Thread(target=serve, daemon=True).start()
+        c = OliviaDbClient(f"http://127.0.0.1:{port}", api_key="k", retry_for=0.5)
+        c._request("GET", "/v1/capabilities", None)
+        with self.assertRaises(OutcomeUnknownError) as e:
+            c._request("POST", "/v1/txn", BODY, resend=True)
+        self.assertNotIsInstance(e.exception, UnavailableError)
+
 
 if __name__ == "__main__":
     unittest.main()

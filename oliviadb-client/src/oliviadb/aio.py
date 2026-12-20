@@ -66,6 +66,7 @@ from .dsl import (
     Many,
     N,
     Node,
+    Order,
     P,
     Page,
     Path,
@@ -221,7 +222,7 @@ class AsyncDb:
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: W | None = None,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Page[M]: ...
     @overload
@@ -235,7 +236,7 @@ class AsyncDb:
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: None = None,
-        order: str | None = None,
+        order: Order | None = None,
         from_: Any = None,
     ) -> Page[M]: ...
     async def list(self, c: Listable[M, Any], **kw: Any) -> Page[M]:

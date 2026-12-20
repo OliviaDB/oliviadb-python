@@ -56,6 +56,10 @@ class ServerPathTest(unittest.TestCase):
         require_server_path(m.path, "Account")
         require_server_path(dataclasses.replace(m, label="y").path, "Account")
 
+    def test_a_program_cannot_make_a_server_path(self) -> None:
+        with self.assertRaises(RequestRefusedError):
+            ServerPath("Customer/B/Account/A1")
+
     def test_a_path_that_was_put_in_afterwards_is_refused_at_every_level(self) -> None:
         m = decode(ACCOUNT, NODE)
         for forged in ("Customer/B/Account/A1", "Customer/A/Account/A1~01", "Customer/A/Account/A1", ""):

@@ -82,3 +82,10 @@ from oliviadb_langgraph import JsonSerde, OliviaDBSaver
 
 saver = OliviaDBSaver(client, serde=JsonSerde())
 ```
+
+A thread can be continued by the other language: channel versions are strings in both, and a thread whose versions
+are integers (written by `@olivia-db/langgraph` 0.6.0) goes on with integers. `JsonSerde` writes `None` as the type
+`json` (LangGraph.js does not read the type `null`), an `Interrupt` as LangChain's constructor envelope (Python reads it
+back as an `Interrupt`, so a graph that calls `interrupt()` is resumed with `Command(resume=...)`; LangGraph.js sees
+plain data) and the exception of a failed node (the pending write `__error__`) as `{"error", "message"}` (read back as
+a dict). Other LangGraph objects (messages, dataclasses) are a `TypeError` at the write.

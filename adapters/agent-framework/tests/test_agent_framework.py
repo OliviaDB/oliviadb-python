@@ -19,6 +19,34 @@ def client():
     return OliviaDbClient(URL, api_key=os.environ["OLIVIADB_API_KEY"])
 
 
+class StepIds(unittest.TestCase):
+    """OliviaDB/oliviadb#539: the same exchange in two runs is two episodes (two step ids). The client is
+    a recorder, no server is needed."""
+
+    def test_the_same_text_in_two_runs_has_two_step_ids(self):
+        from agent_framework import AgentSession, Message, SessionContext
+        from oliviadb_agent_framework import OliviaDBMemoryProvider
+
+        class Rec:
+            def __init__(self):
+                self.calls = []
+
+            def remember(self, thread, text, step):
+                self.calls.append((thread, text, step))
+
+        rec = Rec()
+        p = OliviaDBMemoryProvider(rec, thread="t1")
+
+        async def run():
+            for _ in range(2):
+                ctx = SessionContext(input_messages=[Message("user", ["yes"])])
+                await p.after_run(agent=None, session=AgentSession(session_id="s"), context=ctx, state={})
+
+        asyncio.run(run())
+        self.assertEqual(len(rec.calls), 2)
+        self.assertNotEqual(rec.calls[0][2], rec.calls[1][2])
+
+
 @unittest.skipUnless(URL, "OLIVIADB_SERVER_URL not set")
 class Providers(unittest.TestCase):
     def test_history_provider_round_trip(self):

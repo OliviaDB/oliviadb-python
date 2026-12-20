@@ -32,3 +32,10 @@ async def reads(adb: AsyncDb, db: Db, notes: Notes, many: Many[Note], one: Uniqu
         x: Note = note
         _ = x
     _ = (sync_page, page, wrong, hits, hit, ids, n)
+
+
+def orders(adb: AsyncDb, db: Db, notes: Notes) -> None:
+    """OliviaDB/oliviadb#566: ``order`` is ``Literal["asc", "desc"]`` on both sides, a wrong word is a type error."""
+    db.list(notes, order="desc")
+    db.list(notes, order="descending")  # type: ignore[call-overload]
+    adb.list(notes, order="descending")  # type: ignore[call-overload]

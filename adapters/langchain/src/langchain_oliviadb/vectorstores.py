@@ -16,6 +16,7 @@ langchain-core's ``maximal_marginal_relevance``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import uuid
@@ -26,9 +27,9 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.vectorstores import VectorStore
 from langchain_core.vectorstores.utils import maximal_marginal_relevance
-from oliviadb import OliviaDbClient
+from oliviadb import OliviaDbClient, OliviaDbError
 
-from ._aio import AsyncStates, SyncState, drive
+from ._aio import AsyncStates, SyncState, check_body_size, drive, no_batch_write
 
 _LOGIC = {"$and", "$or", "$not"}
 
@@ -122,18 +123,40 @@ class OliviaDBVectorStore(VectorStore):
         metadatas: Sequence[dict[str, Any]] | None,
         ids: Sequence[str] | None,
     ) -> list[str]:
-        out: list[str] = []
+        # One transaction on a server of 0.6.4 or later (OliviaDB/oliviadb#550). Every document is checked
+        # against the server's body limit first. An earlier server has no batch write: the fallback below
+        # deletes the documents of this call that did not exist before when a write fails; a document
+        # that this call replaced (an id that was already stored) is not restored there.
+        items: list[tuple[str, dict[str, Any], list[float]]] = []
         for i, (text, vec) in enumerate(zip(texts, vectors, strict=True)):
             key = ids[i] if ids and ids[i] else uuid.uuid4().hex
             md = dict(metadatas[i]) if metadatas else {}
-            await io.state_put(
-                self.namespace,
-                key,
-                {"page_content": text, "metadata": md},
-                index=["page_content"],
-                vector=_check_vector(vec),
+            doc = {"page_content": text, "metadata": md}
+            vector = _check_vector(vec)
+            check_body_size(f"document {key!r} of the batch", doc, vector)
+            items.append((key, doc, vector))
+        try:
+            done = await io.state_put_many(
+                self.namespace, [{"key": k, "value": d, "index": ["page_content"], "vector": v} for k, d, v in items]
             )
-            out.append(key)
+            return [r["key"] for r in done]
+        except OliviaDbError as e:
+            if not no_batch_write(e):
+                raise
+        # A server of an earlier release has no batch write: the client-side version below.
+        given = {ids[i] for i in range(len(items)) if ids and ids[i]}
+        existing = {k for k in given if await io.state_get(self.namespace, k) is not None}
+        out: list[str] = []
+        try:
+            for key, doc, vector in items:
+                await io.state_put(self.namespace, key, doc, index=["page_content"], vector=vector)
+                out.append(key)
+        except BaseException:
+            for key in out:
+                if key not in existing:
+                    with contextlib.suppress(Exception):  # the original error is the one to report
+                        await io.state_delete(self.namespace, key)
+            raise
         return out
 
     async def _search(

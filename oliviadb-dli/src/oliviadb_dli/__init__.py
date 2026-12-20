@@ -336,12 +336,31 @@ class Library:
         ca_file: str | None = None,
         server_name: str | None = None,
         store: str | None = None,
+        compact: bool | None = None,
+        read_ahead: int | None = None,
+        record_prefetch: bool | None = None,
+        pattern: bool | None = None,
     ) -> System:
         """A system bound to the DL/I server at address (host:port, the native protocol over TLS;
-        or unix:/path): its programs' calls run in the server (client mode, C ABI 14)."""
+        or unix:/path): its programs' calls run in the server (client mode, C ABI 14).
+
+        compact, record_prefetch and pattern turn the setting on or off, read_ahead is the most
+        calls the server may run ahead (0: none). A setting left out is taken from its
+        OLIVIADB_DLI_* variable, else the default; one given wins over the variable."""
         if not self._client:
             raise LoadError(f"{self.path} has C ABI version {self.abi_version()}; client mode needs 14")
-        given = {"key": key, "key_file": key_file, "ca_file": ca_file, "server_name": server_name, "store": store}
+        given: dict[str, str | None] = {
+            "key": key,
+            "key_file": key_file,
+            "ca_file": ca_file,
+            "server_name": server_name,
+            "store": store,
+        }
+        for name, flag in (("compact", compact), ("record_prefetch", record_prefetch), ("pattern", pattern)):
+            if flag is not None:
+                given[name] = "1" if flag else "0"
+        if read_ahead is not None:
+            given["read_ahead"] = str(int(read_ahead))
         opts = {k: v for k, v in given.items() if v is not None}
         h = self._dll.oliviadb_connect(_name(address), json.dumps(opts).encode())
         if not h:

@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import uuid
 from typing import Any
 
 from llama_index.core.base.llms.types import ChatMessage
 from llama_index.core.memory.memory import BaseMemoryBlock
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, PrivateAttr
 
 
 class OliviaDBMemoryBlock(BaseMemoryBlock[str]):
@@ -26,6 +27,11 @@ class OliviaDBMemoryBlock(BaseMemoryBlock[str]):
     # True: recall only the episodes of `thread` (facts carry no thread and are left out). False: any
     # thread of the key can be recalled.
     thread_only: bool = Field(default=False)
+    # The step ids of the flushes: this object's own run id and a count, so that the same text flushed
+    # in two turns ("user: yes") is two episodes, not a retry of the first (OliviaDB/oliviadb#539).
+    # The client's own retries of one flush reuse the step id it was given.
+    _run: str = PrivateAttr(default_factory=lambda: uuid.uuid4().hex)
+    _flushes: int = PrivateAttr(default=0)
 
     async def _aget(self, messages: list[ChatMessage] | None = None, **block_kwargs: Any) -> str:
         if not messages:
@@ -43,5 +49,6 @@ class OliviaDBMemoryBlock(BaseMemoryBlock[str]):
         text = "\n".join(f"{m.role.value}: {m.content}" for m in messages if m.content)
         if not text:
             return
-        step = hashlib.sha256((self.thread + text).encode()).hexdigest()[:32]
+        self._flushes += 1
+        step = hashlib.sha256(f"{self.thread}\0{self._run}\0{self._flushes}\0{text}".encode()).hexdigest()[:32]
         await asyncio.to_thread(self.client.remember, self.thread, text, step)

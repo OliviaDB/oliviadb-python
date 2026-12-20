@@ -193,5 +193,28 @@ class ThreadOnly(unittest.TestCase):
         self.assertNotIn(word, asyncio.run(strict._aget(ask)))
 
 
+class StepIds(unittest.TestCase):
+    """OliviaDB/oliviadb#539: the same text flushed in two turns is two episodes (two step ids), as
+    the server records one episode per step id. No server is needed: the client is a recorder."""
+
+    def test_the_same_text_in_two_flushes_has_two_step_ids(self):
+        from oliviadb_llamaindex import OliviaDBMemoryBlock
+
+        class Rec:
+            def __init__(self):
+                self.calls = []
+
+            def remember(self, thread, text, step):
+                self.calls.append((thread, text, step))
+
+        rec = Rec()
+        block = OliviaDBMemoryBlock(client=rec, thread="t1")
+        asyncio.run(block._aput([msg("user", "yes")]))
+        asyncio.run(block._aput([msg("user", "yes")]))
+        self.assertEqual(len(rec.calls), 2)
+        self.assertNotEqual(rec.calls[0][2], rec.calls[1][2])
+        self.assertEqual(len(rec.calls[0][2]), 32)
+
+
 if __name__ == "__main__":
     unittest.main()

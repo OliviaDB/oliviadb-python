@@ -149,6 +149,23 @@ class History(unittest.TestCase):
         evens = list(s.list(cfg, filter={"step": 4}))
         self.assertEqual([t.metadata["step"] for t in evens], [4])
 
+    def test_before_with_a_limit_does_not_read_the_newer_checkpoints(self):
+        """The owner's re-check of 430: `list(before=X, limit=1)` cost one request per checkpoint
+        newer than X; the listing now starts at X, so the cost does not depend on where X is."""
+        srv = FakeServer()
+        s, _, _ = run_steps(srv, self.N, self.C)
+        cfg = {"configurable": {"thread_id": "th", "checkpoint_ns": ""}}
+        every = list(s.list(cfg))
+        costs = []
+        for i in (1, 60, 119):
+            srv.calls.clear()
+            got = list(s.list(cfg, before=every[i].config, limit=1))
+            self.assertEqual([t.checkpoint["id"] for t in got], [every[i + 1].checkpoint["id"]] if i < 119 else [])
+            costs.append(len(srv.calls))
+        self.assertLessEqual(max(costs), 6, costs)
+        self.assertEqual(costs[0], costs[1], costs)
+        print(f"list(before=..., limit=1) at three depths: {costs} requests")
+
     def test_step_write_requests(self):
         srv = FakeServer()
         _, _, marks = run_steps(srv, 20, 4)

@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 import json
 import ssl
+import threading
 import weakref
-from collections.abc import Awaitable, Coroutine
+from collections.abc import Awaitable, Coroutine, Sequence
 from typing import Any, TypeVar, cast
 
 import httpx
@@ -45,6 +46,58 @@ def _unavailable(detail: str, retryable: bool = True) -> OliviaDbError:
     return OliviaDbError.of(
         503, {"type": "about:blank", "title": "unavailable", "detail": detail, "retryable": retryable}
     )
+
+
+# The server refuses a request body over 1 MiB (413, docs/network-api.md, "Errors"); a batch checks its
+# items against it before it writes the first one (OliviaDB/oliviadb#550).
+MAX_BODY = 1_048_576
+_BODY_MARGIN = 4096  # namespace, key and the other members around the value
+
+
+def check_body_size(what: str, *parts: Any) -> None:
+    """Refuse an item the server would answer 413 for, before anything of its batch is written."""
+    n = _BODY_MARGIN + sum(len(json.dumps(p, separators=(",", ":"))) for p in parts)
+    if n > MAX_BODY:
+        raise ValueError(
+            f"{what} is about {n} bytes as a request, over the server's limit of {MAX_BODY}: nothing was written"
+        )
+
+
+_THREAD_LOCKS: dict[tuple[str, ...], threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+_LOOP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, ...], asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+class _ThreadLock:
+    """A per-namespace ``threading.Lock`` as an async context manager that never suspends (the blocking client)."""
+
+    def __init__(self, lock: threading.Lock):
+        self._lock = lock
+
+    async def __aenter__(self) -> None:
+        self._lock.acquire()
+
+    async def __aexit__(self, *exc: object) -> None:
+        self._lock.release()
+
+
+def namespace_lock(namespace: Sequence[str], is_async: bool) -> Any:
+    """Keeps the writes of one namespace that this process makes through a lock one after the other: a batch of
+    messages is then stored as one run, not interleaved with another batch of this process. It holds only within one
+    process (and, for the asynchronous client, one event loop): another process's writes can still fall between."""
+    key = tuple(namespace)
+    if not is_async:
+        with _THREAD_LOCKS_GUARD:
+            return _ThreadLock(_THREAD_LOCKS.setdefault(key, threading.Lock()))
+    locks = _LOOP_LOCKS.setdefault(asyncio.get_running_loop(), {})
+    return locks.setdefault(key, asyncio.Lock())
+
+
+def no_batch_write(e: OliviaDbError) -> bool:
+    """Whether a refusal of ``items`` is a server of an earlier release (it does not know the argument)."""
+    return e.status == 422 and ("unknown argument" in str(e) or "missing argument key" in str(e))
 
 
 class _StateOps:
@@ -78,6 +131,12 @@ class _StateOps:
             },
         )
 
+    async def state_put_many(self, namespace: list[str], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Writes the documents in one transaction (all or nothing; a server of 0.6.4 or later). An item
+        without ``key`` is appended under a fresh increasing key. Returns ``[{"key", "version"}, ...]``."""
+        r = await self._post("/v1/state/put", {"namespace": list(namespace), "items": items})
+        return cast("list[dict[str, Any]]", r["items"])
+
     async def state_append(self, namespace: list[str], value: Any, ttl_ms: int | None = None) -> dict[str, Any]:
         """Adds a document under a fresh increasing key."""
         return await self._post("/v1/state/append", {"namespace": list(namespace), "value": value, "ttl_ms": ttl_ms})
@@ -104,7 +163,13 @@ class _StateOps:
 
     async def state_clear(self, namespace: list[str]) -> int:
         """Delete every document of this namespace and of no other (``state_delete(..., prefix=True)``
-        also deletes the namespaces below it). Returns how many were deleted."""
+        also deletes the namespaces below it). One request and all or nothing on a server that takes
+        ``all`` (0.6.4 and later), else one request per document. Returns how many were deleted."""
+        try:
+            return int((await self._post("/v1/state/delete", {"namespace": list(namespace), "all": True}))["deleted"])
+        except OliviaDbError as e:
+            if not (e.status == 422 and "unknown argument" in str(e)):
+                raise
         keys = [i["key"] for i in await self.state_list_all(namespace)]
         n = 0
         for k in keys:

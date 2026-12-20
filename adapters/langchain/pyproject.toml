@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "langchain-oliviadb"
-version = "0.6.1"
+version = "0.6.4"
 description = "LangChain vector store and chat message history backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 # Built and tested against langchain-core 1.9.5 and langchain-tests 1.2.0.
-dependencies = ["oliviadb>=0.6.1", "langchain-core>=1.0,<2", "httpx>=0.27", "numpy>=1.26"]
+dependencies = ["oliviadb>=0.6.4", "langchain-core>=1.0,<2", "httpx>=0.27", "numpy>=1.26"]
 
 [project.optional-dependencies]
 test = ["langchain-tests>=1.2,<2", "pytest>=8", "pytest-asyncio>=0.24"]

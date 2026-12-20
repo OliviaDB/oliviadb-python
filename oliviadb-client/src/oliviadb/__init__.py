@@ -70,7 +70,7 @@ __all__ = [
     "otel_traceparent",
     "path_template",
 ]
-__version__ = "0.6.1"
+__version__ = "0.6.4"
 
 
 @dataclass(frozen=True)
@@ -639,6 +639,11 @@ class _ConnectFailed(OSError):
     never sent, so nothing was applied."""
 
 
+class _ResentFailed(OSError):
+    """The request was written on a reused connection that then ended without an answer, and sending it
+    again on a new connection failed before it was sent: the first copy may have been applied."""
+
+
 def _not_sent(e: BaseException) -> bool:
     """Whether a failure came before the request was sent: nothing was applied."""
     if isinstance(e, _ConnectFailed):
@@ -1169,6 +1174,7 @@ class OliviaDbClient:
         pool = self._pools[node]
         if pool is None:
             return self._exchange_urllib(self.bases[node], method, path, data, h, stream)
+        resent = False
         while True:
             conn, reused = pool.take()
             try:
@@ -1202,7 +1208,12 @@ class OliviaDbClient:
                     e, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
                 )
                 if stale and again:
+                    resent = True
                     continue
+                if resent and method != "GET" and isinstance(e, _ConnectFailed):
+                    # The first copy was written before the reset: a failed connect now does not make
+                    # it "not sent" (#659).
+                    raise _ResentFailed(f"the first copy got no answer and sending it again failed: {e}") from e
                 raise
             pool.give(conn)
             return resp.status, resp.headers, body
@@ -1323,7 +1334,7 @@ class OliviaDbClient:
 
         ``thread`` favours that thread's recent episodes; with ``thread_only=True`` only its
         episodes enter the pack (facts and digests carry no thread and are left out). A server
-        older than 0.6.0 ignores ``thread_only``."""
+        older than 0.6.0 refuses ``thread_only`` (412, ``unknown argument thread_only``)."""
         return self._post(
             "/v1/memory/recall",
             {
@@ -1395,6 +1406,16 @@ class OliviaDbClient:
             raise ValueError(f"{which}: the reports are stats and check")
         return self.request("GET", f"/v1/admin/{which}")
 
+    def add_alias(self, entity: str, alias: str) -> dict[str, Any]:
+        """Make ``alias`` another name of ``entity`` (``POST /v1/admin/memory/aliases``, admin; the
+        entity is created when new). An alias that already names another entity is refused (409)."""
+        return self._post("/v1/admin/memory/aliases", {"entity": entity, "alias": alias})
+
+    def remove_alias(self, entity: str, alias: str) -> dict[str, Any]:
+        """Take ``alias`` off ``entity`` again (admin): matching never joins it to that entity again,
+        facts already written under it stay with the entity, and the entity's own name is refused."""
+        return self._post("/v1/admin/memory/aliases/remove", {"entity": entity, "alias": alias})
+
     def memory_index_purge(self) -> dict[str, Any]:
         """Compact deleted recall-index entries out of the live files (admin)."""
         return self._post("/v1/admin/memory/index/purge", {})
@@ -1448,6 +1469,21 @@ class OliviaDbClient:
             },
         )
 
+    def state_put_many(
+        self, namespace: list[str], items: list[dict[str, Any]], visibility: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Write up to 1000 documents of one namespace in one transaction: all are stored or none
+        (a server of 0.6.4 or later; an earlier one answers 422 ``unknown argument``). Each item is
+        ``{"key": ..., "value": ..., "ttl_ms": ..., "index": ..., "vector": ...}``; an item without a
+        ``key`` is appended under a fresh increasing key, as :meth:`state_append` does. Returns
+        ``[{"key", "version"}, ...]`` in the order given."""
+        return cast(
+            "list[dict[str, Any]]",
+            self._post("/v1/state/put", {"namespace": list(namespace), "items": list(items), "visibility": visibility})[
+                "items"
+            ],
+        )
+
     def state_update(
         self,
         namespace: list[str],
@@ -1478,14 +1514,42 @@ class OliviaDbClient:
                 return None
             raise
 
+    def state_get_many(self, namespace: list[str], keys: list[str]) -> list[dict[str, Any] | None]:
+        """The documents at ``keys`` of one namespace, one entry per key in the order given (``None``
+        where there is none): one request per 100 keys (``POST /v1/state/get_many``, 0.6.0 and later;
+        the server refuses 0 and more than 100 keys per request, so the client splits). A server
+        without the route (404 or 405: the route itself never answers 404) is read key by key, and
+        the refusal is paid once per client."""
+        if not keys:
+            return []
+        if not getattr(self, "_no_get_many", False):
+            out: list[dict[str, Any] | None] = []
+            try:
+                for i in range(0, len(keys), 100):
+                    r = self._post("/v1/state/get_many", {"namespace": list(namespace), "keys": keys[i : i + 100]})
+                    out.extend(r["items"])
+                return out
+            except OliviaDbError as e:
+                if e.status not in (404, 405):
+                    raise
+                self._no_get_many = True
+        return [self.state_get(namespace, k) for k in keys]
+
     def state_delete(self, namespace: list[str], key: str | None = None, prefix: bool = False) -> int:
         r = self._post("/v1/state/delete", {"namespace": list(namespace), "key": key, "prefix": prefix or None})
         return int(r["deleted"])
 
     def state_clear(self, namespace: list[str]) -> int:
         """Delete every document of this namespace and of no other: ``state_delete(..., prefix=True)``
-        also deletes the namespaces below it (a store whose root is nested in this one). One request per
-        document; returns how many were deleted."""
+        also deletes the namespaces below it (a store whose root is nested in this one). One request
+        and all or nothing on a server that takes ``all`` (0.6.4 and later); returns how many were
+        deleted. A server that refuses the argument (422, ``unknown argument``) gets one request per
+        document instead, which is not atomic."""
+        try:
+            return int(self._post("/v1/state/delete", {"namespace": list(namespace), "all": True})["deleted"])
+        except OliviaDbError as e:
+            if not (e.status == 422 and "unknown argument" in str(e)):
+                raise
         keys = [i["key"] for i in self.iter_state_list(namespace)]
         return sum(self.state_delete(namespace, k) for k in keys)
 
@@ -1573,14 +1637,18 @@ class OliviaDbClient:
         after: str | None = None,
         min_score: float | None = None,
         only_matches: bool | None = None,
+        lexical: bool | None = None,
     ) -> list[dict[str, Any]]:
-        """semantic=True ranks a text query by the server embedder's cosine only. ``only_matches``
+        """semantic=True ranks a text query by the server embedder's cosine only; ``lexical=True`` by
+        the BM25 of its words only (statistics over all of the caller's state, not over
+        ``namespace_prefix``: a score changes when other namespaces grow, so tune ``min_score`` with
+        that in mind; 0.6.0 and later). ``only_matches``
         leaves out documents that do not match the query (a text query: share no word with it;
         ``semantic`` or a vector: a cosine that is not positive); ``min_score`` leaves out
         documents scoring below it (scale: about 0.01 to 0.05 for a text query, the cosine with
         ``semantic`` or a vector). One page; all hits: :meth:`iter_state_search`."""
         r = self.state_search_page(
-            namespace_prefix, query, vector, filter, limit, offset, semantic, after, min_score, only_matches
+            namespace_prefix, query, vector, filter, limit, offset, semantic, after, min_score, only_matches, lexical
         )
         return cast("list[dict[str, Any]]", r["items"])
 
@@ -1596,6 +1664,7 @@ class OliviaDbClient:
         after: str | None = None,
         min_score: float | None = None,
         only_matches: bool | None = None,
+        lexical: bool | None = None,
     ) -> dict[str, Any]:
         """``{"items": [...], "next": cursor | None}``."""
         return self._post(
@@ -1611,6 +1680,7 @@ class OliviaDbClient:
                 "after": after,
                 "min_score": min_score,
                 "only_matches": only_matches,
+                "lexical": lexical,
             },
         )
 
@@ -1624,11 +1694,12 @@ class OliviaDbClient:
         page: int = 1000,
         min_score: float | None = None,
         only_matches: bool | None = None,
+        lexical: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Every hit of a search, in its order, following the server's cursors."""
         yield from _follow(
             lambda after: self.state_search_page(
-                namespace_prefix, query, vector, filter, page, 0, semantic, after, min_score, only_matches
+                namespace_prefix, query, vector, filter, page, 0, semantic, after, min_score, only_matches, lexical
             ),
             "items",
             page,

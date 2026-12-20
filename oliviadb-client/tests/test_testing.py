@@ -353,6 +353,26 @@ class ServerProcess(unittest.TestCase):
         self.assertTrue(os.path.isabs(OliviaDbServer("./bin/oliviadb-server")._binary))
         self.assertEqual(OliviaDbServer("oliviadb-server")._binary, "oliviadb-server")
 
+    def test_keys_use_the_0_6_scope_names_not_the_deprecated_profiles(self) -> None:
+        # Names: docs/identity-access.md of the core (scopes read, write, admin; `profiles`, `memory` deprecated).
+        key = json.loads(OliviaDbServer("bin")._config())["api_keys"][0]
+        self.assertEqual(key["scopes"], ["read", "write"])
+        self.assertNotIn("profiles", key)
+        self.assertEqual(
+            json.loads(OliviaDbServer("bin", scopes=["read"])._config())["api_keys"][0]["scopes"], ["read"]
+        )
+        db = OliviaDbContainer("img")
+        db.add_key("a", scopes=("read", "write", "admin"))
+        db.add_key("b")
+        keys = json.loads(db._config())["api_keys"]
+        self.assertEqual([k["scopes"] for k in keys], [["read", "write", "admin"], ["read", "write"]])
+        self.assertTrue(all("profiles" not in k for k in keys))
+
+    def test_the_readiness_wait_is_an_option(self) -> None:
+        srv = OliviaDbServer("bin")
+        self.assertEqual(srv._ready_timeout, 20.0)
+        self.assertEqual(OliviaDbServer("bin", ready_timeout=90)._ready_timeout, 90)
+
     def test_the_configuration_is_ephemeral_with_the_digest_of_the_key(self) -> None:
         srv = OliviaDbServer("bin", schema=SCHEMA)
         cfg = json.loads(srv._config())
