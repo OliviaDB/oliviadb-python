@@ -9,6 +9,10 @@
 set -eu
 cd "$(dirname "$0")"
 step() { printf '\n== %s\n' "$*"; }
+step "REUSE compliance"
+if command -v reuse >/dev/null 2>&1; then reuse lint
+elif command -v uvx >/dev/null 2>&1; then uvx --from 'reuse[charset-normalizer]' reuse lint
+else echo "reuse not installed: skipped here (CI runs it)"; fi
 VENVS=${OLIVIADB_VENVS:-$PWD/.venvs}  # absolute: later steps change directory
 step lint
 if [ ! -x "$VENVS/lint/bin/ruff" ] || ! cmp -s requirements-lint.txt "$VENVS/lint/requirements-lint.txt"; then
