@@ -8,6 +8,12 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+### Changed
+
+- The repository is REUSE 3.3 compliant (`REUSE.toml`, `LICENSES/`, a `reuse lint` step in `check.sh` and CI) and has a REUSE badge.
+
 ### Added
 
 - `release.yml` has a manual run (`workflow_dispatch`, inputs `tag` and `project`) that builds a release that is out from its tag and publishes one PyPI project of it, without touching the GitHub Release: how `langchain-oliviadb` 0.6.0 reaches PyPI after its pending publisher was registered. Refs OliviaDB/oliviadb#534
