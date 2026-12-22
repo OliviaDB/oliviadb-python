@@ -29,7 +29,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.4
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.5
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
@@ -222,12 +222,12 @@ restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a tes
 from oliviadb.testing import OliviaDbContainer
 
 # 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.4", schema="ledger.olv", keys={"teller": {}}).start()
+db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.5", schema="ledger.olv", keys={"teller": {}}).start()
 
 # 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 #    thrown away when the server ends. restart_with is refused.
 fast = OliviaDbContainer(
-    "ghcr.io/oliviadb/oliviadb:0.6.4", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
+    "ghcr.io/oliviadb/oliviadb:0.6.5", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
 ).start()
 ```
 
