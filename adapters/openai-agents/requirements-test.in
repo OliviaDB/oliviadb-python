@@ -5,4 +5,4 @@
 #   uv pip compile --universal --python-version 3.11 --generate-hashes requirements-test.in -o requirements-test.txt
 # (or: python3 tools/refresh_pins.py, which does it for every adapter).
 # Built and tested against openai-agents 0.26.0 (pyproject.toml).
-openai-agents==0.26.0
+openai-agents==0.27.0
