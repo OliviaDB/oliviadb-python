@@ -8,6 +8,11 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-22
+
+No functional change. Released with the 0.6.7 server, whose `oliviadb codegen` and documentation name client version
+0.6.7.
+
 ## [0.6.6] - 2026-12-22
 
 No functional change. Released with the 0.6.6 server, whose `oliviadb codegen` and documentation name client version
