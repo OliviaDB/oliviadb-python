@@ -5,13 +5,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-langgraph"
-version = "0.6.7"
+version = "0.6.8"
 description = "LangGraph checkpointer and store backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # langgraph 1.3 needs 3.11
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
 # Built and tested against langgraph 1.3.4, langgraph-checkpoint 4.4.1.
-dependencies = ["oliviadb>=0.6.7", "langgraph>=1.3,<2", "langgraph-checkpoint>=4.4.1,<5", "httpx>=0.27"]
+dependencies = ["oliviadb>=0.6.8", "langgraph>=1.3,<2", "langgraph-checkpoint>=4.4.1,<5", "httpx>=0.27"]
 
 [project.optional-dependencies]
 test = ["langgraph-checkpoint-conformance==0.0.3"]
@@ -25,3 +34,6 @@ Issues = "https://github.com/OliviaDB/oliviadb/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+oliviadb_langgraph = ["py.typed"]

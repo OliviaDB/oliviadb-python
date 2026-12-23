@@ -52,6 +52,7 @@ from . import (
     _add_listener,
     _call_hooks,
     _emit,
+    _is_tls_failure,
     _logging,
     _outcome_unknown,
     _remove_listener,
@@ -103,16 +104,31 @@ class NativeProtocolError(OliviaDbError):
 
 
 class NativeConnectError(UnavailableError, ConnectionError):
-    """The connection could not be made: no answer to the handshake, a TLS handshake that failed
-    (a certificate the CA does not vouch for) or a server that did not select ALPN ``oliviadb/1``.
-    Nothing was sent, so nothing was applied. It is an ``OliviaDbError`` (``UnavailableError``,
-    status 503) and still a ``ConnectionError`` (an ``OSError``), so either ``except`` sees it."""
+    """The connection could not be made: refused or reset, no answer to the handshake, a TLS handshake
+    that failed (a certificate the CA does not vouch for) or a server that did not select ALPN
+    ``oliviadb/1``. Nothing was applied. It is retryable, except a certificate that is not trusted.
+    It is an ``OliviaDbError`` (``UnavailableError``, status 503) and still a ``ConnectionError``
+    (an ``OSError``), so either ``except`` sees it."""
 
-    def __init__(self, detail: str) -> None:
-        UnavailableError.__init__(self, 503, {"type": "unavailable", "detail": detail, "retryable": True})
+    def __init__(self, detail: str, retryable: bool = True) -> None:
+        UnavailableError.__init__(self, 503, {"type": "unavailable", "detail": detail, "retryable": retryable})
+
+    @classmethod
+    def failed(cls, detail: str, cause: BaseException) -> NativeConnectError:
+        """The error of a connect that failed with ``cause``."""
+        if _is_tls_failure(cause):
+            return cls(f"{detail} (the server's certificate is not trusted: pass ca_file=)", retryable=False)
+        return cls(detail)
 
     def __str__(self) -> str:
         return str(self.detail)
+
+
+def _open_socket(host: str, port: int, timeout: float | None) -> socket.socket:
+    try:
+        return socket.create_connection((host, port), timeout)
+    except OSError as e:
+        raise NativeConnectError(f"{host}:{port}: {e}") from e
 
 
 def _text(b: bytes) -> str:
@@ -1290,7 +1306,7 @@ class NativeClient:
             b"\x00\x01\x00\x01"
             + _varint(2)
             + _lp(b"client")
-            + _lp(b"oliviadb-python 0.6.7")
+            + _lp(b"oliviadb-python 0.6.8")
             # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
             + _lp(b"change_started")
             + _lp(b"1")
@@ -1325,6 +1341,9 @@ class NativeClient:
             sock.close()
             if isinstance(e, TimeoutError):
                 raise NativeConnectError(f"no answer to the handshake within {sock.gettimeout() or 0:g} s") from e
+            if isinstance(e, OSError) and not isinstance(e, NativeConnectError):
+                hint = "" if isinstance(sock, ssl.SSLSocket) else " (is this a TLS port? use connect_tls)"
+                raise NativeConnectError.failed(f"the handshake failed: {e}{hint}", e) from e
             raise
         limit = sock.gettimeout()
         sock.settimeout(None)
@@ -1359,7 +1378,7 @@ class NativeClient:
         handshake take at most ``timeout`` seconds (default ``CONNECT_TIMEOUT``, 30; ``None``:
         without a limit): a node that accepts and never answers raises ``NativeConnectError`` (an
         ``OliviaDbError`` and a ``ConnectionError``)."""
-        s = socket.create_connection((host, port), timeout)
+        s = _open_socket(host, port, timeout)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return cls(s, scheme, credential)
 
@@ -1387,15 +1406,15 @@ class NativeClient:
         ctx = context or client_context(ca_file)
         ctx.set_alpn_protocols([_ALPN])
         name = server_name or host
-        raw = socket.create_connection((host, port), timeout)
+        raw = _open_socket(host, port, timeout)
         try:
             s = ctx.wrap_socket(raw, server_hostname=name)
         except TimeoutError as e:
             raw.close()
             raise NativeConnectError(f"{host}:{port}: TLS handshake: no answer within {timeout or 0:g} s") from e
-        except (ssl.SSLError, ssl.CertificateError) as e:
+        except (OSError, ssl.CertificateError) as e:  # ssl.SSLError is an OSError
             raw.close()
-            raise NativeConnectError(f"{host}:{port}: TLS handshake: {e}") from e
+            raise NativeConnectError.failed(f"{host}:{port}: TLS handshake: {e}", e) from e
         got = s.selected_alpn_protocol()
         if got != _ALPN:
             s.close()
@@ -1407,7 +1426,11 @@ class NativeClient:
     def connect_unix(cls, path: str, scheme: str, credential: str) -> NativeClient:
         """Connects over a Unix socket."""
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(path)
+        try:
+            s.connect(path)
+        except OSError as e:
+            s.close()
+            raise NativeConnectError(f"{path}: {e}") from e
         return cls(s, scheme, credential)
 
     def _send(

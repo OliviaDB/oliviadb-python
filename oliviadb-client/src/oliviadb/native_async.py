@@ -246,7 +246,7 @@ class AsyncNativeClient:
             try:
                 reader, writer = await asyncio.open_connection(host, port, ssl=ctx, server_hostname=name)
             except ssl.SSLError as e:
-                raise NativeConnectError(f"{where}: TLS handshake: {e}") from e
+                raise NativeConnectError.failed(f"{where}: TLS handshake: {e}", e) from e
             except OSError as e:
                 raise NativeConnectError(f"{where}: {e}") from e
             c = cls(reader, writer, timeout)
@@ -255,7 +255,13 @@ class AsyncNativeClient:
                     got = writer.get_extra_info("ssl_object").selected_alpn_protocol()
                     if got != _ALPN:
                         raise NativeConnectError(f"{where}: the server selected ALPN {got or 'none'}, not {_ALPN}")
-                await c._handshake(scheme, credential)
+                try:
+                    await c._handshake(scheme, credential)
+                except NativeConnectError:
+                    raise
+                except OSError as e:
+                    hint = "" if ctx is not None else " (is this a TLS port? use connect_tls)"
+                    raise NativeConnectError.failed(f"{where}: the handshake failed: {e}{hint}", e) from e
             except BaseException:
                 writer.close()
                 raise
@@ -292,7 +298,7 @@ class AsyncNativeClient:
             b"\x00\x01\x00\x01"
             + _varint(2)
             + _lp(b"client")
-            + _lp(b"oliviadb-python 0.6.7")
+            + _lp(b"oliviadb-python 0.6.8")
             # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
             + _lp(b"change_started")
             + _lp(b"1")

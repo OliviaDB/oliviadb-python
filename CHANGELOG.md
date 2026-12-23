@@ -8,6 +8,34 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-23
+
+`oliviadb-embedded` and `oliviadb-dli` of this release carry the 0.6.8 core: what it refuses and
+does differently is in the [core's notes](https://github.com/OliviaDB/oliviadb/blob/v0.6.8/CHANGELOG.md) and
+[upgrade notes](https://docs.olivia-db.com/latest/upgrade-0.6/).
+
+### Fixed (high availability behind one address)
+
+- A request that a standby, or a node that is shutting down, refused (503) is sent again on a new
+  connection. Behind one address for both nodes of a pair (a Kubernetes Service, a TCP load
+  balancer) it was sent on the kept connection, which stays with the node that refused, until the
+  retries ran out.
+
+### Fixed
+
+- A read sent as `POST` (recall, expand, the agent state reads, memory search, read and query, aggregate search, also
+  through `request()`) that got no answer raised `OutcomeUnknownError` ("may have been applied"). It is sent
+  again like a `GET`, to another node when there is one, else it is a retryable `UnavailableError`. Refs OliviaDB/oliviadb#969
+- A manual run of the release workflow uses the tag given to it in every step (the embedded engine's step used the branch name, so publishing one project by hand failed), and skips that step for a tag without `oliviadb-embedded`. Refs OliviaDB/oliviadb#945
+- Package metadata: `oliviadb-langgraph` requires Python 3.11 (its dependencies never installed on 3.10); `oliviadb-openai-agents` allows `openai-agents<1`; `oliviadb-agent-framework` excludes only `opentelemetry-api` 1.46.0 instead of everything from 1.46; every distribution has Python and operating system classifiers; the adapters ship `py.typed`; the wheels of `oliviadb-dli` and `oliviadb-embedded` are platform wheels (`Root-Is-Purelib: false`). Refs OliviaDB/oliviadb#946
+- The native clients (`NativeClient`, `ReconnectingNativeClient`, `AsyncNativeClient`): a refused or reset connection is a `NativeConnectError` (an `OliviaDbError`, still an `OSError`) with `retryable=True`, and an untrusted certificate is `retryable=False` and names `ca_file`; before, the synchronous client raised plain `OSError`s and a certificate failure was retryable. Refs OliviaDB/oliviadb#944
+- `Ref.key_parts` and `v2.Ref.key` refuse a bad percent escape and escaped bytes that are not UTF-8 (`DecodeError`, `V2Error`); before, they read as another key. Refs OliviaDB/oliviadb#572
+- `change_stream` and `events` raise the server's `error` event (a drain at SIGTERM, a lost credential) as an `OliviaDbError`; before, it was handed out as a change. Refs OliviaDB/oliviadb#939
+- `oliviadb-embedded` where no wheel fits (an older glibc, another platform): the install fails and says
+  which platforms have wheels; it installed a package without its library. The error of
+  `oliviadb.embedded` says the same. The Linux wheels of the release built with the 0.6.8 server need
+  glibc 2.28 instead of 2.38. Refs OliviaDB/oliviadb#943
+
 ## [0.6.7] - 2026-12-22
 
 No functional change. Released with the 0.6.7 server, whose `oliviadb codegen` and documentation name client version

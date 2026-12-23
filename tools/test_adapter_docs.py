@@ -18,7 +18,7 @@ class InstallApart(unittest.TestCase):
 
     def test_the_pins_still_conflict(self):
         # When the pins stop conflicting, this test and the notes go.
-        for name, want in (("crewai", "crewai>=1.15,<2"), ("openai-agents", "openai-agents>=0.26,<0.27")):
+        for name, want in (("crewai", "crewai>=1.15,<2"), ("openai-agents", "openai-agents>=0.26,<1")):
             self.assertIn(want, (ROOT / "adapters" / name / "pyproject.toml").read_text())
 
 

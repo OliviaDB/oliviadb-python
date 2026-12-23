@@ -70,7 +70,7 @@ __all__ = [
     "otel_traceparent",
     "path_template",
 ]
-__version__ = "0.6.7"
+__version__ = "0.6.8"
 
 
 @dataclass(frozen=True)
@@ -634,6 +634,40 @@ def _outcome_unknown(detail: str) -> OutcomeUnknownError:
     )
 
 
+#: The ``POST`` routes of the network API that only read (the API description's other ``POST``
+#: routes change something; ``tests/test_lost_read.py`` checks every one of the server's against
+#: this list). A recall records only what its pack held, so a repeated one is harmless.
+_READ_POSTS = frozenset(
+    {
+        "/v1/admin/subjects/export",
+        "/v1/aggregates:batch-get",
+        "/v1/aggregates:batchGet",
+        "/v1/data/recall",
+        "/v1/memory/episodes/list",
+        "/v1/memory/expand",
+        "/v1/memory/export",
+        "/v1/memory/facts/list",
+        "/v1/memory/query",
+        "/v1/memory/read",
+        "/v1/memory/recall",
+        "/v1/memory/search",
+        "/v1/state/get",
+        "/v1/state/get_many",
+        "/v1/state/list",
+        "/v1/state/namespaces",
+        "/v1/state/search",
+    }
+)
+
+
+def _is_read(method: str, path: str) -> bool:
+    """Whether a request cannot change anything, so that one whose answer was lost is sent again."""
+    if method == "GET":
+        return True
+    p = path.split("?", 1)[0]
+    return method == "POST" and (p in _READ_POSTS or p.startswith(("/v1/search/", "/v1/vector-search/")))
+
+
 class _ConnectFailed(OSError):
     """A connection could not be made (refused, no route, TLS handshake failed): the request was
     never sent, so nothing was applied."""
@@ -673,11 +707,20 @@ class Event:
 STARTED_WAIT = 3.0
 
 
+def _stream_error(data: str) -> OliviaDbError:
+    """The problem of an ``error`` event, with which the server ends a stream (it shuts down, or the
+    credential no longer authenticates)."""
+    problem = json.loads(data)
+    return OliviaDbError.of(int(problem.get("status") or 503), problem)
+
+
 class ChangeEvents:
     """The change stream of ``GET /v1/changes`` as server-sent events, opened by
     :meth:`OliviaDbClient.change_stream`: iterate it for the records (``Event``, the id the position).
     ``start_position`` is the position the stream starts after, as the server fixed it (the ``started``
-    event, spec native-protocol.md 4); ``None`` when the server did not say. ``close()`` ends it."""
+    event, spec native-protocol.md 4); ``None`` when the server did not say. ``close()`` ends it. A
+    stream the server ends with an ``error`` event (it shuts down, or the credential no longer
+    authenticates) raises that problem; open it again after the last position when it is retryable."""
 
     def __init__(self, resp: Any, wait: float) -> None:
         self.start_position: str | None = None
@@ -736,6 +779,9 @@ class ChangeEvents:
                     self._q.put(None)
                     raise StopIteration
                 item = got
+            if item[1] == "error":
+                self.close()
+                raise _stream_error(item[2])
             if item[1] != "started":
                 return Event(item[0], json.loads(item[2]))
         raise StopIteration
@@ -797,6 +843,14 @@ def _object(raw: bytes) -> dict[str, Any]:
 #: default, spec ``server-limits.md`` 9), so one idle for longer than this is not reused.
 POOL_SIZE = 8
 POOL_IDLE_SECONDS = 30.0
+
+
+def _not_serving(status: int, problem: dict[str, Any]) -> bool:
+    """A 503 of a node that does not serve at all (a standby, or one shutting down), not of one that
+    is busy: its connections are dropped, because behind one address for several nodes a kept
+    connection stays with the node that refused."""
+    kind = str(problem.get("type", "")).rsplit("/", 1)[-1]
+    return status == 503 and problem.get("retryable") is True and kind in ("unavailable", "shutting-down")
 
 
 def _alive(conn: http.client.HTTPConnection) -> bool:
@@ -1064,12 +1118,14 @@ class OliviaDbClient:
         was not done and goes again (at once to the node a 503 names as primary, else the next
         one, the same node after Retry-After); a request that could not be sent (no connection)
         goes to the next node; a request that was sent and got no answer (timeout, connection
-        reset) goes again only when ``resend`` (default: a GET, or a write that carries an
-        idempotency key: ``remember`` with a ``step_id``); any other write ends as
+        reset) goes again only when it is a read (a GET, or a ``POST`` route that only reads)
+        or ``resend`` (a write that carries an idempotency key: ``remember`` with a
+        ``step_id``); any other write ends as
         ``OutcomeUnknownError``. Transport failures are ``OliviaDbError``s, not ``OSError``s."""
         if self._closed:
             raise _unavailable("the client is closed")
-        again = method == "GET" if resend is None else resend
+        read = _is_read(method, path)
+        again = read or bool(resend)
         data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         h = {"Authorization": self.auth, "Accept": "application/json"}
         if data is not None:
@@ -1107,6 +1163,10 @@ class OliviaDbClient:
                 except ValueError:
                     problem = {"type": "about:blank", "detail": body_bytes.decode(errors="replace"), "retryable": False}
                 err = OliviaDbError.of(status, problem)
+                pool = self._pools[self.cur]
+                if pool is not None and _not_serving(status, problem):
+                    # A load balancer picks the node per connection: the next try opens a new one.
+                    pool.close()
                 if err.retryable and may_retry():
                     attempt += 1
                     self._tl.attempts = attempt + 1
@@ -1139,7 +1199,7 @@ class OliviaDbClient:
                 sent = not _not_sent(e)
                 if sent and not again:
                     raise _outcome_unknown(f"{method} {path}: no answer ({e})") from e
-                if sent and method != "GET":
+                if sent and not read:
                     maybe_applied = True
                 # A node that is down, or a read that got no answer: the next node (only when
                 # there is another).
@@ -1736,13 +1796,18 @@ class OliviaDbClient:
         resp = self._request("GET", f"/v1/watches/{urllib.parse.quote(watch_id)}/events", headers=h, stream=True)
         with resp:
             eid: str | None = None
+            event = "message"
             data: list[str] = []
             for raw in resp:
                 line = raw.decode().rstrip("\r\n")
                 if not line:
                     if data:
+                        if event == "error":
+                            raise _stream_error("\n".join(data))
                         yield Event(eid or "", json.loads("\n".join(data)))
-                    eid, data = None, []
+                    eid, event, data = None, "message", []
+                elif line.startswith("event:"):
+                    event = line[6:].strip()
                 elif line.startswith("id:"):
                     eid = line[3:].strip()
                 elif line.startswith("data:"):

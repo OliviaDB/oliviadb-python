@@ -5,13 +5,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-llamaindex"
-version = "0.6.7"
+version = "0.6.8"
 description = "LlamaIndex Memory backed by OliviaDB: a chat store and a long-term memory block"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
 # Built and tested against llama-index-core 0.14.26.
-dependencies = ["oliviadb>=0.6.7", "llama-index-core>=0.14.24,<0.15"]
+dependencies = ["oliviadb>=0.6.8", "llama-index-core>=0.14.24,<0.15"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"
@@ -22,3 +32,6 @@ Issues = "https://github.com/OliviaDB/oliviadb/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+oliviadb_llamaindex = ["py.typed"]

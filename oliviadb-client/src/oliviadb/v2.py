@@ -13,7 +13,6 @@ import decimal
 import json
 import re
 import time
-import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, NoReturn, TypeVar
@@ -580,7 +579,12 @@ class Ref(Generic[T]):
         """The key parts of the target, decoded, in order across the levels (OliviaDB/oliviadb#344)."""
         if not self.text:
             return ()
-        return tuple(urllib.parse.unquote(p) for level in self.text.split("/") for p in level.split(","))
+        from .dsl import _ref_parts
+
+        try:
+            return _ref_parts(self.text)
+        except ValueError as e:
+            raise V2Error(f"reference {self.text!r}: {e}") from e
 
 
 REF: Codec[Ref[Any]] = Codec("ref", lambda v: Ref(v) if isinstance(v, str) else _bad("reference", v), lambda t: t.text)

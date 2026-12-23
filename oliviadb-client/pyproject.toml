@@ -5,16 +5,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb"
-version = "0.6.7"
+version = "0.6.8"
 description = "Client for OliviaDB's network API: agent memory and layer-1 reads"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
 dependencies = []
 
 [project.optional-dependencies]
 # The native library of oliviadb.embedded (the aggregate engine in the process, for tests and tools).
-embedded = ["oliviadb-embedded==0.6.7"]
+embedded = ["oliviadb-embedded==0.6.8"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

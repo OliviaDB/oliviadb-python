@@ -206,7 +206,10 @@ class Ref(Generic[T_co]):
         percent-encoded): ``Ref.to(path of "S 1").key_parts == ("S 1",)``."""
         if not self.text:
             return ()
-        return tuple(urllib.parse.unquote(p) for level in self.text.split("/") for p in level.split(","))
+        try:
+            return _ref_parts(self.text)
+        except ValueError as e:
+            raise DecodeError(f"reference {self.text!r}: {e}") from e
 
     def __eq__(self, o: object) -> bool:
         return isinstance(o, Ref) and o.text == self.text
@@ -846,6 +849,17 @@ def check_path_type(path: Path, type_: ModelType[Any], node: bool) -> None:
     want = len(types) * 2 - (0 if node else 1)
     if len(levels) != want or [_unescape(n) for n in names] != types:
         raise ValueError(f"{path.text!r} is not the path of a {'node' if node else 'collection'} of {type_.tpath}")
+
+
+def _ref_parts(text: str) -> tuple[str, ...]:
+    """The decoded key parts of a reference text; ``ValueError`` when an escape is bad or its bytes are not
+    UTF-8 (replaced, they would be another key, OliviaDB/oliviadb#572)."""
+    if _BAD_ESCAPE.search(text):
+        raise ValueError("a percent escape is not two hex digits")
+    return tuple(urllib.parse.unquote(p, errors="strict") for level in text.split("/") for p in level.split(","))
+
+
+_BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
 def _unescape(s: str) -> str:

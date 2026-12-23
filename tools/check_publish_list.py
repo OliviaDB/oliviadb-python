@@ -7,6 +7,10 @@ directories (or be the DL/I binding, which has its own step) and its project nam
 matrix. A package that is not shipped says so with a `# not-published` comment line in its
 pyproject.toml (the test-only project of the Mem0-compatible API tests, for example).
 (langchain-oliviadb was in neither list for 0.6.0.)
+
+It also fails when a published package has no Python classifiers or no py.typed (OliviaDB/oliviadb#946),
+and when release.yml reads github.ref_name without inputs.tag: in a manual run that is the branch, not
+the tag (OliviaDB/oliviadb#945).
 """
 
 import re
@@ -30,11 +34,19 @@ for pyproject in sorted(root.rglob("pyproject.toml")):
     text = pyproject.read_text()
     if "# not-published" in text:
         continue
-    name = tomllib.loads(text)["project"]["name"]
+    project = tomllib.loads(text)["project"]
+    name = project["name"]
+    if not any(c.startswith("Programming Language :: Python :: 3.") for c in project.get("classifiers", [])):
+        bad.append(f"{rel} ({name}) has no Python version classifiers")
+    if not list(pyproject.parent.glob("src/**/py.typed")) and name != "oliviadb-embedded":
+        bad.append(f"{rel} ({name}) has no py.typed")
     if rel not in built:
         bad.append(f"{rel} ({name}) is not built by release.yml")
     if name not in published:
         bad.append(f"{rel} ({name}) is not in the pypi job's matrix")
+for number, line in enumerate(workflow.splitlines(), 1):
+    if re.search(r"(?<!inputs\.tag \|\| )github\.ref_name", line):
+        bad.append(f"release.yml line {number} reads github.ref_name without inputs.tag")
 if bad:
-    sys.exit("release.yml misses packages:\n  " + "\n  ".join(bad))
+    sys.exit("check_publish_list:\n  " + "\n  ".join(bad))
 print("every package is built and published by release.yml")

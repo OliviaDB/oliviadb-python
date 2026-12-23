@@ -71,9 +71,10 @@ def library_path() -> pathlib.Path:
     if target and (pathlib.Path(target) / "release" / _libname()).is_file():
         return pathlib.Path(target) / "release" / _libname()
     raise EmbeddedError(
-        f"oliviadb embedded: no {_libname()} found (pip install oliviadb-embedded, or set OLIVIADB_EMBEDDED_LIB "
-        "to the file, or OLIVIADB_EMBEDDED_TARGET to a cargo target directory of the core built with "
-        "`cargo build --release -p oliviadb-embedded-ffi`)"
+        f"oliviadb embedded: no {_libname()} found. `pip install oliviadb-embedded` brings it on Linux x86_64 "
+        "and aarch64 with glibc 2.28 or later and on macOS; elsewhere there is no wheel for the platform: set "
+        "OLIVIADB_EMBEDDED_LIB to the file, or OLIVIADB_EMBEDDED_TARGET to a cargo target directory of the core "
+        "built with `cargo build --release -p oliviadb-embedded-ffi`"
     )
 
 

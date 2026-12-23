@@ -5,16 +5,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-agent-framework"
-version = "0.6.7"
+version = "0.6.8"
 description = "Microsoft Agent Framework history and memory providers backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"  # agent-framework-core needs 3.11
-# Built and tested against agent-framework-core 1.26.0 (requirements-test.txt). Its
-# observability module calls opentelemetry's get_logger in the form opentelemetry-api 1.46.0
-# no longer takes (importing agent_framework fails with a TypeError): below 1.46 until an
-# agent-framework release follows the new API.
-dependencies = ["oliviadb>=0.6.7", "agent-framework-core>=1.26,<2", "opentelemetry-api>=1.39.0,<1.46"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
+# agent-framework-core 1.26.0 calls opentelemetry's get_logger in a form opentelemetry-api 1.46.0
+# refuses (the import fails); 1.46.1 takes it again, so only 1.46.0 is excluded.
+dependencies = ["oliviadb>=0.6.8", "agent-framework-core>=1.26,<2", "opentelemetry-api>=1.39.0,!=1.46.0,<2"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"
@@ -25,3 +32,6 @@ Issues = "https://github.com/OliviaDB/oliviadb/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+oliviadb_agent_framework = ["py.typed"]

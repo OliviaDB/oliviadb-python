@@ -5,14 +5,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-crewai"
-version = "0.6.7"
+version = "0.6.8"
 description = "CrewAI memory storage backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
 # crewai 1.15 supports Python up to 3.13.
 requires-python = ">=3.10,<3.14"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
 # Built and tested against crewai 1.15.47.
-dependencies = ["oliviadb>=0.6.7", "crewai>=1.15,<2"]
+dependencies = ["oliviadb>=0.6.8", "crewai>=1.15,<2"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"
@@ -26,3 +35,6 @@ where = ["src"]
 
 [tool.oliviadb]
 python = "3.13"
+
+[tool.setuptools.package-data]
+oliviadb_crewai = ["py.typed"]

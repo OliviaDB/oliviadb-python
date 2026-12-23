@@ -3,6 +3,8 @@
 
 A release is a tag `vX.Y.Z` on `main`, the same version as the core release it goes with.
 
+It is tagged after the core release has published its GitHub Release (its native libraries come from there), without waiting for the core's images. The workflow first waits for the `ci` run of that commit on `main` (job `ci-green`) and publishes nothing if it did not succeed.
+
 1. `./check.sh` green on `main` against the core release it goes with (`OLIVIADB_CORE`).
 2. Set the version to X.Y.Z (`version` in `oliviadb-client/pyproject.toml`, `oliviadb-dli/pyproject.toml`, `oliviadb-embedded/pyproject.toml` (also the `oliviadb==` it depends on and the `oliviadb-embedded==` pin of the `embedded` extra in `oliviadb-client/pyproject.toml`) and each `adapters/*/pyproject.toml`) and move the `[Unreleased]` section of `CHANGELOG.md`
    to `[X.Y.Z] - YYYY-MM-DD`: the release notes are taken from it. Commit (`git commit -s`).

@@ -343,6 +343,13 @@ class AsyncStateClient(_StateOps):
             except ValueError:
                 problem = {"type": "about:blank", "detail": r.text, "retryable": False}
             err = OliviaDbError.of(r.status_code, problem)
+            kind = str(problem.get("type", "")).rsplit("/", 1)[-1]
+            if r.status_code == 503 and problem.get("retryable") is True and kind in ("unavailable", "shutting-down"):
+                # The node does not serve: behind one address for several nodes the kept connection
+                # stays with it, so it is closed and the next try opens a new one.
+                stream = r.extensions.get("network_stream")
+                if stream is not None:
+                    await stream.aclose()
             if err.retryable and attempt < budget:
                 attempt += 1
                 primary = r.headers.get("oliviadb-primary")
