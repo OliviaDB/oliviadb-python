@@ -8,11 +8,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-dli"
-version = "0.6.9"
+version = "0.6.10"
 description = "DL/I calls from Python on OliviaDB: schedule programs on DBD/PSB definitions and make GU, GN, ISRT, REPL, DLET and the other calls"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "*-native.md"]
+license-files = ["LICENSE", "NOTICE", "*-native.md"]
 requires-python = ">=3.10"
 classifiers = [
   "Programming Language :: Python :: 3",

@@ -9,11 +9,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-embedded"
-version = "0.6.9"
+version = "0.6.10"
 description = "The OliviaDB aggregate engine in the Python process, for tests and tools: the native library of oliviadb.embedded"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "*-native.md"]
+license-files = ["LICENSE", "NOTICE", "*-native.md"]
 requires-python = ">=3.10"
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -26,7 +26,7 @@ classifiers = [
   "Operating System :: POSIX :: Linux",
   "Typing :: Typed",
 ]
-dependencies = ["oliviadb==0.6.9"]
+dependencies = ["oliviadb==0.6.10"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

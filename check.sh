@@ -26,6 +26,14 @@ python3 tools/check_install_docs.py
 python3 tools/check_publish_list.py
 python3 -m unittest tools/test_free_port.py tools/test_spawn_server.py tools/test_adapter_docs.py tools/test_project_urls.py
 MYPYPATH=oliviadb-client/src "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py tools/embedded_wheels.py oliviadb-client/tests/typecheck_aio.py
+step "licence and NOTICE in wheels and sdists"
+_dists=$(mktemp -d)
+python3 -m venv "$VENVS/dist"
+"$VENVS/dist/bin/python" -m pip install -q --disable-pip-version-check build
+for p in oliviadb-client/pyproject.toml adapters/*/pyproject.toml; do d=${p%/pyproject.toml}; "$VENVS/dist/bin/python" -m build -q --outdir "$_dists" "$d" >/dev/null; done
+for d in oliviadb-dli oliviadb-embedded; do "$VENVS/dist/bin/python" -m build -q --sdist --outdir "$_dists" "$d" >/dev/null; done
+python3 tools/check_dist_licenses.py "$_dists"/*
+rm -rf "$_dists"
 step "decoder fuzzing (Hypothesis)"
 (cd oliviadb-client && PYTHONPATH=src "$VENVS/lint/bin/python" -m unittest -v tests.test_fuzz)
 step "live server"
@@ -42,6 +50,7 @@ _wheels=$(mktemp -d)
 # Building and installing reach PyPI: without the test server's CA as the only trusted one.
 env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE python3 tools/dli_wheels.py --local "$OLIVIADB_DLI_LIB" "$_wheels"
 python3 -m venv "$VENVS/dli"
+python3 tools/check_dist_licenses.py "$_wheels"/*.whl
 env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE "$VENVS/dli/bin/python" -m pip install -q --disable-pip-version-check --force-reinstall "$_wheels"/*.whl
 rm -rf "$_wheels"
 # The installed wheel's copy of the library (OLIVIADB_DLI_LIB unset), required to run.
@@ -54,6 +63,7 @@ step oliviadb-embedded
 _wheels=$(mktemp -d)
 env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE python3 tools/embedded_wheels.py --local "$OLIVIADB_EMBEDDED_LIB" "$_wheels"
 python3 -m venv "$VENVS/embedded"
+python3 tools/check_dist_licenses.py "$_wheels"/*.whl
 env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE "$VENVS/embedded/bin/python" -m pip install -q --disable-pip-version-check --force-reinstall ./oliviadb-client
 env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE "$VENVS/embedded/bin/python" -m pip install -q --disable-pip-version-check --force-reinstall --no-deps "$_wheels"/*.whl
 rm -rf "$_wheels"
