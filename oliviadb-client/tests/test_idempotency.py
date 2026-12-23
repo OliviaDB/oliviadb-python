@@ -33,6 +33,24 @@ class IdempotencyTest(unittest.TestCase):
         assert t.written is not None
         self.assertIs(t.written.replayed, True)
 
+    def test_a_replay_after_an_erasure_is_a_success_without_values(self) -> None:
+        # spec schema.md 6.4: the write was done; its values are gone, operations and paths stay.
+        n = FakeNative(
+            {
+                "version": 8,
+                "results": [{"op": "delete", "path": "Shelf/a~0001"}],
+                "replayed": True,
+                "erased": True,
+                "results_omitted": True,
+                "request_compared": False,
+            }
+        )
+        with Db(n).txn(idempotency_key="pay-1") as t:
+            t.delete(DEL)
+        assert t.written is not None
+        self.assertEqual((t.written.replayed, t.written.results_omitted, t.written.values), (True, True, ({},)))
+        self.assertEqual((t.written.version, t.written.path, len(n.txns)), (8, "Shelf/a~0001", 1))
+
     def test_no_key_no_member_and_replayed_is_none(self) -> None:
         n = FakeNative({"version": 8, "results": [{"op": "delete"}]})
         with Db(n).txn() as t:

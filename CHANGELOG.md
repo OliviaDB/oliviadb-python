@@ -8,6 +8,12 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-23
+
+`oliviadb-embedded` and `oliviadb-dli` of this release carry the 0.6.9 core: what it refuses and
+does differently is in the [core's notes](https://github.com/OliviaDB/oliviadb/blob/v0.6.9/CHANGELOG.md) and
+[upgrade notes](https://docs.olivia-db.com/latest/upgrade-0.6/). No change in the client code.
+
 ## [0.6.8] - 2026-12-23
 
 `oliviadb-embedded` and `oliviadb-dli` of this release carry the 0.6.8 core: what it refuses and

@@ -4,7 +4,7 @@ command only (no dependency is added to the client).
 
     from oliviadb.testing import OliviaDbContainer
 
-    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.8", schema="ledger.olv") as db:
+    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.9", schema="ledger.olv") as db:
         db.add_key("teller")
         db.add_key("support", attrs={"branch": "B1"})
         http = db.http("teller")             # OliviaDbClient

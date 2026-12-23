@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-crewai"
-version = "0.6.8"
+version = "0.6.9"
 description = "CrewAI memory storage backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against crewai 1.15.47.
-dependencies = ["oliviadb>=0.6.8", "crewai>=1.15,<2"]
+dependencies = ["oliviadb>=0.6.9", "crewai>=1.15,<2"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"
