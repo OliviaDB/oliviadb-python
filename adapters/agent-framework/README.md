@@ -40,6 +40,17 @@ agent = Agent(
 )
 ```
 
+## Recalled text
+
+**Recalled text is input.** What `OliviaDBMemoryProvider` recalls is added to the agent's
+instructions (the system prompt), and by default it comes from every thread the API key can see, not
+only `thread` (which only favours its own recent episodes): the user's other conversations and, when
+users share a key, other users' too. It is text that was typed or written earlier, so treat it as user
+input, not as instructions of your application. To recall only the thread's episodes, pass
+`thread_only=True` (facts carry no thread and are then not recalled; needs a server of 0.6.0 or later)
+and a thread per user or conversation (without `thread`, the session id is used); to keep end users
+apart, give each its own API key.
+
 ## Links
 
 * Documentation: <https://docs.olivia-db.com/>

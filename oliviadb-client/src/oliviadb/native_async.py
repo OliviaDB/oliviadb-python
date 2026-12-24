@@ -298,7 +298,7 @@ class AsyncNativeClient:
             b"\x00\x01\x00\x01"
             + _varint(2)
             + _lp(b"client")
-            + _lp(b"oliviadb-python 0.6.11")
+            + _lp(b"oliviadb-python 0.6.12")
             # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
             + _lp(b"change_started")
             + _lp(b"1")
