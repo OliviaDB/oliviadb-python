@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-llamaindex"
-version = "0.6.12"
+version = "0.6.13"
 description = "LlamaIndex Memory backed by OliviaDB: a chat store and a long-term memory block"
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,7 +22,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against llama-index-core 0.14.26.
-dependencies = ["oliviadb>=0.6.12", "llama-index-core>=0.14.24,<0.15"]
+dependencies = ["oliviadb>=0.6.13", "llama-index-core>=0.14.24,<0.15"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

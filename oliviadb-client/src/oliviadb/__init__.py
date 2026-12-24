@@ -70,7 +70,7 @@ __all__ = [
     "otel_traceparent",
     "path_template",
 ]
-__version__ = "0.6.12"
+__version__ = "0.6.13"
 
 
 @dataclass(frozen=True)
