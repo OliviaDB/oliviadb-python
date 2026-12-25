@@ -3,6 +3,6 @@
 # Hypothesis for the decoders' fuzz test (oliviadb-client/tests/test_fuzz.py). requirements-lint.txt
 # is generated from this file with every hash (pip install --require-hashes); after a change:
 #   uv pip compile --universal --python-version 3.11 --generate-hashes requirements-lint.in -o requirements-lint.txt
-ruff==0.17.7
-mypy==2.4.1
-hypothesis==6.177.0
+ruff==0.17.8
+mypy==2.5.0
+hypothesis==6.177.1
