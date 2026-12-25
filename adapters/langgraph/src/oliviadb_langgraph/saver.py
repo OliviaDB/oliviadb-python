@@ -272,17 +272,18 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
             for enc in [n[-1] for n in await self._spaces(io, self._p("ckpt", thread))]:
                 streams.append((thread, _unns(enc), enc))
         # A listing without a limit reads the whole history: its checkpoints' pending writes come
-        # from one prefix listing per namespace. With a limit they are read per checkpoint (the
-        # thread may hold far more checkpoints than are asked for).
+        # from one prefix listing per namespace when many checkpoints match. With a limit, or when a
+        # filter matches only a handful of checkpoints on a long thread, writes are read per
+        # matched checkpoint instead of scanning every write of the thread (OliviaDB/oliviadb#883).
+        # With a metadata filter and a limit, read full checkpoint pages so non-matching steps are
+        # not fetched one per request.
         scan = limit is None
-        page = BATCH if limit is None else max(1, min(limit, 1000))
-        sources = [
-            self._ckpt_stream(io, thread, ns, enc, want_id, before_id, 1000 if scan else page)
-            for thread, ns, enc in streams
-        ]
+        page = 1000 if (limit is None or filter or want_id) else max(1, min(limit, 1000))
+        sources = [self._ckpt_stream(io, thread, ns, enc, want_id, before_id, page) for thread, ns, enc in streams]
         merged = sources[0] if len(sources) == 1 else self._merge(sources)
         blobs: dict[tuple[str, str], dict[str, Any]] = {}
         writes: dict[tuple[str, str], dict[str, list[dict]]] = {}
+        seen_ns: dict[tuple[str, str], int] = {}
         done = limit is not None and limit <= 0
         try:
             while not done:
@@ -294,6 +295,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
                     except StopAsyncIteration:
                         done = True
                         break
+                    seen_ns[thread, ns] = seen_ns.get((thread, ns), 0) + 1
                     if filter:
                         md = await self._load(io, item["value"]["m"], thread, ns)
                         if not all(md.get(k) == v for k, v in filter.items()):
@@ -316,8 +318,13 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
                 for (thread, ns), keys in wanted.items():
                     await self._fetch_blobs(io, thread, ns, keys, blobs[thread, ns])
                 if scan:
+                    counts: dict[tuple[str, str], int] = {}
                     for thread, ns, _ in batch:
-                        if (thread, ns) not in writes:
+                        counts[thread, ns] = counts.get((thread, ns), 0) + 1
+                    for (thread, ns), matched in counts.items():
+                        if (thread, ns) not in writes and (
+                            not done or matched > max(1, seen_ns.get((thread, ns), matched) // 250)
+                        ):
                             writes[thread, ns] = await self._writes_of_thread(io, thread, ns)
                 for (thread, ns, item), ck in zip(batch, cks, strict=True):
                     yield await self._tuple(
@@ -330,6 +337,13 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         self, io: Any, thread: str, ns: str, enc: str, want_id: str | None, before_id: str | None, page: int
     ) -> AsyncGenerator[tuple[str, str, dict], None]:
         """The checkpoints of one (thread, namespace), newest first, read a page at a time."""
+        if want_id:
+            if before_id and want_id >= before_id:
+                return
+            it = await io.state_get(self._p("ckpt", thread, enc), want_id)
+            if it is not None:
+                yield thread, ns, it
+            return
         # A reverse listing may start after a key (the state list's `after`: "a key to list after,
         # before, reversed"): with `before` it starts there, and no page of newer checkpoints is read
         # and thrown away (OliviaDB/oliviadb#430: one request per `limit` checkpoints newer than it).
@@ -337,7 +351,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         while True:
             r = await io.state_list_page(self._p("ckpt", thread, enc), after, page, True)
             for item in r["items"]:
-                if (not want_id or item["key"] == want_id) and not (before_id and item["key"] >= before_id):
+                if not (before_id and item["key"] >= before_id):
                     yield thread, ns, item
             after = r.get("next")
             if not after or not r["items"]:

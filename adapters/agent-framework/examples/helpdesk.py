@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A Microsoft Agent Framework agent with its history and long-term memory in OliviaDB. The
-chat client is a local stand-in (it answers with what the memory provider put into its
-instructions), so the example runs without a model; with a real client only `client`
-changes.
+chat client is a local stand-in (it answers with what the memory provider recalled), so the
+example runs without a model; with a real client only `client` changes.
 
     OLIVIADB_SERVER_URL=... OLIVIADB_API_KEY=... python examples/helpdesk.py
 """
@@ -20,15 +19,13 @@ from oliviadb_agent_framework import OliviaDBHistoryProvider, OliviaDBMemoryProv
 
 
 class EchoMemoryClient(BaseChatClient):
-    """Replies with the number of conversation messages it got and the memory lines its
-    instructions carry."""
+    """Replies with the number of conversation messages it got and the memory lines of the
+    message the memory provider adds (a user message marked as data)."""
 
     async def _get(self, messages: Sequence[Message], options: Mapping[str, Any]) -> ChatResponse:
-        system = "\n".join(
-            [m.text for m in messages if m.role == "system" and m.text] + [str(options.get("instructions") or "")]
-        )
-        convo = [m for m in messages if m.role in ("user", "assistant")]
-        remembered = [line for line in system.splitlines() if line.startswith("[m")]
+        memory = [m for m in messages if m.role == "user" and "<memory-data>" in m.text]
+        convo = [m for m in messages if m.role in ("user", "assistant") and m not in memory]
+        remembered = [line for m in memory for line in m.text.splitlines() if line.startswith("[m")]
         return ChatResponse(
             messages=[Message("assistant", [f"{len(convo)} messages; memory: {' | '.join(remembered) or 'none'}"])]
         )

@@ -331,7 +331,7 @@ class AsyncStateClient(_StateOps):
                 raise OliviaDbError.of(
                     504, {"type": "outcome-unknown", "title": "outcome unknown", "detail": str(e), "retryable": False}
                 ) from e
-            if r.status_code < 400:
+            if 200 <= r.status_code < 300:
                 v = r.json() if r.content else {}
                 if not isinstance(v, dict):
                     raise ValueError(f"the server answered with JSON that is not an object: {r.content[:80]!r}")
@@ -342,6 +342,15 @@ class AsyncStateClient(_StateOps):
                     raise ValueError
             except ValueError:
                 problem = {"type": "about:blank", "detail": r.text, "retryable": False}
+            if 300 <= r.status_code < 400:
+                to = r.headers.get("location")
+                problem = {
+                    "type": "about:blank",
+                    "title": "redirect",
+                    "detail": f"HTTP {r.status_code}: a redirect to {to} is not followed; "
+                    "give the client the server's own address",
+                    "retryable": False,
+                }
             err = OliviaDbError.of(r.status_code, problem)
             kind = str(problem.get("type", "")).rsplit("/", 1)[-1]
             if r.status_code == 503 and problem.get("retryable") is True and kind in ("unavailable", "shutting-down"):

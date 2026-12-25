@@ -43,7 +43,12 @@ ERASED = '{"key": "k1", "position": "p2", "op": "delete", "erased": true, "versi
 
 
 class Http(unittest.TestCase):
-    def serve(self, ack: bool) -> str:
+    """Over HTTP the typed stream is a paged pull of ``GET /v1/changes`` (spec ``sdk-dsl.md`` 8): its start is the
+    position of the first answer, against every server."""
+
+    def test_the_start_is_the_first_answer_and_the_next_read_continues_there(self) -> None:
+        paths: list[str] = []
+
         class H(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.0"
 
@@ -51,43 +56,35 @@ class Http(unittest.TestCase):
                 pass
 
             def do_GET(self) -> None:
+                paths.append(self.path)
+                if len(paths) == 1:
+                    time.sleep(LATE)
+                    body = '{"changes": [], "position": "p1"}'
+                else:
+                    body = f'{{"changes": [{ERASED}], "position": "p2"}}'
                 self.send_response(200)
-                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
                 self.end_headers()
-                time.sleep(LATE)
-                try:
-                    if ack:
-                        self.wfile.write(b'event: started\ndata: {"position": "p1"}\n\n')
-                    self.wfile.write(f"id: p2\nevent: change\ndata: {ERASED}\n\n".encode())
-                    self.wfile.flush()
-                    time.sleep(1)
-                except OSError:
-                    pass
+                self.wfile.write(body.encode())
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        return f"http://127.0.0.1:{srv.server_address[1]}"
-
-    def test_the_start_is_exposed_after_the_wait(self) -> None:
-        db = Db(OliviaDbClient(self.serve(True), api_key="k"))
+        db = Db(OliviaDbClient(f"http://127.0.0.1:{srv.server_address[1]}", api_key="k"))
         t = time.monotonic()
-        with db.watch_started(pattern()) as w:
+        with db.watch_started(pattern(), buffer=7) as w:
             self.assertGreaterEqual(time.monotonic() - t, LATE * 0.8, "returned only after the start was fixed")
             self.assertEqual(w.start_position, "p1")
             self.assertTrue(w.start_confirmed)
             c = next(w)
             self.assertEqual(c.position, "p2")
             self.assertTrue(c.erased)
-
-    def test_a_server_without_started_leaves_it_none(self) -> None:
-        db = Db(OliviaDbClient(self.serve(False), api_key="k"))
-        with db.watch_started(pattern(), wait=0.1) as w:
-            self.assertIsNone(w.start_position)
-            self.assertFalse(w.start_confirmed)
-            self.assertEqual(next(w).position, "p2", "the held first event is not lost")
+            self.assertEqual(w.position, "p2")
+        self.assertIn("from=now&limit=7", paths[0])
+        self.assertIn("from=p1&limit=7", paths[1])
 
 
 class Native(unittest.TestCase):
@@ -153,3 +150,30 @@ class Async(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w.start_position, "42")
         self.assertTrue(w.start_confirmed)
         await w.aclose()
+
+    async def test_async_stream_is_closed_by_leaving_async_with(self) -> None:
+        # OliviaDB/oliviadb#354: the stream is a context manager; leaving it ends the stream.
+        async def on(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            for _ in range(2):
+                await r.readexactly(int.from_bytes(await r.readexactly(4), "big"))
+            w.write(ready(True))
+            f = await r.readexactly(int.from_bytes(await r.readexactly(4), "big"))
+            w.write(frame(0x18, int.from_bytes(f[2:6], "big"), b"\x0242"))
+            await w.drain()
+            await asyncio.sleep(1)
+
+        srv = await asyncio.start_server(on, "127.0.0.1", 0)
+        self.addAsyncCleanup(lambda: srv.close())
+        c = await AsyncNativeClient.connect_tcp("127.0.0.1", srv.sockets[0].getsockname()[1], "token", "k")
+        self.addAsyncCleanup(c.aclose)
+        closed = []
+        async with await AsyncDb.native(c).watch_started(pattern()) as w:
+            self.assertEqual(w.start_position, "42")
+            orig = w.aclose
+
+            async def spy() -> None:
+                closed.append(True)
+                await orig()
+
+            w.aclose = spy  # type: ignore[method-assign]
+        self.assertEqual(closed, [True])

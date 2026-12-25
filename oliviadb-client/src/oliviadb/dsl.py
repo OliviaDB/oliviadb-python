@@ -36,23 +36,41 @@ profile does not grant.
 
 from __future__ import annotations
 
+import asyncio
+import collections
 import dataclasses
 import datetime as _dt
 import decimal
+import enum
 import functools
 import inspect
 import json
+import random
 import re
 import threading
+import time
 import urllib.parse
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar, cast, overload
 
-from . import ConditionFailedError, InvalidRequestError, OliviaDbClient, OliviaDbError, _send_batch
-from .native import NativeProtocolError
+from . import (
+    ConditionFailedError,
+    ConnectionClosedError,
+    GoneError,
+    InvalidRequestError,
+    NotFoundError,
+    NotSupportedError,
+    OliviaDbClient,
+    OliviaDbError,
+    OutcomeUnknownError,
+    PositionExpired,
+    UnavailableError,
+    _send_batch,
+)
+from .native import DEFAULT_CHANGE_CREDIT, NativeProtocolError
 
 __all__ = [
     "UNSET",
@@ -64,6 +82,7 @@ __all__ = [
     "Coll",
     "CollPath",
     "Db",
+    "DeclaredCondition",
     "DecodeError",
     "Deletable",
     "F",
@@ -87,9 +106,11 @@ __all__ = [
     "Path",
     "Pattern",
     "Ref",
+    "Returning",
     "SchemaMismatchError",
     "Scored",
     "Searchable",
+    "Snapshot",
     "SumField",
     "Treeable",
     "Twin",
@@ -97,8 +118,10 @@ __all__ = [
     "TxnClosedError",
     "Unique",
     "Updatable",
+    "Walk",
     "WatchStream",
     "Watchable",
+    "WriteOp",
     "Written",
     "as_of_text",
     "c_bool",
@@ -114,8 +137,11 @@ __all__ = [
     "c_ts",
     "change_of",
     "check_idempotency_key",
+    "day",
     "enc",
     "key_text",
+    "month",
+    "year",
 ]
 
 M = TypeVar("M")
@@ -221,16 +247,29 @@ class Ref(Generic[T_co]):
         return f"Ref({self.text!r})"
 
 
-_TS = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$")
+# `re.ASCII`: `\d` alone takes every Unicode digit, which `int` and `Decimal` read.
+_TS = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))", re.ASCII
+)
 
 
 def _ts_parse(s: str) -> _dt.datetime:
-    m = _TS.match(s)
+    """RFC 3339 5.6: ``t`` and ``z`` in lower case, any number of fraction digits (past the sixth
+    cut off: a microsecond is the finest unit stored) and a numeric offset, which is normalised
+    to UTC (OliviaDB/oliviadb#341)."""
+    m = _TS.fullmatch(s)
     if not m:
         raise ValueError(s)
     d = _dt.date.fromisoformat(m.group(1))
-    us = int((m.group(5) or "").ljust(6, "0"))
-    return _dt.datetime(d.year, d.month, d.day, int(m.group(2)), int(m.group(3)), int(m.group(4)), us, _dt.timezone.utc)
+    us = int((m.group(5) or "")[:6].ljust(6, "0"))
+    t = _dt.datetime(d.year, d.month, d.day, int(m.group(2)), int(m.group(3)), int(m.group(4)), us, _dt.timezone.utc)
+    if m.group(7):
+        hh, mm = int(m.group(8)), int(m.group(9))
+        if hh > 23 or mm > 59:
+            raise ValueError(s)
+        off = _dt.timedelta(hours=hh, minutes=mm)
+        t = t - off if m.group(7) == "+" else t + off
+    return t
 
 
 def _ts_text(t: _dt.datetime) -> str:
@@ -247,7 +286,13 @@ def json_default(o: Any) -> Any:
     FastAPI's ``jsonable_encoder`` and Flask's JSON provider need nothing: they know these types
     already; for another framework give this function."""
     if dataclasses.is_dataclass(o) and not isinstance(o, type):
-        return {f.name: getattr(o, f.name) for f in dataclasses.fields(o)}
+        out = {f.name: getattr(o, f.name) for f in dataclasses.fields(o)}
+        for name, v in out.items():
+            # A variant's case is a class of its own: its member is the discriminator's value.
+            member = getattr(type(v), "MEMBER", None)
+            if isinstance(member, str) and dataclasses.is_dataclass(v):
+                out[name] = {name: member, **{f.name: getattr(v, f.name) for f in dataclasses.fields(v)}}
+        return out
     if isinstance(o, _Next):
         return str(o)
     r = to_json(o)
@@ -300,7 +345,7 @@ def c_int(v: Any) -> int | None:
         return None
     if isinstance(v, int):
         return v
-    if isinstance(v, str) and re.fullmatch(r"-?\d+", v):
+    if isinstance(v, str) and re.fullmatch(r"-?\d+", v, re.ASCII):
         return int(v)
     return None
 
@@ -317,7 +362,7 @@ def c_dec(v: Any) -> Decimal | None:
     """``decimal(p,s)``: exact, from the text the network API writes."""
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         v = str(v)
-    if not isinstance(v, str) or not re.fullmatch(r"[+-]?(\d+\.?\d*|\.\d+)", v):
+    if not isinstance(v, str) or not re.fullmatch(r"[+-]?(\d+\.?\d*|\.\d+)", v, re.ASCII):
         return None
     return Decimal(v)
 
@@ -325,7 +370,13 @@ def c_dec(v: Any) -> Decimal | None:
 def c_date(v: Any) -> _dt.date | None:
     """``date``: ``YYYY-MM-DD``."""
     try:
-        return _dt.date.fromisoformat(v) if isinstance(v, str) and len(v) == 10 else None
+        # Python 3.11+ `date.fromisoformat` accepts 10-character ISO week dates (`2026-W01-1`):
+        # require `YYYY-MM-DD` explicitly (RFC 3339 5.6; OliviaDB/oliviadb#341).
+        return (
+            _dt.date.fromisoformat(v)
+            if isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v, re.ASCII)
+            else None
+        )
     except ValueError:
         return None
 
@@ -334,7 +385,7 @@ def c_ts(v: Any) -> _dt.datetime | None:
     """``timestamp``: an aware datetime in UTC."""
     try:
         return _ts_parse(v) if isinstance(v, str) else None
-    except ValueError:
+    except (ValueError, OverflowError):  # an offset can carry year 1 or 9999 past what datetime holds
         return None
 
 
@@ -436,6 +487,9 @@ class ModelType(Generic[M]):
     #: The fields the profile's update grant lets change (``None``: code generated before 0.6 does
     #: not say, so only the server refuses the rest).
     granted: tuple[str, ...] | None = None
+    #: The last key part is ``auto per_parent``: a new node does not give it and the insert goes to
+    #: ``.../+`` (the server assigns it; the answer's path has it).
+    auto_key: bool = False
 
 
 def _type_name(tpath: str) -> str:
@@ -527,6 +581,16 @@ def default_of(ty: str) -> Any:
     return ""
 
 
+_STRING = re.compile(r"string\((\d+)( chars)?(,.*)?\)")
+
+
+def _widens_to_chars(source: str, target: str) -> bool:
+    """``string(n)`` or ``string(n chars)`` to ``string(m chars)`` of the same collation, m at least n: the widening
+    of ``spec/schema.md`` 4.17, which reads either way (``spec/sdk-dsl.md`` 1)."""
+    a, b = _STRING.fullmatch(source), _STRING.fullmatch(target)
+    return bool(a and b and b[2] and a[3] == b[3] and int(b[1]) >= int(a[1]))
+
+
 def compatible(written: str, model: str) -> bool:
     """Whether a value written as type ``written`` reads as type ``model`` under the same field
     number: the same type, an enum one of the two widens (every member of the narrower, name and
@@ -534,7 +598,7 @@ def compatible(written: str, model: str) -> bool:
     node, the written one widens the model's when code a version behind reads a newer node), or a
     reference (its value is the target's path either way). A node of the second kind is read only
     if it holds none of the members the model lacks (``adapt``)."""
-    if written == model:
+    if written == model or _widens_to_chars(written, model) or _widens_to_chars(model, written):
         return True
     try:
         w, m = json.loads(written), json.loads(model)
@@ -575,6 +639,17 @@ def adapt(mt: ModelType[Any], v: Json, layouts: Layouts | None = None) -> Json:
         raise SchemaMismatchError(
             f"{mt.tpath}: the node was written with layout {got}, whose fields the connection does not know "
             f"(the generated code has {mt.layout})"
+        )
+    # A schema may be numbered in two places (spec/sdk-dsl.md 1): a name of the model under another
+    # number is read by number only when the server has had the model's layout.
+    moved = next(
+        ((no, name, x[0]) for no, name, _ in mt.numbered for x in written if x[1] == name and x[0] != no), None
+    )
+    if moved is not None and (layouts is None or layouts(mt.layout) is None):
+        raise SchemaMismatchError(
+            f"{mt.tpath}.{moved[1]}: field {moved[0]} in the generated code and field {moved[2]} in layout {got} "
+            f"of the server, which does not have the generated code's layout {mt.layout}: the numbers were given "
+            "in two places; generate the code from the schema and its lock file"
         )
     had = v.get("fields") or {}
     out: Json = {}
@@ -627,8 +702,12 @@ def decode(mt: ModelType[M], node: Json, layouts: Layouts | None = None) -> M:
         out["ordinal"] = key["~"]
     # The node's path as the server named it: ``X.node()`` makes the typed path from it. It is a
     # ``ServerPath``, which ``dataclasses.replace(model, balance=..)`` keeps and a path put in by hand is not.
-    if isinstance(v.get("path"), str) and "path" in getattr(mt.cls, "__dataclass_fields__", {}):
+    # ``_origin`` holds it too: ``node()`` refuses a ``path`` that is not the one this model was read with.
+    declared = getattr(mt.cls, "__dataclass_fields__", {})
+    if isinstance(v.get("path"), str) and "path" in declared:
         out["path"] = ServerPath(v["path"], _mint=_MINT)
+        if "_origin" in declared:
+            out["_origin"] = out["path"]
     _read_fields(v, mt.fields, out)
     if mt.children:
         kids = v.get("children")
@@ -671,16 +750,25 @@ def _remint(text: str) -> ServerPath:
     return ServerPath(text, _mint=_MINT)
 
 
-def require_server_path(path: str | None, type_name: str) -> None:
-    """What a generated ``X.node()`` calls first: ``path`` is the server's, not one put in afterwards."""
-    if not isinstance(path, ServerPath):
-        raise RequestRefusedError(
-            f"{path}: not the path of the {type_name} node this model was read as (the model was built, or its path "
-            "changed after the read); read the node again instead of building the model"
-        )
+_UNTRACKED = object()
 
 
-_LIMIT = re.compile(r"(?:(string|bytes)\((\d+)(?:,[^)]*)?\)|decimal\((\d+),(\d+)\)|(u?)int(\d+))")
+def require_server_path(
+    path: str | None, type_name: str, origin: object = _UNTRACKED, handle: str | None = None
+) -> None:
+    """What a generated ``X.node()`` calls first: ``path`` is the server's, not one put in afterwards, and
+    (code generated by ``oliviadb codegen`` 0.7.0 and later gives ``origin``) the one this very model was
+    read with, not the path of another node. ``handle`` names the typed path to use instead."""
+    if isinstance(path, ServerPath) and (origin is _UNTRACKED or origin == path):
+        return
+    instead = f"; or name the node by {handle}" if handle else ""
+    raise RequestRefusedError(
+        f"{path}: not the path of the {type_name} node this model was read as (the model was built, or its path "
+        f"changed after the read); read the node again instead of building the model{instead}"
+    )
+
+
+_LIMIT = re.compile(r"(?:(string|bytes)\((\d+)( chars)?(?:,.*)?\)|decimal\((\d+),(\d+)\)|(u?)int(\d+))")
 
 
 def check_limit(field: str, limit: str | None, value: Any) -> None:
@@ -695,11 +783,12 @@ def check_limit(field: str, limit: str | None, value: Any) -> None:
     if m is None:
         return
     why: str | None = None
-    kind, n1, prec, scale, uns, bits = m.groups()
+    kind, n1, chars, prec, scale, uns, bits = m.groups()
     if kind == "string" and isinstance(value, str):
-        size = len(value.encode())
+        # a ``chars`` limit counts code points (``spec/schema.md`` 4.17)
+        size = len(value) if chars else len(value.encode())
         if size > int(n1):
-            why = f"{size} bytes of UTF-8, at most {n1}"
+            why = f"{size} {'characters' if chars else 'bytes of UTF-8'}, at most {n1}"
     elif kind == "bytes" and isinstance(value, bytes | bytearray):
         if len(value) != int(n1):
             why = f"{len(value)} bytes, bytes({n1}) wants {n1}"
@@ -725,6 +814,7 @@ def check_limit(field: str, limit: str | None, value: Any) -> None:
                 "status": 422,
                 "detail": f"{field}: {why}",
                 "field": field,
+                **({"limit": int(n1)} if kind == "string" else {}),
                 "retryable": False,
             },
         )
@@ -797,6 +887,17 @@ class Path:
     def from_text(text: str) -> Path:
         """A path as the server names it (the ``path`` of a node read, or of a write's answer)."""
         return Path(text)
+
+    def require_type(self, type_path: str, node: bool) -> Path:
+        """This path, when it names ``type_path`` (``Customer/Account``): a node of it, or with ``node``
+        false a listing. Levels alternate a type name and a key. Text read from a refusal (``existing``),
+        a lookup hit or a request body must not become a typed path of another type
+        (OliviaDB/oliviadb#343, #356): ``RequestRefusedError``."""
+        levels = self.text.split("/")
+        types = type_path.split("/")
+        if levels[0::2] != types or len(levels) != len(types) * 2 - (0 if node else 1):
+            raise RequestRefusedError(f"{self.text}: not {'a node' if node else 'a listing'} of {type_path}")
+        return self
 
     def key(self, *parts: Any) -> Path:
         """A node's level: its key parts (each a value of the key part's type)."""
@@ -1003,9 +1104,21 @@ class Watchable(Generic[C]):
 
     path: Path
 
-    def watch_types(self) -> Mapping[str, ModelType[Any]]:
-        """The types a change may be of, by type name."""
+    def watch_types(self) -> Mapping[str, Any]:
+        """The types a change may be of, by type name: a ``ModelType``, or for API 2 the read of a node."""
         raise NotImplementedError
+
+
+class ReadWatch(Watchable[C]):
+    """A watch of API 2 (spec ``sdk-dsl.md`` 3.8), made by the generated ``watch_...`` functions
+    (``oliviadb.v2.Watching``); ``v2.Db.changes`` takes it."""
+
+    def __init__(self, path: str, reads: Mapping[str, Callable[[Json], Any]]) -> None:
+        self.path = Path.from_text(path)
+        self._reads = reads
+
+    def watch_types(self) -> Mapping[str, Any]:
+        return self._reads
 
 
 @dataclass(frozen=True)
@@ -1029,9 +1142,10 @@ class Change(Generic[C]):
     erased: bool = False
 
 
-def change_of(v: Json, types: Mapping[str, ModelType[Any]], layouts: Layouts | None = None) -> Change[Any]:
+def change_of(v: Json, types: Mapping[str, Any], layouts: Layouts | None = None) -> Change[Any]:
     """A change record in the HTTP JSON form: each side decoded as a node of the record's type, key
-    and layout (the layout of the version shown last)."""
+    and layout (the layout of the version shown last). ``types`` holds a ``ModelType`` by type name,
+    or the read of API 2 (a function of the node)."""
     erased = v.get("erased") is True
     mt = types.get(_node_name(v))
     if mt is None and not erased:
@@ -1041,17 +1155,14 @@ def change_of(v: Json, types: Mapping[str, ModelType[Any]], layouts: Layouts | N
         f = v.get(s)
         if not isinstance(f, dict) or mt is None:
             return None
-        return decode(
-            mt,
-            {
-                "type": v.get("type"),
-                "path": v.get("path"),
-                "key": v.get("node_key"),
-                "fields": f,
-                "layout": v.get("layout"),
-            },
-            layouts,
-        )
+        node = {
+            "type": v.get("type"),
+            "path": v.get("path"),
+            "key": v.get("node_key"),
+            "fields": f,
+            "layout": v.get("layout"),
+        }
+        return decode(mt, node, layouts) if isinstance(mt, ModelType) else mt(node)
 
     op = v.get("op")
     if op not in ("insert", "replace", "delete"):
@@ -1077,36 +1188,185 @@ class Changes(Generic[C]):
     position: str
 
 
+#: How often a change stream that was cut off tries again without getting a record or an answer.
+RESUME_ATTEMPTS = 5
+#: How long a change stream over HTTP waits after a batch with no change, in seconds.
+DEFAULT_POLL = 0.5
+
+
+class _Resume:
+    """Where a change stream is, and what follows when it is cut off (spec ``sdk-dsl.md`` 8)."""
+
+    def __init__(self, start: str | None) -> None:
+        #: The position after the last record taken (before the first, the start).
+        self.position = start
+        self.failures = 0
+
+    def took(self, record: Json) -> None:
+        p = record.get("position")
+        if p:
+            self.position = str(p)
+        self.failures = 0
+
+    def cut_off(self, e: OliviaDbError) -> float:
+        """How long to wait before the stream is opened again from ``position``, or raises the error
+        it ends with: the server's ``stream-paused``, ``busy``, ``shutting-down`` and a lost
+        connection (retryable) are resumed, ``RESUME_ATTEMPTS`` times in a row."""
+        if (
+            isinstance(e, UnavailableError)
+            and (e.retryable or isinstance(e, ConnectionClosedError))
+            and self.position is not None
+            and self.failures < RESUME_ATTEMPTS
+        ):
+            # ``stream-paused`` names the position after the last record it sent, all of which have
+            # been taken: records the caller may not see are passed over.
+            at = e.problem.get("position")
+            if isinstance(at, str):
+                self.position = at
+            self.failures += 1
+            return float(0.05 * 2**self.failures)
+        raise _named(e, self.position) from e
+
+
+def _named(e: OliviaDbError, position: str | None) -> OliviaDbError:
+    """A 410 of a change stream as ``PositionExpired`` with the position (a server older than 0.7
+    says only ``gone``)."""
+    if not isinstance(e, GoneError):
+        return e
+    problem = dict(e.problem)
+    problem.setdefault("reason", "position-expired")
+    if position is not None:
+        problem.setdefault("position", position)
+    named = PositionExpired(e.status, problem)
+    named.answered = e.answered
+    return named
+
+
+def _batch_path(names: Sequence[str], start: str, limit: int) -> str:
+    q = [*(f"path={enc(n)}" for n in names), f"from={enc(start)}", f"limit={min(max(limit, 1), 1000)}"]
+    return "/v1/changes?" + "&".join(q)
+
+
+class _PullSource:
+    """The stream over HTTP: a paged pull of ``GET /v1/changes``, the next batch read only when the
+    one before has been taken. The server holds nothing for it."""
+
+    def __init__(self, http: Any, names: Sequence[str], start: str, buffer: int) -> None:
+        self._http, self._names, self._buffer = http, names, buffer
+        self._pending: collections.deque[Json] = collections.deque()
+        self._next = start
+        self._read()
+        self.start_position: str | None = self._next if start == "now" else start
+
+    def _read(self) -> bool:
+        v = self._http.request("GET", _batch_path(self._names, self._next, self._buffer))
+        records, at = v.get("changes"), v.get("position")
+        if not isinstance(records, list) or not isinstance(at, str):
+            raise NativeProtocolError("a batch of changes without its changes and position")
+        self._pending.extend(records)
+        self._next = at
+        return bool(records)
+
+    def next_record(self, closed: threading.Event, poll: float) -> Json:
+        while not self._pending:
+            if closed.is_set():
+                raise StopIteration
+            if not self._read() and closed.wait(poll):
+                raise StopIteration
+        return self._pending.popleft()
+
+    def close(self) -> None:
+        pass
+
+
+class _NativeSource:
+    def __init__(self, native: Any, names: Sequence[str], start: str, buffer: int) -> None:
+        self._changes = native.changes(list(names), start, buffer)
+        self.start_position: str | None = self._changes.start_position
+
+    def next_record(self, closed: threading.Event, poll: float) -> Json:
+        return cast(Json, next(self._changes).to_json())
+
+    def close(self) -> None:
+        self._changes.close()
+
+
 class WatchStream(Generic[C]):
-    """A change stream opened by :meth:`Db.watch_started`: iterate it for the changes, ``close()`` (or
-    leave the ``with``) ends it. ``start_position`` is the position the stream starts after, as the
-    server fixed it before ``watch_started`` returned (OliviaDB/oliviadb#379): a write made after the
-    call is on the stream, and the position is usable as ``from_`` of a later stream. It is ``None``
-    (``start_confirmed`` false) against a server older than 0.6 that does not say; a write made right
-    after the call may then fall before the start."""
+    """A change stream (:meth:`Db.watch_stream`, :meth:`Db.watch_started`; ``v2.Db.changes``), the same
+    over HTTP and the native protocol (spec ``sdk-dsl.md`` 8): iterate it for the changes, ``close()``
+    (or leave the ``with``) ends it and frees what the server holds for it.
+
+    The program's pace is the flow control: at most ``buffer`` records are held, a slow loop slows the
+    stream and nothing is dropped. ``position`` is where to open it again (``from_``). It resumes by
+    itself from there after a pause longer than the server waits, a lost connection or a busy or
+    stopping server; ``PositionExpired`` says the changes after the position are gone. ``start_position``
+    is the position it starts after, fixed before the call that opened it returned
+    (OliviaDB/oliviadb#379), so a write made after the call is on the stream; ``None``
+    (``start_confirmed`` false) against a server older than 0.6 over the native protocol."""
 
     def __init__(
-        self, source: Any, to_json: Callable[[Any], Json], types: Mapping[str, ModelType[Any]], layouts: Any
+        self,
+        open_source: Callable[[str], Any],
+        start: str,
+        types: Mapping[str, Any],
+        layouts: Any,
+        poll: float = DEFAULT_POLL,
     ) -> None:
-        self._source = source
-        self._to_json = to_json
+        self._open = open_source
+        try:
+            self._source: Any = open_source(start)
+        except OliviaDbError as e:
+            raise _named(e, start) from e
         self._types = types
         self._layouts = layouts
-        self.start_position: str | None = source.start_position
+        self._poll = poll
+        self.start_position: str | None = self._source.start_position
+        self._state = _Resume(self.start_position)
+        self._closed = threading.Event()
 
     @property
     def start_confirmed(self) -> bool:
         """Whether the server acknowledged the start (``start_position`` is not ``None``)."""
         return self.start_position is not None
 
+    @property
+    def position(self) -> str | None:
+        """The position after the last change taken (before the first, the start)."""
+        return self._state.position
+
     def __iter__(self) -> Iterator[Change[C]]:
         return self
 
     def __next__(self) -> Change[C]:
-        return cast("Change[C]", change_of(self._to_json(next(self._source)), self._types, self._layouts))
+        while not self._closed.is_set():
+            try:
+                if self._source is None:
+                    self._source = self._open(cast(str, self._state.position))
+                record = self._source.next_record(self._closed, self._poll)
+            except OliviaDbError as e:
+                if self._closed.is_set():
+                    break
+                try:
+                    wait = self._state.cut_off(e)
+                except OliviaDbError:
+                    self.close()
+                    raise
+                self._drop()
+                self._closed.wait(wait)
+                continue
+            self._state.took(record)
+            return cast("Change[C]", change_of(record, self._types, self._layouts))
+        raise StopIteration
+
+    def _drop(self) -> None:
+        source, self._source = self._source, None
+        if source is not None:
+            source.close()
 
     def close(self) -> None:
-        self._source.close()
+        """Ends the stream; a ``next()`` waiting in another thread ends. Safe to call twice."""
+        self._closed.set()
+        self._drop()
 
     def __enter__(self) -> WatchStream[C]:
         return self
@@ -1246,11 +1506,36 @@ class _AConn:
     async def batch_get(self, body: Json) -> Json:
         return _checked(await self.client.batch_get(body))
 
-    async def write(self, method: str, path: Path, body: Json) -> Json:
-        return _checked(await self.client.write(method, path.text, body))
+    async def outcome(self, txn_id: str) -> Json:
+        return cast(Json, await self.client.outcome(txn_id))
+
+    async def write(
+        self, method: str, path: Path, body: Json, key: str | None = None, txn_id: str | None = None
+    ) -> Json:
+        if key is None:
+            extra = {} if txn_id is None else {"txn_id": txn_id}
+            return _checked(await self.client.write(method, path.text, body, **extra))
+        return await self._resending(lambda: self.client.write(method, path.text, body, idempotency_key=key))
 
     async def txn(self, body: Json) -> Json:
-        return _checked(await self.client.txn(body))
+        if not body.get("idempotency_key"):
+            return _checked(await self.client.txn(body))
+        return await self._resending(lambda: self.client.txn(body))
+
+    async def _resending(self, once: Callable[[], Coroutine[Any, Any, tuple[int, Any]]]) -> Json:
+        unknown: OutcomeUnknownError | None = None
+        for sent in range(KEYED_RESENDS + 1):
+            try:
+                return _checked(await once())
+            except OutcomeUnknownError as e:
+                unknown = e
+            except UnavailableError:
+                if unknown is None:
+                    raise
+            if sent < KEYED_RESENDS:
+                await asyncio.sleep(0.1 * 2**sent)
+        assert unknown is not None
+        raise unknown
 
     async def json_read(self, lookup: bool, name: str, params: Mapping[str, str]) -> Json:
         return _checked(await self.client._json(0x02 if lookup else 0x01, name, dict(params), None))
@@ -1278,6 +1563,10 @@ class _AConn:
         return _search_rows(await self.client.search(aggregate, body))
 
 
+#: How often a transaction under an idempotency key is sent again after an unknown outcome.
+KEYED_RESENDS = 3
+
+
 class _Conn:
     def __init__(self, c: Any) -> None:
         self.http: OliviaDbClient | None = c if isinstance(c, OliviaDbClient) else None
@@ -1294,12 +1583,58 @@ class _Conn:
             return self.http._request("POST", "/v1/aggregates:batchGet", body, resend=True)[1]
         return _checked(self.native.batch_get(body))
 
-    def write(self, method: str, path: Path, body: Json) -> Json:
+    def vector_search(self, index: str, body: Json) -> Json:
         if self.http is not None:
-            return self.http.request(method, f"/v1/aggregates/{path.text}", body)
-        return _checked(self.native.write(method, path.text, body))
+            return self.http._request("POST", f"/v1/vector-search/{enc(index)}", body, resend=True)[1]
+        return _checked(self.native.vector_search(index, body))
+
+    def outcome(self, txn_id: str) -> Json:
+        if self.http is not None:
+            return self.http.outcome(txn_id)
+        return cast(Json, self.native.outcome(txn_id))
+
+    def write(self, method: str, path: Path, body: Json, key: str | None = None, txn_id: str | None = None) -> Json:
+        """A write of one node. Under an idempotency key (header ``Idempotency-Key``, native parameter
+        ``idempotency-key``) it is sent again after an unknown outcome, as a keyed transaction is."""
+        route = f"/v1/aggregates/{path.text}"
+        if key is None:
+            if self.http is not None:
+                if txn_id is None:
+                    return self.http.request(method, route, body)
+                return self.http._request(method, route, body, {"OliviaDB-Txn-Id": txn_id})[1]
+            extra = {} if txn_id is None else {"txn_id": txn_id}
+            return _checked(self.native.write(method, path.text, body, **extra))
+        if self.http is None:
+            return self._resending(lambda: _checked(self.native.write(method, path.text, body, idempotency_key=key)))
+        headers = _key_header(key)
+        return self._resending(lambda: self.http._request(method, route, body, headers)[1])  # type: ignore[union-attr]
 
     def txn(self, body: Json) -> Json:
+        """``POST /v1/txn``. A transaction under an idempotency key whose outcome is unknown (504, or no answer
+        after sending) is sent again under the key, three times at most: the server answers the stored result or
+        applies it once. A later copy that could not be sent or was not done leaves the outcome of the first
+        unknown (OliviaDB/oliviadb#322, #659)."""
+        if not body.get("idempotency_key"):
+            return self._txn_once(body)
+        return self._resending(lambda: self._txn_once(body))
+
+    def _resending(self, once: Callable[[], Json]) -> Json:
+        """A request under an idempotency key, sent again while its outcome is unknown."""
+        unknown: OutcomeUnknownError | None = None
+        for sent in range(KEYED_RESENDS + 1):
+            try:
+                return once()
+            except OutcomeUnknownError as e:
+                unknown = e
+            except UnavailableError:
+                if unknown is None:
+                    raise
+            if sent < KEYED_RESENDS:
+                time.sleep(0.1 * 2**sent)
+        assert unknown is not None
+        raise unknown
+
+    def _txn_once(self, body: Json) -> Json:
         if self.http is not None:
             # Under an idempotency key a request that got no answer may be sent again.
             return self.http._request("POST", "/v1/txn", body, resend=True if body.get("idempotency_key") else None)[1]
@@ -1354,6 +1689,10 @@ class _Conn:
 #: A point to read at: a version (what an answer's ``version`` gives) or a time (a ``datetime`` with a
 #: time zone: the state a reader saw then, OliviaDB/oliviadb#325).
 AsOf = int | _dt.datetime
+#: ``snapshot="required"`` of a listing or a total: all pages from one state, or the server's
+#: ``ForbiddenError`` (the profile does not say ``as_of allowed``); without it such a profile is read
+#: over the data as they change, and ``one_state`` says so (OliviaDB/oliviadb#324).
+Snapshot = Literal["required"]
 
 
 def as_of_text(as_of: AsOf) -> str:
@@ -1398,19 +1737,28 @@ def _patch_body(t: ModelType[Any], p: Patch) -> Json:
     )
 
 
-Position = Literal["last", "first"] | tuple[Literal["before", "after"], str]
+Position = Literal["last", "first"] | tuple[Literal["before", "after"], "str | Twin"]
 
 
 def _insert_op(c: CollPath[Any, Any], new: Any, position: Position | None) -> tuple[Path, Json]:
     o = {f.name: getattr(new, f.name) for f in dataclasses.fields(new)}
-    level = ",".join(enc(key_text(o[k])) for k in c.type.key) if c.type.key else None
+    keys = list(c.type.key)
+    parts = [enc(key_text(o[k])) for k in (keys[:-1] if c.type.auto_key else keys)]
+    if c.type.auto_key:
+        parts.append("+")
+    level = ",".join(parts) if parts else None
     rest = {k: v for k, v in o.items() if k not in c.type.key}
     body: Json = {"fields": encode_fields(c.type.decl, rest)}
     if position is not None and position != "last":
         if position == "first":
             body["position"] = "first"
         else:
-            body["position"] = {position[0]: f"{level or ''}~{position[1]}"}
+            twin = position[1]
+            if isinstance(twin, Twin):
+                if twin.ord is None:
+                    raise ValueError("a position is given by a twin's ordinal, not by its place (at)")
+                twin = twin.ord
+            body["position"] = {position[0]: f"{level or ''}~{twin}"}
     return (c.path if level is None else c.path.level(level)), body
 
 
@@ -1439,6 +1787,48 @@ class InsertedMany:
 
 
 @dataclass(frozen=True)
+class Returning(Generic[M]):
+    """The answer of one operation of a transaction, to be read from the transaction's :class:`Written`
+    after the commit: ``w.get(handle)`` (``Txn.update(..., returning=True)`` gives the handle)."""
+
+    #: The place of the operation in the transaction.
+    op: int
+    type: ModelType[M]
+    #: The path the operation was sent to.
+    path: str
+
+
+def _key_of_path(mt: ModelType[Any], path: str) -> Json:
+    """The key object of a node from the last level of its path (``Account/A1/Posting/7`` -> ``{"seq": "7"}``)."""
+    level = path.rsplit("/", 1)[-1]
+    parts = [urllib.parse.unquote(x) for x in level.split("~", 1)[0].rstrip(",").split(",")] if level else []
+    names = [f.name for f in mt.key.values()]
+    return dict(zip(names, parts, strict=False))
+
+
+class WriteOp(str, enum.Enum):
+    """What an operation of a write did, as the server answers it in ``results[].op`` (spec
+    native-protocol.md 4.11). A ``str``, so ``w.op == "insert"`` still holds; an op this client does not
+    know stays a plain string in ``Written.ops``."""
+
+    INSERT = "insert"
+    UPDATE = "update"
+    DELETE = "delete"
+    MOVE = "move"
+    COPY = "copy"
+    UNCHANGED = "unchanged"
+    CHECK = "check"
+    READ = "read"
+
+
+def _write_op(x: str) -> WriteOp | str:
+    try:
+        return WriteOp(x)
+    except ValueError:
+        return x
+
+
+@dataclass(frozen=True)
 class Written:
     """A write's answer."""
 
@@ -1451,7 +1841,7 @@ class Written:
     values: tuple[Json, ...] = ()
     #: What each operation did, as the server answered: ``"insert"`` or ``"update"`` (a ``put``
     #: says which), ``"delete"``, ``"unchanged"``, ``"check"``.
-    ops: tuple[str, ...] = ()
+    ops: tuple[WriteOp | str, ...] = ()
     #: The write committed but its answer did not fit a frame of the native protocol, so the
     #: server left the per-operation results out (``results_omitted``; spec native-protocol.md 4):
     #: ``values`` and ``ops`` are then empty. It is applied: do not send it again, read the data back.
@@ -1459,10 +1849,47 @@ class Written:
     #: A transaction sent under an idempotency key: ``True`` when the server answered with the result it
     #: stored for that key (nothing was written again), ``False`` for the first run; ``None`` for a write
     #: without a key (OliviaDB/oliviadb#322). ``version`` of a replay is the one the request committed at.
+    #: It can be ``True`` after one call of the application: the client sends a keyed request again when
+    #: the first answer did not come, and the result is then that of this call's own write.
     replayed: bool | None = None
+    #: The path each operation answered, by operation (``None`` for one that names none): the key a ``+``
+    #: insert took inside a transaction, the ordinal of a twin (OliviaDB/oliviadb#356).
+    paths: tuple[str | None, ...] = ()
+
+    def twin_id(self) -> Twin | None:
+        """The stable identity of the twin this write inserted (a node of a child without a unique
+        key): give it to the path (``note(id)``) or as ``position=("before", id)``. ``None`` when the
+        answer names no twin (OliviaDB/oliviadb#352)."""
+        _, tilde, ordinal = (self.path or "").rsplit("/", 1)[-1].rpartition("~")
+        return Twin(ord=_unescape(ordinal)) if tilde else None
+
+    def get(self, h: Returning[M]) -> M:
+        """The model an operation answered, read after the commit: the node as ``returning`` showed it
+        (``Txn.update(..., returning=True)``), typed as the generated class. ``returning`` with field
+        names answers those fields only: the model then cannot be built and this raises
+        :class:`DecodeError` naming what is missing (OliviaDB/oliviadb#320)."""
+        if self.results_omitted:
+            raise OliviaDbError.of(
+                504,
+                {"type": "outcome-unknown", "detail": "the write is committed but the server left its results out"},
+            )
+        if not 0 <= h.op < len(self.values) or not self.values[h.op]:
+            raise DecodeError(
+                f"{h.type.tpath}: operation {h.op} answered no values (give returning=True to the update)"
+            )
+        path = self.paths[h.op] if h.op < len(self.paths) else None
+        node: Json = {
+            "type": _type_name(h.type.tpath),
+            "path": path or h.path,
+            "key": _key_of_path(h.type, path or h.path),
+            "fields": self.values[h.op],
+            # `returning` shows the node as the transaction wrote it: in the layout of the generated code.
+            "layout": h.type.layout,
+        }
+        return decode(h.type, node)
 
     @property
-    def op(self) -> str | None:
+    def op(self) -> WriteOp | str | None:
         """What the one operation of this write did (``ops[0]``); ``None`` when it had several."""
         return self.ops[0] if len(self.ops) == 1 and self.ops[0] else None
 
@@ -1474,7 +1901,16 @@ def _written(v: Json) -> Written:
         # A write of one operation (a ``put``): the path of its result.
         p = rs[0].get("path")
     vals = tuple((r.get("values") or {}) if isinstance(r, dict) else {} for r in rs) if isinstance(rs, list) else ()
-    ops = tuple(str(r.get("op", "")) if isinstance(r, dict) else "" for r in rs) if isinstance(rs, list) else ()
+    ops = (
+        tuple(_write_op(str(r.get("op", ""))) if isinstance(r, dict) else "" for r in rs)
+        if isinstance(rs, list)
+        else ()
+    )
+    paths = (
+        tuple(r.get("path") if isinstance(r, dict) and isinstance(r.get("path"), str) else None for r in rs)
+        if isinstance(rs, list)
+        else ()
+    )
     rp = v.get("replayed")
     return Written(
         _version(v),
@@ -1483,7 +1919,22 @@ def _written(v: Json) -> Written:
         ops,
         v.get("results_omitted") is True,
         rp if isinstance(rp, bool) else None,
+        paths,
     )
+
+
+def _key_header(key: str) -> dict[str, str]:
+    if not (key.isascii() and key.isprintable()):
+        raise RequestRefusedError("idempotency_key: printable ASCII over HTTP (it is sent as a header)")
+    return {"idempotency-key": key}
+
+
+def _one_op(op: Json, key: str | None, txn_id: str | None = None) -> Json:
+    """The body of a transaction of one operation, under an idempotency key when there is one."""
+    body: Json = {"ops": [op]} if key is None else {"ops": [op], "idempotency_key": key}
+    if txn_id is not None:
+        body["txn_id"] = txn_id
+    return body
 
 
 def check_idempotency_key(key: str | None) -> str | None:
@@ -1514,6 +1965,17 @@ class Cmp(Generic[T]):
             raise TypeError("Cmp() has no comparison: give one of eq, ne, gt, ge, lt, le")
 
 
+class Present:
+    """The type of :data:`PRESENT`."""
+
+    def __repr__(self) -> str:
+        return "PRESENT"
+
+
+#: In a condition on an optional field: it has a value (``None`` asks that it has none).
+PRESENT = Present()
+
+
 @dataclass(frozen=True)
 class Operand:
     """A value of a comparison in a ``where`` or ``after`` that is computed from the node
@@ -1531,10 +1993,47 @@ def _operand(v: Any) -> Any:
     return to_json(v)
 
 
-def fld(field: str | Field[Any, Any]) -> Operand:
-    """The value of a field of the same node (``{"field": name}``): ``Cmp(ge=fld("limit"))``. A field
-    of another node is not part of this version."""
-    return Operand({"field": field.name if isinstance(field, Field) else str(field)})
+def fld(field: str | Field[Any, Any], of: NodePath[Any] | None = None) -> Operand:
+    """The value of a field of the same node (``{"field": name}``): ``Cmp(ge=fld("limit"))``. With ``of``,
+    the field of that node, read in the same transaction: ``Cmp(eq=fld("currency", of=other))``
+    (spec ``native-protocol.md`` 4.11, capability ``txn.condition-of``)."""
+    wire: Json = {"field": field.name if isinstance(field, Field) else str(field)}
+    if of is not None:
+        wire["of"] = of.path.text
+    return Operand(wire)
+
+
+_Cond = TypeVar("_Cond", bound="DeclaredCondition")
+
+
+class DeclaredCondition(enum.Enum):
+    """The base of the generated condition types (``Account.Condition``): the conditions a node type
+    declares in the schema (``condition NAME``, spec ``schema.md`` 4.21). Ask for them with ``require=``;
+    ``Account.Condition.of(e)`` says which one a refusal is about."""
+
+    @classmethod
+    def node_type(cls) -> str:
+        """The type path of the node type that declares them."""
+        raise NotImplementedError
+
+    @classmethod
+    def of(cls: type[_Cond], e: OliviaDbError) -> _Cond | None:
+        """The condition of this type that ``e`` refused (412 ``condition-failed``, ``declared``); None
+        for another refusal, a condition of another node type, or a name this code does not know."""
+        if not e.problem.get("declared") or e.path is None or str(e.type).rsplit("/", 1)[-1] != "condition-failed":
+            return None
+        if "/".join(e.path.split("/")[0::2]) != cls.node_type():
+            return None
+        return next((c for c in cls if c.value == e.condition_name), None)
+
+
+def _require(t: ModelType[Any], require: Sequence[DeclaredCondition]) -> _List[str]:
+    for c in require:
+        if not isinstance(c, DeclaredCondition):
+            raise TypeError(f"require: a generated condition, not {type(c).__name__}")
+        if c.node_type() != t.tpath:
+            raise RequestRefusedError(f"require: {c} is a condition of {c.node_type()}, not of {t.tpath}")
+    return [str(c.value) for c in require]
 
 
 def neg(x: Any) -> Operand:
@@ -1585,13 +2084,20 @@ def _condition(t: ModelType[Any], what: str, where: Mapping[str, Any]) -> Json:
         f = t.fields.get(prop)
         if f is None:
             raise RequestRefusedError(f"{what}: {t.tpath} has no field {prop}")
-        if x is None:
+        d = t.decl.get(prop)
+        if (x is None or x is PRESENT) and not (d is not None and d.optional):
             raise RequestRefusedError(
-                f"{what}: {prop} is None, which checks nothing; give a value or a Cmp (a field that must be "
-                "absent cannot be expressed: leave it out)"
+                f"{what}: {prop} is not optional, so it always has a value; give a value or a Cmp, or leave it out"
             )
-        if isinstance(x, Cmp):
+        if x is None:
+            w[f.name] = None
+        elif x is PRESENT:
+            w[f.name] = {"ne": None}
+        elif isinstance(x, Cmp):
             w[f.name] = {k: _operand(v) for k, v in vars(x).items() if v is not None}
+        elif isinstance(x, Operand) and isinstance(x.wire, dict):
+            # A bare object would be read as a comparison map.
+            w[f.name] = {"eq": x.wire}
         else:
             w[f.name] = _operand(x)
     return w
@@ -1624,6 +2130,7 @@ def _guards(
     if_version: Any = None,
     scope: str | None = None,
     returning: Any = None,
+    require: Sequence[DeclaredCondition] | None = None,
 ) -> Json:
     """The members of an update or delete operation that state what must hold in the same transaction
     (``where``: the node as it is; ``after``: as the update leaves it; ``if_version``: the node has not
@@ -1631,6 +2138,8 @@ def _guards(
     or the names of the fields whose values after the update the answer holds). Spec ``native-protocol.md``
     4.11. Empty when none is given."""
     g: Json = {}
+    if require:
+        g["require"] = _require(t, require)
     if where is not None:
         g["where"] = _condition_list(t, "where", where)
     if after is not None:
@@ -1681,6 +2190,9 @@ class Page(Generic[T]):
     version: int
     #: Reads the following page (set by ``Db.list``); None for a page built by hand.
     _more: Callable[[], Page[T]] | None = field(default=None, compare=False, repr=False)
+    #: Whether everything this listing read up to and including this page came from one state: False
+    #: once a page was read without the version of the first (OliviaDB/oliviadb#324).
+    one_state: bool = field(default=True, compare=False)
 
     def following(self) -> Page[T] | None:
         """The page after this one: the same listing after ``next``, at this page's version, so the
@@ -1752,6 +2264,21 @@ def cuts_of(v: Json) -> list[Cut]:
     return [Cut(k, _Next(n)) for k, n in m.items() if isinstance(n, str)]
 
 
+class Walk(Generic[T]):
+    """The iteration of ``list_all``: an iterator of the nodes. ``one_state`` says, at any point and
+    after the end, whether everything read so far came from one state (OliviaDB/oliviadb#324)."""
+
+    def __init__(self, items: Callable[[Walk[T]], Iterator[T]]) -> None:
+        self.one_state = True
+        self._items = items(self)
+
+    def __iter__(self) -> Walk[T]:
+        return self
+
+    def __next__(self) -> T:
+        return next(self._items)
+
+
 class _Next(str):
     """A page's ``next``, given back as it came (not encoded again)."""
 
@@ -1771,6 +2298,8 @@ def _where_value(v: Any) -> Any:
         return to_json(v)
     if isinstance(v, Ref):
         return v.text
+    if v is PRESENT:
+        return {"ne": None}
     if isinstance(v, Cmp):
         ops = (("eq", v.eq), ("ne", v.ne), ("gt", v.gt), ("ge", v.ge), ("lt", v.lt), ("le", v.le))
         return {k: to_json(x) for k, x in ops if x is not None}
@@ -1878,6 +2407,21 @@ class Group:
     sum: Any = None
 
 
+def year(f: Field[Any, Any]) -> str:
+    """The key ``year(field)`` of ``Db.group_by``: the field's value cut to the first day of its year, as a date."""
+    return f"year({f.name})"
+
+
+def month(f: Field[Any, Any]) -> str:
+    """The key ``month(field)`` of ``Db.group_by``."""
+    return f"month({f.name})"
+
+
+def day(f: Field[Any, Any]) -> str:
+    """The key ``day(field)`` of ``Db.group_by``."""
+    return f"day({f.name})"
+
+
 def _group_fields(fields: Any) -> tuple[list[str], list[Any]]:
     items = [fields] if isinstance(fields, (str, Field)) else list(fields)
     if not 1 <= len(items) <= 4:
@@ -1950,6 +2494,12 @@ class Node:
 TXN_RETRIES = 3
 
 
+def _rerun_pause(k: int) -> float:
+    """Seconds to wait before the ``k``-th further run of a transaction function refused with a 412:
+    1 ms to min(20 * 2^(k-1), 200) ms, drawn evenly (spec ``sdk-dsl.md`` 3, OliviaDB/oliviadb#351)."""
+    return random.randint(1, min(10 << min(k, 5), 200)) / 1000
+
+
 class Db:
     """A typed database over HTTP (``OliviaDbClient``) or the native protocol (``NativeClient``).
 
@@ -2009,7 +2559,8 @@ class Db:
         """A writer layout's fields: the connection's descriptors over the native protocol,
         ``GET /v1/layouts/{id}`` over HTTP (once per layout)."""
         if self._conn.http is None:
-            return cast("LayoutFields | None", self._conn.native.layout_fields(layout))
+            known = self._conn.native.layout_fields(layout)
+            return cast("LayoutFields | None", known if known is not None else self._asked_layout(layout))
         if layout not in self._layouts:
             try:
                 v = self._conn.http.request("GET", f"/v1/layouts/{enc(layout)}")
@@ -2020,6 +2571,26 @@ class Db:
                 if e.status != 404:
                     raise
                 self._layouts[layout] = None
+        return self._layouts[layout]
+
+    def _asked_layout(self, layout: str) -> LayoutFields | None:
+        """A layout no descriptor has described, asked for over the native protocol
+        (``LAYOUT_GET``); None when the server does not have it or the connection cannot wait."""
+        if layout not in self._layouts:
+            ask = getattr(self._conn.native, "layout_get", None)
+            if ask is None:
+                return None
+            answer = ask(layout)
+            if inspect.isawaitable(answer):
+                cast("Coroutine[Any, Any, Any]", answer).close()
+                return None
+            status, v = answer
+            if status not in (200, 404):
+                raise OliviaDbError.of(status, v)
+            fields = v.get("fields") or [] if status == 200 else None
+            self._layouts[layout] = (
+                None if fields is None else tuple((int(f["number"]), str(f["name"]), str(f["type"])) for f in fields)
+            )
         return self._layouts[layout]
 
     @overload
@@ -2124,6 +2695,7 @@ class Db:
         where: W | None = None,
         order: Order | None = None,
         from_: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> Page[M]: ...
     @overload
     def list(
@@ -2138,6 +2710,7 @@ class Db:
         where: None = None,
         order: Order | None = None,
         from_: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> Page[M]: ...
     @_sansio
     def list(  # type: ignore[misc]
@@ -2152,14 +2725,15 @@ class Db:
         where: Any = None,
         order: Order | None = None,
         from_: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> Page[M]:
         """A page of a listing; ``after``/``to``/``prefix``: a key's first parts (a value or a
         list) or a page's ``next``. ``where``: conditions on fields the profile shows
-        (``{"pinned": True}``, ``{"amount": {"ge": Decimal("1")}}``); ``limit`` is then the number of
-        nodes **examined**, the page holds the matches among them and ``next`` continues
-        (``native-protocol.md`` 4.5): a page can be empty and still have a ``next``, so a loop of
-        your own stops on ``page.next is None``, never on an empty ``page.nodes`` (``list_all``
-        and ``list_pages`` do that for you). ``count``/``sum``/``min``/``max`` read the whole listing;
+        (``{"pinned": True}``, ``{"amount": {"ge": Decimal("1")}}``); ``limit`` is then the most
+        **matches** of a page, which may hold fewer, even none, and still have a ``next``
+        (``native-protocol.md`` 4.6), so a loop of your own stops on ``page.next is None``, never
+        on an empty ``page.nodes`` (``list_all`` and ``list_pages`` do that for you).
+        ``count``/``sum``/``min``/``max`` read the whole listing;
         their ``limit`` is only the size of the pages they read. ``Page.following()`` reads the next
         page at this page's version when the profile allows ``as_of``, and without it (the data as
         they change) when it does not (OliviaDB/oliviadb#252).
@@ -2171,7 +2745,9 @@ class Db:
         ``list.from`` in ``GET /v1/capabilities``; an older one refuses the parameter
         (OliviaDB/oliviadb#324)."""
         _order_text(order)
-        return (yield from self._list_walk(c, after, to, prefix, limit, as_of, where, False, True, order, from_))
+        return (
+            yield from self._list_walk(c, after, to, prefix, limit, as_of, where, False, True, order, from_, snapshot)
+        )
 
     def _list_walk(
         self,
@@ -2186,6 +2762,8 @@ class Db:
         pin: bool,
         order: Order | None = None,
         from_: Any = None,
+        snapshot: Snapshot | None = None,
+        continued: bool = False,
     ) -> Any:
         """``list``. ``soft``: the ``as_of`` was pinned by an earlier page, not given by the caller,
         so a profile that does not allow it (403) is read again without it; ``pin``: the next pages
@@ -2201,17 +2779,33 @@ class Db:
         try:
             v = yield _req("read", c.path, _list_params(after, to, prefix, limit, as_of, where, order, from_), True)
         except OliviaDbError as e:
-            if not (soft and as_of is not None and e.refuses_as_of):
+            if snapshot == "required" or not (soft and as_of is not None and e.refuses_as_of):
                 raise
             as_of, pin = None, False
             v = yield _req("read", c.path, _list_params(after, to, prefix, limit, None, where, order, from_), True)
         page = _page(v, lambda n: decode(c.type, n, self._layout_fields))
+        if continued and as_of is None:
+            page = replace(page, one_state=False)
         if page.next is not None:
             again = (as_of, soft, pin) if as_of is not None else (page.version if pin else None, True, pin)
             page = replace(
                 page,
                 _more=lambda: self._drive(
-                    self._list_walk(c, page.next, to, prefix, limit, again[0], where, again[1], again[2], order, from_)
+                    self._list_walk(
+                        c,
+                        page.next,
+                        to,
+                        prefix,
+                        limit,
+                        again[0],
+                        where,
+                        again[1],
+                        again[2],
+                        order,
+                        from_,
+                        snapshot,
+                        True,
+                    )
                 ),
             )
         return page
@@ -2232,6 +2826,7 @@ class Db:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> int: ...
     @overload
     def count(
@@ -2244,6 +2839,7 @@ class Db:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> int: ...
     @_sansio
     def count(  # type: ignore[misc]
@@ -2256,6 +2852,7 @@ class Db:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> int:
         """How many nodes of a listing the profile shows (matching ``where``): the counts of
         the pages of ``limit`` nodes examined, read at one version. ``to`` and ``prefix`` bound the
@@ -2269,7 +2866,7 @@ class Db:
             try:
                 v = yield _req("json_read", False, c.path.text, q)
             except OliviaDbError as e:
-                if not (pin and as_of is not None and e.refuses_as_of):
+                if snapshot == "required" or not (pin and as_of is not None and e.refuses_as_of):
                     raise
                 as_of, pin = None, False
                 continue
@@ -2284,10 +2881,10 @@ class Db:
             after = _Next(nxt)
 
     @_sansio
-    def sum(
+    def sum(  # type: ignore[misc]
         self,
         c: Listable[M, Any],
-        field: SumField[M, Any],
+        field: SumField[M, T],
         *,
         where: Any = None,
         limit: int | None = None,
@@ -2295,7 +2892,8 @@ class Db:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
-    ) -> Any:
+        snapshot: Snapshot | None = None,
+    ) -> T | None:
         """The exact sum of an integer (``int``) or decimal (``Decimal``) field over a listing,
         ``None`` for no value (an empty range, nothing matching): the sum of the pages' sums, each
         ``limit`` nodes examined, read at one version (``native-protocol.md`` 4.7). A total that
@@ -2316,7 +2914,7 @@ class Db:
                     ctx.prec = 100
                     total = total + x
 
-        yield from self._aggregate("sum", c, field, where, limit, as_of, after, fold, to, prefix)
+        yield from self._aggregate("sum", c, field, where, limit, as_of, after, fold, to, prefix, snapshot)
         if bad:
             raise DecodeError(f"sum of {field.name}: {bad[0]!r} is of the wrong type")
         return total
@@ -2334,6 +2932,7 @@ class Db:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> _List[Group]:
         """The counts (and, with ``sum``, the exact sums) of a listing per distinct value of one to four
         fields, in one read instead of a ``count`` and a ``sum`` per value (OliviaDB/oliviadb#324)::
@@ -2385,7 +2984,7 @@ class Db:
             try:
                 v = yield _req("json_read", False, c.path.text, q)
             except OliviaDbError as e:
-                if not (pin and as_of is not None and e.refuses_as_of):
+                if snapshot == "required" or not (pin and as_of is not None and e.refuses_as_of):
                     raise
                 as_of, pin = None, False
                 continue
@@ -2421,9 +3020,10 @@ class Db:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> T | None:
         """The least value of a field over a listing, ``None`` for no value (see ``sum``)."""
-        return (yield from self._extreme("min", c, field, where, limit, as_of, after, to, prefix))
+        return (yield from self._extreme("min", c, field, where, limit, as_of, after, to, prefix, snapshot))
 
     @_sansio
     def max(  # type: ignore[misc]
@@ -2437,9 +3037,10 @@ class Db:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> T | None:
         """The greatest value of a field over a listing, ``None`` for no value (see ``sum``)."""
-        return (yield from self._extreme("max", c, field, where, limit, as_of, after, to, prefix))
+        return (yield from self._extreme("max", c, field, where, limit, as_of, after, to, prefix, snapshot))
 
     def _extreme(
         self,
@@ -2452,6 +3053,7 @@ class Db:
         after: Any,
         to: Any,
         prefix: Any,
+        snapshot: Snapshot | None = None,
     ) -> Any:
         best: Any = None
         bad: list[Any] = []  # the first wrong-typed value: raised after the last page
@@ -2465,7 +3067,7 @@ class Db:
             elif best is None or (x < best if op == "min" else x > best):
                 best = x
 
-        yield from self._aggregate(op, c, field, where, limit, as_of, after, fold, to, prefix)
+        yield from self._aggregate(op, c, field, where, limit, as_of, after, fold, to, prefix, snapshot)
         if bad:
             raise DecodeError(f"{op} of {field.name}: {bad[0]!r} is of the wrong type")
         return best
@@ -2482,6 +3084,7 @@ class Db:
         fold: Any,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> Any:
         """Calls ``fold`` with the non-null ``value`` of each page's aggregate as the page arrives
         (one accumulator, no per-page buffer), the pages read at one version."""
@@ -2494,7 +3097,7 @@ class Db:
             try:
                 v = yield _req("json_read", False, c.path.text, q)
             except OliviaDbError as e:
-                if not (pin and as_of is not None and e.refuses_as_of):
+                if snapshot == "required" or not (pin and as_of is not None and e.refuses_as_of):
                     raise
                 as_of, pin = None, False
                 continue
@@ -2525,7 +3128,7 @@ class Db:
         as_of: AsOf | None = None,
         where: Mapping[str, Any] | None = None,
         resume: str | None = None,
-        snapshot: bool = True,
+        snapshot: bool | Snapshot = True,
         order: Order | None = None,
         from_: Any = None,
     ) -> Iterator[Page[M]]:
@@ -2547,6 +3150,7 @@ class Db:
                 if page.next is not None:
                     store_checkpoint(str(page.next))
         """
+        required: Snapshot | None = "required" if snapshot == "required" else None
         if resume:
             after = _Next(resume)
         seen: str | None = str(after) if isinstance(after, _Next) else None
@@ -2560,6 +3164,7 @@ class Db:
             where=cast(Any, where),
             order=order,
             from_=from_,
+            snapshot=required,
         )
         while True:
             yield page
@@ -2585,6 +3190,8 @@ class Db:
                     order=order,
                     from_=from_,
                 )
+                if as_of is None:
+                    page = replace(page, one_state=False)
 
     @_sansio
     def list_include(  # type: ignore[misc]
@@ -2634,10 +3241,10 @@ class Db:
         prefix: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        snapshot: bool = True,
+        snapshot: bool | Snapshot = True,
         order: Order | None = None,
         from_: Any = None,
-    ) -> Iterator[M]:
+    ) -> Walk[M]:
         """Every node of a listing, page after page, as one snapshot: the first page's version is
         the ``as_of`` of the others (a listing given ``as_of`` keeps it). A profile that does not say
         ``as_of allowed`` answers 403 for it: the pages after the first are then read without
@@ -2646,18 +3253,23 @@ class Db:
         advance raises instead of looping. ``limit`` is the page size. It also continues a listing a
         tree read cut: ``list_all(path, after=cut.next, as_of=version)``. From asyncio:
         ``oliviadb.aio.AsyncDb.list_all`` (``async for``)."""
-        for page in self.list_pages(
-            c,
-            after=after,
-            to=to,
-            prefix=prefix,
-            limit=limit,
-            as_of=as_of,
-            snapshot=snapshot,
-            order=order,
-            from_=from_,
-        ):
-            yield from page.nodes
+
+        def nodes(walk: Walk[M]) -> Iterator[M]:
+            for page in self.list_pages(
+                c,
+                after=after,
+                to=to,
+                prefix=prefix,
+                limit=limit,
+                as_of=as_of,
+                snapshot=snapshot,
+                order=order,
+                from_=from_,
+            ):
+                walk.one_state = walk.one_state and page.one_state
+                yield from page.nodes
+
+        return Walk(nodes)
 
     @_sansio
     def lookup_page(  # type: ignore[misc]
@@ -2730,9 +3342,23 @@ class Db:
         return out
 
     @_sansio
-    def insert(self, c: Insertable[M, N], new: N, *, position: Position | None = None) -> Written:  # type: ignore[misc]
+    def insert(  # type: ignore[misc]
+        self,
+        c: Insertable[M, N],
+        new: N,
+        *,
+        position: Position | None = None,
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> Written:
+        """``idempotency_key`` (here and in ``put``, ``update`` and ``delete``; as in ``txn``): a repeat of the
+        write under the key answers the stored result (``Written.replayed``) and writes nothing, and a
+        request that got no answer is sent again under it (OliviaDB/oliviadb#322). ``txn_id`` (also on
+        those three): the write's transaction handle (:func:`oliviadb.new_txn_id`), stored before the call
+        so that :meth:`outcome` can be asked after a crash; without one the client makes it."""
+        key = check_idempotency_key(idempotency_key)
         path, body = _insert_op(c, new, position)
-        return _written((yield _req("write", "POST", path, body)))
+        return _written((yield _req("write", "POST", path, body, key, txn_id)))
 
     def insert_many(
         self, c: Insertable[M, N], items: Iterable[N], *, chunk: int = 100, concurrency: int = 1
@@ -2796,13 +3422,16 @@ class Db:
         return InsertedMany([o or ItemOutcome(False, False, None) for o in results])
 
     @_sansio
-    def put(self, c: Puttable[M, N], new: N) -> Written:  # type: ignore[misc]
+    def put(  # type: ignore[misc]
+        self, c: Puttable[M, N], new: N, *, idempotency_key: str | None = None, txn_id: str | None = None
+    ) -> Written:
         """An update of the node when it exists and an insert when it does not, in one transaction
         (``POST /v1/txn``, op ``put``): ``Written.op`` says which. Only on a type whose profile
         grants both; the node is named by the key in ``new``. A write that was sent and got no
         answer is not sent again (``OutcomeUnknownError``): read the node before writing again."""
+        key = check_idempotency_key(idempotency_key)
         path, body = _insert_op(c, new, None)
-        return _written((yield _req("txn", {"ops": [{"op": "put", "path": path.text, **body}]})))
+        return _written((yield _req("txn", _one_op({"op": "put", "path": path.text, **body}, key, txn_id))))
 
     @_sansio
     def update(  # type: ignore[misc]
@@ -2815,6 +3444,9 @@ class Db:
         if_version: Any = None,
         scope: str | None = None,
         returning: Any = None,
+        require: Sequence[DeclaredCondition] | None = None,
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
     ) -> Written:
         """Change fields of a node. Conditions are stated in the write, in the same transaction and with no
         read before it (a server of 0.6.0 or later; the profile must grant a ``get`` of the node):
@@ -2822,15 +3454,19 @@ class Db:
         as the update leaves it), ``if_version`` (the node has not changed since that version; ``scope="aggregate"``
         also nothing below it) and ``returning`` (``True`` or field names: their values after the update are
         in ``Written.values``). A refusal is a ``ConditionFailedError`` or a ``StaleRecordError``
-        (``native-protocol.md`` 4.11)."""
+        (``native-protocol.md`` 4.11). ``require`` asks for conditions the schema declares on the node's type
+        (``Account.Condition.OPEN``)."""
+        key = check_idempotency_key(idempotency_key)
         path = _stable(p)
         body = _patch_body(p.type, patch)
-        g = _guards(p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning)
+        g = _guards(
+            p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning, require=require
+        )
         if g:
             # One operation of a transaction: its answer holds the values ``returning`` asks for (the
             # answer of a single PATCH does not).
-            return _written((yield _req("txn", {"ops": [{"op": "update", "path": path.text, **body, **g}]})))
-        return _written((yield _req("write", "PATCH", path, body)))
+            return _written((yield _req("txn", _one_op({"op": "update", "path": path.text, **body, **g}, key, txn_id))))
+        return _written((yield _req("write", "PATCH", path, body, key, txn_id)))
 
     @_sansio
     def delete(  # type: ignore[misc]
@@ -2841,20 +3477,24 @@ class Db:
         where: Any = None,
         if_version: Any = None,
         scope: str | None = None,
+        require: Sequence[DeclaredCondition] | None = None,
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
     ) -> Written:
         """``if_exists``: a missing node deletes nothing instead of answering 404 (in a transaction).
         ``where``, ``if_version`` and ``scope`` as for ``update`` (a delete has no ``after``)."""
+        key = check_idempotency_key(idempotency_key)
         _stable(p)
-        g = _guards(p.type, where=where, if_version=if_version, scope=scope)
+        g = _guards(p.type, where=where, if_version=if_version, scope=scope, require=require)
         if if_exists or g:
             # A transaction of one operation: the body of an HTTP DELETE is not where every server
             # reads conditions from.
             op: Json = {"op": "delete", "path": p.path.text, **g}
             if if_exists:
                 op["if_exists"] = True
-            v = yield _req("txn", {"ops": [op]})
-            return _written(v) if g else Written(_version(v))
-        return _written((yield _req("write", "DELETE", p.path, {})))
+            v = yield _req("txn", _one_op(op, key, txn_id))
+            return _written(v) if g or key is not None else Written(_version(v))
+        return _written((yield _req("write", "DELETE", p.path, {}, key, txn_id)))
 
     def watch(self, *paths: Watchable[C], from_: str = "now", limit: int | None = None) -> Changes[C]:
         """One batch of the change stream under the paths (``GET /v1/changes``, HTTP): the changes
@@ -2875,35 +3515,43 @@ class Db:
             [change_of(c, types, self._layout_fields) for c in v.get("changes") or []], str(v.get("position", ""))
         )
 
-    def watch_stream(self, *paths: Watchable[C], from_: str = "now") -> Generator[Change[C], None, None]:
-        """The changes as they come, over the native protocol's change stream, until the iterator is
-        closed (the stream is then cancelled). Over HTTP, read batches with ``watch``."""
-        _watchable(paths)
-        if self._conn.native is None:
-            raise TypeError(
-                "the change stream as it comes needs the native protocol; over HTTP read batches with watch"
-            )
-        types = {k: m for p in paths for k, m in p.watch_types().items()}
-        stream = self._conn.native.changes([p.path.text for p in paths], from_)
-        try:
-            for c in stream:
-                yield change_of(c.to_json(), types, self._layout_fields)
-        finally:
-            stream.close()
+    def watch_stream(
+        self,
+        *paths: Watchable[C],
+        from_: str = "now",
+        buffer: int = DEFAULT_CHANGE_CREDIT,
+        poll: float = DEFAULT_POLL,
+    ) -> WatchStream[C]:
+        """The changes under the paths as they come, over either protocol: a :class:`WatchStream`,
+        opened now. ``for change in db.watch_stream(path)``; leave the loop and ``close()`` it (or use
+        ``with``). ``buffer`` is the most changes held for the loop (the credit over the native
+        protocol, the batch size over HTTP); ``poll`` is the wait after an empty batch over HTTP."""
+        return self._open_stream(paths, from_, buffer, poll)
 
-    def watch_started(self, *paths: Watchable[C], from_: str = "now", wait: float | None = None) -> WatchStream[C]:
-        """The change stream under the paths, opened now, over either protocol: it returns when the
-        server has fixed the stream's start, so a write made after it returns is on the stream
-        (OliviaDB/oliviadb#379). ``start_position`` of the result is that position. Over HTTP a server
-        older than 0.6 sends no acknowledgement and the call waits ``wait`` (default ``STARTED_WAIT``, 3 s) for it."""
+    def watch_started(
+        self,
+        *paths: Watchable[C],
+        from_: str = "now",
+        wait: float | None = None,
+        buffer: int = DEFAULT_CHANGE_CREDIT,
+        poll: float = DEFAULT_POLL,
+    ) -> WatchStream[C]:
+        """:meth:`watch_stream` under its older name. ``wait`` is not used since 0.7: over HTTP the
+        start is the position of the first answer, which every server gives."""
+        return self._open_stream(paths, from_, buffer, poll)
+
+    def _open_stream(self, paths: Sequence[Watchable[C]], from_: str, buffer: int, poll: float) -> WatchStream[C]:
         _watchable(paths)
         types = {k: m for p in paths for k, m in p.watch_types().items()}
         names = [p.path.text for p in paths]
-        if self._conn.http is not None:
-            http = self._conn.http
-            events = http.change_stream(names, from_) if wait is None else http.change_stream(names, from_, wait=wait)
-            return WatchStream(events, lambda e: e.data, types, self._layout_fields)
-        return WatchStream(self._conn.native.changes(names, from_), lambda c: c.to_json(), types, self._layout_fields)
+        http, native = self._conn.http, self._conn.native
+
+        def open_source(start: str) -> Any:
+            if http is not None:
+                return _PullSource(http, names, start, buffer)
+            return _NativeSource(native, names, start, buffer)
+
+        return WatchStream(open_source, from_, types, self._layout_fields, poll)
 
     @_sansio
     def get_untyped(self, p: Path, *, tree: bool = False, as_of: AsOf | None = None) -> Node:  # type: ignore[misc]
@@ -2926,10 +3574,32 @@ class Db:
         body: Json = {"ops": t.ops}
         if t.idempotency_key is not None:
             body["idempotency_key"] = t.idempotency_key
+        if t.txn_id is not None:
+            body["txn_id"] = t.txn_id
         return _written((yield _req("txn", body)))
 
+    def txn_result(self, key: str) -> Written | None:
+        """The stored result of the transaction sent under ``key``, without writing (spec
+        ``schema.md`` 6.4): None when no request with the key has committed, so sending it is safe;
+        ``ConflictError`` (409 ``in-progress``, retryable) while one is running. Ask before building
+        a transaction from data you read. Needs a server of 0.7 or later: an older one is
+        ``NotSupportedError``."""
+        if check_idempotency_key(key) is None:
+            raise ValueError("idempotency_key must be a string of 1 to 255 characters")
+        try:
+            return _written(self._conn.txn({"idempotency_key": key, "lookup": True}))
+        except NotFoundError:
+            return None
+        except InvalidRequestError as e:
+            raise _lookup_refused(e) from e
+
+    @_sansio
+    def outcome(self, txn_id: str) -> Json:  # type: ignore[misc]
+        """What became of the write with this transaction handle (:meth:`oliviadb.OliviaDbClient.outcome`)."""
+        return cast(Json, (yield _req("outcome", txn_id)))
+
     @contextmanager
-    def txn(self, *, idempotency_key: str | None = None) -> Iterator[Txn]:
+    def txn(self, *, idempotency_key: str | None = None, txn_id: str | None = None) -> Iterator[Txn]:
         """Operations as one transaction, all or none: the block collects them (reads in it are
         sent at once), and they are sent as one ``POST /v1/txn`` at its end, none when it raises.
         A 412 is raised; ``run_txn`` runs a function again on it.
@@ -2941,6 +3611,7 @@ class Db:
         (OliviaDB/oliviadb#322)."""
         t = Txn(self)
         t.idempotency_key = check_idempotency_key(idempotency_key)
+        t.txn_id = txn_id
         try:
             yield t
             t.written = self._commit(t)
@@ -2950,12 +3621,12 @@ class Db:
     def run_txn(
         self, f: Callable[[Txn], None], *, retries: int | None = None, idempotency_key: str | None = None
     ) -> Written:
-        """``f``'s operations as one transaction; an answer 412 (a precondition of
-        ``unchanged_since`` or ``update_checked`` failed) runs ``f`` again, at most ``retries``
-        times (default: ``dsl.TXN_RETRIES``, read at each call, 3). ``retries=0`` runs ``f`` once. When
-        ``f`` builds the same operations as the run that was refused (the version it gave
-        ``unchanged_since`` is the caller's, not one it read), the refusal is raised at once: the same
-        request cannot succeed (OliviaDB/oliviadb#262).
+        """``f``'s operations as one transaction. A 412 for a version this run read itself
+        (``t.read``, ``t.update_checked``, or ``t.get`` with the version given to
+        ``unchanged_since``) runs ``f`` again, at most ``retries`` times (default:
+        ``dsl.TXN_RETRIES``, read at each call, 3; ``retries=0`` runs ``f`` once). A stale version
+        that the caller gave, or that ``f`` read outside ``t``, is raised at once and ``f`` is not
+        run again: it would be as stale the next time (OliviaDB/oliviadb#351).
 
         ``f`` **may run more than once**, each time with a new ``Txn`` (``t.attempt`` is the
         number of the run, from 1): it must not do anything that cannot be repeated (send mail,
@@ -2972,6 +3643,8 @@ class Db:
         last: OliviaDbError | None = None
         failed_ops: _List[Json] | None = None
         for attempt in range(1, n + 2):
+            if attempt > 1:
+                time.sleep(_rerun_pause(attempt - 1))
             t = Txn(self)
             t.idempotency_key = idempotency_key
             t.attempt = attempt
@@ -2998,6 +3671,7 @@ class Db:
                     or e.status != 412
                     or e.problem.get("field") is not None
                     or isinstance(e, ConditionFailedError)  # the condition would fail again
+                    or not t._may_run_again(e)  # a version the caller gave stays stale
                 ):
                     raise
                 last = e
@@ -3006,6 +3680,15 @@ class Db:
                 t._seal()
         assert last is not None
         raise last
+
+
+def _lookup_refused(e: InvalidRequestError) -> InvalidRequestError:
+    """A server before 0.7 does not know ``lookup`` and reads the request as a transaction
+    without operations (422 ``ops: an array``)."""
+    if not str(e.problem.get("detail", "")).startswith("ops:"):
+        return e
+    what = "txn_result needs a server of 0.7 or later (capability txn.idempotency-lookup)"
+    return NotSupportedError(e.status, {**e.problem, "detail": what})
 
 
 class TxnClosedError(RuntimeError):
@@ -3038,6 +3721,25 @@ class Txn:
         self.attempt = 1
         #: The idempotency key the transaction is sent under (``Db.txn(idempotency_key=...)``).
         self.idempotency_key: str | None = None
+        #: The transaction handle the caller gave (``Db.txn(txn_id=...)``).
+        self.txn_id: str | None = None
+        #: The (path, version) pairs this run read itself: only such a version makes a run repeatable.
+        self._seen: set[tuple[str, str]] = set()
+
+    def _may_run_again(self, e: OliviaDbError) -> bool:
+        """Whether another run can succeed where this one was refused: the version the refused
+        operation states was read by this run, so the next run reads a newer one. A version the
+        caller gave is the same in every run (OliviaDB/oliviadb#351)."""
+        guards = [
+            None if v is None else (str(op["path"]), str(v))
+            for op in self.ops
+            for v in (op.get("since", op.get("if_version")),)
+        ]
+        i = e.problem.get("op_index")
+        if isinstance(i, int) and 0 <= i < len(guards):
+            return guards[i] is not None and guards[i] in self._seen
+        stated = [g for g in guards if g is not None]
+        return bool(stated) and all(g in self._seen for g in stated)
 
     def _seal(self) -> None:
         self._sealed = True
@@ -3052,14 +3754,33 @@ class Txn:
         of the transaction**: it is the newest version at this moment, and the commit does not
         depend on it unless the function gives the version to ``unchanged_since`` (or uses
         ``update_checked``, which does). ``with db.txn()`` never runs the block again."""
-        return self._db.get_versioned(p)
+        model, version = self._db.get_versioned(p)
+        self._seen.add((p.path.text, str(version)))
+        return model, version
+
+    def read(self, p: Gettable[M]) -> tuple[M, int]:
+        """``get`` whose node is part of the transaction: the commit fails with a 412 when the node
+        changed after this read (``unchanged_since`` the version returned, spec ``sdk-dsl.md`` 3), and
+        ``run_txn`` then runs the function again. What is under the node is not covered:
+        ``unchanged_since_aggregate`` covers it."""
+        model, version = self.get(p)
+        self.unchanged_since(p, version)
+        return model, version
+
+    async def read_async(self, p: Gettable[M]) -> tuple[M, int]:
+        """``read`` in a transaction run by ``aio.AsyncDb``."""
+        model, version = await self.get_async(p)
+        self.unchanged_since(p, version)
+        return model, version
 
     async def get_async(self, p: Gettable[M]) -> tuple[M, int]:
         """``get`` in a transaction run by ``aio.AsyncDb`` (``async with adb.txn()``, or an ``async
         def`` given to ``adb.run_txn``): awaited, the loop is not blocked."""
         if self._async is None:
             raise TypeError("get_async: the transaction is not run by aio.AsyncDb; use get")
-        return cast("tuple[M, int]", await self._async.get_versioned(p))
+        model, version = cast("tuple[M, int]", await self._async.get_versioned(p))
+        self._seen.add((p.path.text, str(version)))
+        return model, version
 
     async def update_checked_async(self, p: Gettable[M], f: Callable[[M], M]) -> None:
         """``update_checked`` for ``get_async``'s transactions."""
@@ -3089,11 +3810,17 @@ class Txn:
         if_version: Any = None,
         scope: str | None = None,
         returning: Any = None,
-    ) -> None:
-        """An update; ``where``, ``after``, ``if_version``, ``scope`` and ``returning`` as for ``Db.update``."""
+        require: Sequence[DeclaredCondition] | None = None,
+    ) -> Returning[M]:
+        """An update; ``where``, ``after``, ``if_version``, ``scope`` and ``returning`` as for ``Db.update``.
+        The handle it returns is read after the commit: ``w.get(handle)`` is the node as ``returning=True``
+        showed it, typed (the ``Written`` is ``t.written`` after ``Db.txn``, or what ``run_txn`` returns)."""
         path = _stable(p).text
-        g = _guards(p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning)
+        g = _guards(
+            p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning, require=require
+        )
         self._add({"op": "update", "path": path, **_patch_body(p.type, patch), **g})
+        return Returning(len(self.ops) - 1, p.type, path)
 
     def delete(
         self,
@@ -3103,12 +3830,13 @@ class Txn:
         where: Any = None,
         if_version: Any = None,
         scope: str | None = None,
+        require: Sequence[DeclaredCondition] | None = None,
     ) -> None:
         """A delete; ``where``, ``if_version`` and ``scope`` as for ``Db.delete``."""
         op: Json = {
             "op": "delete",
             "path": _stable(p).text,
-            **_guards(p.type, where=where, if_version=if_version, scope=scope),
+            **_guards(p.type, where=where, if_version=if_version, scope=scope, require=require),
         }
         if if_exists:
             op["if_exists"] = True
@@ -3123,16 +3851,20 @@ class Txn:
             f = p.type.fields.get(prop)
             if f is None:
                 raise RequestRefusedError(f"check: {p.type.tpath} has no field {prop}")
-            if x is None:
+            d = p.type.decl.get(prop)
+            optional = d is not None and d.optional
+            if x is None and not optional:
                 # Skipped before: the transaction committed without its guard (OliviaDB/oliviadb#338).
                 raise RequestRefusedError(
-                    f"check: {prop} is None, which checks nothing; give a value or a Cmp (a field that must be "
-                    "absent cannot be expressed: leave it out of the check)"
+                    f"check: {prop} is None, which checks nothing; it is not optional, so give a value or a Cmp, "
+                    "or leave it out of the check"
                 )
-            if isinstance(x, Cmp):
+            if x is PRESENT and optional:
+                w[f.name] = {"ne": None}
+            elif isinstance(x, Cmp):
                 w[f.name] = {k: to_json(v) for k, v in vars(x).items() if v is not None}
             else:
-                w[f.name] = to_json(x)
+                w[f.name] = None if x is None else to_json(x)
         self._add({"op": "check", "path": p.path.text, "where": w})
 
     def update_as(
@@ -3147,12 +3879,15 @@ class Txn:
         if_version: Any = None,
         scope: str | None = None,
         returning: Any = None,
+        require: Sequence[DeclaredCondition] | None = None,
     ) -> Bound:
         """An update whose ``add`` of one field is bound to ``name`` (letters, digits, ``_``) for
         later operations of this transaction; the new value is ``bound.value_in(answer)``. The
         conditions and ``returning`` are as for ``Db.update``."""
         _stable(p)
-        g = _guards(p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning)
+        g = _guards(
+            p.type, where=where, after=after, if_version=if_version, scope=scope, returning=returning, require=require
+        )
         body = _patch_body(p.type, cast(Patch, patch))
         # A generated field (``Account.Fields.next_seq``) names the wire field itself; a string is the
         # attribute's name (or the wire name).
@@ -3179,6 +3914,12 @@ class Txn:
         """The transaction applies only if the node is as it was at ``version`` (412 otherwise)."""
         self._add({"op": "unchanged", "path": p.path.text, "since": to_json(version)})
 
+    def unchanged_since_aggregate(self, p: NodePath[Any], version: int) -> None:
+        """The transaction applies only if the node **and everything under it** is as it was at
+        ``version``: a child added, changed or removed since is a change (412). The server refuses it
+        under a profile with ``rows`` rules in the aggregate and above 100,000 nodes."""
+        self._add({"op": "unchanged", "path": p.path.text, "since": to_json(version), "scope": "aggregate"})
+
     def update_checked(self, p: Gettable[M], f: Callable[[M], M]) -> None:
         """Read the node, give its model to ``f`` for a changed copy (``dataclasses.replace``), and
         write back the fields that changed, on the condition that the node is unchanged since the
@@ -3193,6 +3934,7 @@ class Txn:
         if self._sealed:
             raise TxnClosedError()
         model, version = self._db.get_versioned(p)
+        self._seen.add((p.path.text, str(version)))
         self._checked(p, model, version, f)
 
     def _checked(self, p: Any, model: Any, version: int, f: Callable[[Any], Any]) -> None:

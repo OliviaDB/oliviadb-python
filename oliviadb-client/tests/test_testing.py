@@ -7,10 +7,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from oliviadb import ForbiddenError
 from oliviadb.testing import OliviaDbContainer, OliviaDbServer, _der_to_p1363, load_ndjson, ndjson_operations
@@ -165,14 +166,17 @@ class PortsAndName(unittest.TestCase):
     def test_both_ports_come_from_the_given_range(self) -> None:
         for _ in range(20):
             db = OliviaDbContainer("img", keys={"a": {}}, port_range=(21100, 21200))
-            self.assertTrue(21100 <= db._http_port < 21200 and 21100 <= db.native_port < 21200)
+            self.assertTrue(21100 <= db._http_port <= 21200 and 21100 <= db.native_port <= 21200)
             self.assertNotEqual(db._http_port, db.native_port)
+        # Both bounds included (#947), matching OliviaDbServer: a 2-port range (low, low+1) works.
+        db2 = OliviaDbContainer("img", keys={"a": {}}, port_range=(21100, 21101))
+        self.assertEqual({db2._http_port, db2.native_port}, {21100, 21101})
 
     def test_bad_ports_ranges_and_names_are_refused(self) -> None:
         for kw in (
             {"ports": (0, 1)},
             {"ports": (8000, 8000)},
-            {"port_range": (21100, 21101)},
+            {"port_range": (21100, 21100)},
             {"ports": (21100, 21101), "port_range": (21100, 21200)},
             {"name": "/bad name"},
         ):
@@ -268,47 +272,6 @@ class Live(unittest.TestCase):
             self.assertIn("note", Path(v2).read_text())
 
 
-@unittest.skipUnless(IMAGE, "OLIVIADB_IMAGE not set")
-class Backfill(unittest.TestCase):
-    """examples/backfill.py (the recipe of the core's design-pitfalls.md) on a server whose schema
-    gained the field: every node copied once, a second run does nothing, a node the writer changed
-    between the read and the write (check fails) is read again."""
-
-    def test_copies_once_and_resumes(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("backfill", SCHEMA.parents[1] / "examples" / "backfill.py")
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        v1 = SCHEMA.read_text()
-        v2 = (
-            v1.replace("version 1", "version 2")
-            .replace("  1 label: string(40)\n", "  1 label: string(40)\n  4 title: string(60)\n")
-            .replace("fields(label, count)", "fields(label, count, title)")
-        )
-        with OliviaDbContainer(IMAGE, schema=SCHEMA, keys={"sdk-agent": {}}) as db:
-            with db.connect("sdk-agent") as c:
-                for i in range(5):
-                    self.assertEqual(c.write("POST", f"Shelf/s{i}", {"fields": {"label": f"L{i}", "count": i}})[0], 201)
-            v2_file = Path(tempfile.mkdtemp()) / "v2.olv"
-            v2_file.write_text(v2)
-            db.restart_with(v2_file)
-            with db.http("sdk-agent") as h:
-                mod.PAGE = 2  # three pages: the checkpoint is written after each
-                self.assertEqual(mod.backfill(h), 5)
-                self.assertEqual(mod.backfill(h), 0)
-                nodes = h.request("GET", "/v1/aggregates/Shelf?limit=10", None)["nodes"]
-                self.assertEqual(
-                    [(n["fields"]["label"], n["fields"]["title"]) for n in nodes],
-                    [(f"L{i}", f"L{i}") for i in range(5)],
-                )
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 SERVER_BIN = os.environ.get("OLIVIADB_SERVER_BIN", "")
 
 
@@ -386,7 +349,7 @@ class ServerProcess(unittest.TestCase):
         with OliviaDbServer(
             name="olv-server-it", port_range=(21100, 21200), schema=SCHEMA, principal="sdk-agent"
         ) as srv:
-            self.assertTrue(21100 <= srv.native_port < 21200)
+            self.assertTrue(21100 <= srv.native_port <= 21200)  # both ends included
             directory = Path(srv.ca_file).parent
             self.assertTrue(directory.name.startswith("olv-server-it-"))
             with srv.http() as http:
@@ -408,3 +371,65 @@ class ServerProcess(unittest.TestCase):
                     await client.aclose()
 
         asyncio.run(go())
+
+
+class Backfill(unittest.TestCase):
+    """examples/backfill.py (the recipe of the core's design-pitfalls.md) on a server whose schema
+    has the new field, with nodes that lack its value: every node copied once, a second run does
+    nothing, and a node a writer changed between the read and the write (the check fails) is read
+    again (OliviaDB/oliviadb#947)."""
+
+    def test_copies_once_and_rereads_a_changed_node(self) -> None:
+        import importlib.util
+
+        cli = os.environ.get("OLIVIADB_CLI")
+        if not cli or not SERVER_BIN:
+            self.skipTest("OLIVIADB_CLI / OLIVIADB_SERVER_BIN not set")
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        v2 = Path(work.name) / "v2.olv"
+        v2.write_text(
+            SCHEMA.read_text()
+            .replace("version 1", "version 2")
+            .replace("  2 count: int32\n", "  2 count: int32\n  4 title: string(40)\n")
+            .replace("fields(label, count)", "fields(label, count, title)")
+        )
+        gen = str(Path(work.name) / "gen")
+        r = subprocess.run(
+            [cli, "codegen", str(v2), "--lang", "python", "--profile", "sdk", "--out", gen],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sys.path.insert(0, gen)
+        self.addCleanup(sys.path.remove, gen)
+        self.addCleanup(sys.modules.pop, "sdk_sdk", None)
+        spec = importlib.util.spec_from_file_location("backfill", SCHEMA.parents[1] / "examples" / "backfill.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.PAGE = 2  # three pages: the checkpoint is written after each
+        with OliviaDbServer(SERVER_BIN, schema=v2, principal="sdk-agent") as srv, srv.http() as http:
+            for i in range(5):
+                body = {"fields": {"label": f"L{i}", "count": i, "title": ""}}
+                self.assertEqual(http.request("POST", f"/v1/aggregates/Shelf/s{i}", body).get("replayed", False), False)
+
+            class Writer(mod.Db):  # type: ignore[misc,name-defined]
+                """Changes s1 after the page that holds it was read."""
+
+                def list_pages(self, *a: Any, **kw: Any) -> Any:
+                    for n, page in enumerate(super().list_pages(*a, **kw)):
+                        if n == 0:
+                            http.request("PATCH", "/v1/aggregates/Shelf/s1", {"fields": {"label": "changed"}})
+                        yield page
+
+            mod.Db = Writer
+            self.assertEqual(mod.backfill(http), 5)
+            self.assertEqual(mod.backfill(http), 0)
+            nodes = http.request("GET", "/v1/aggregates/Shelf?limit=10", None)["nodes"]
+            want = [("L0", "L0"), ("changed", "changed"), ("L2", "L2"), ("L3", "L3"), ("L4", "L4")]
+            self.assertEqual([(n["fields"]["label"], n["fields"]["title"]) for n in nodes], want)
+
+
+if __name__ == "__main__":
+    unittest.main()

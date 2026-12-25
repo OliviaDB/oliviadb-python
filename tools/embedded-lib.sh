@@ -30,6 +30,8 @@ elif [ -f "${OLIVIADB_CORE:-../oliviadb}/Cargo.toml" ]; then
 else
   _plat=$(oliviadb_embedded_platform)
   _dir=$(mktemp -d)
+  _prev_trap=$(trap -p EXIT | sed "s/^trap -- '//; s/' EXIT$//")
+  trap "rm -rf '$_dir'; ${_prev_trap:-:}" EXIT
   if [ -n "${OLIVIADB_EMBEDDED_RELEASE:-}" ]; then _tag=$OLIVIADB_EMBEDDED_RELEASE; else
     _tag=$(gh release view --repo OliviaDB/oliviadb --json tagName --jq .tagName); fi
   gh release download "$_tag" --repo OliviaDB/oliviadb --dir "$_dir" \

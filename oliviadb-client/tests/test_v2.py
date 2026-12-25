@@ -240,3 +240,12 @@ class V2Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_masked_prints_and_serialises_as_the_text_sent_and_equals_only_masked() -> None:
+    """OliviaDB/oliviadb#357."""
+    m = v2.Masked("***-**-1234")
+    assert str(m) == f"{m}" == m.display() == "***-**-1234"
+    assert m.to_json() == "***-**-1234"
+    assert m == v2.Masked("***-**-1234") and m != v2.Masked("***-**-5678")
+    assert m.__eq__("***-**-1234") is NotImplemented

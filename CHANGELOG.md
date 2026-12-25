@@ -8,6 +8,195 @@ server releases).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+`oliviadb-embedded` and `oliviadb-dli` of this release carry the 0.7.0 core: see the
+[release notes](https://docs.olivia-db.com/latest/release-notes/).
+
+### A refused event stream is reported on Python 3.10 and 3.11
+
+- On Python 3.10 and 3.11 an error answer to `events` (since 0.5.0) or `change_stream` (since 0.6.0) on a
+  connection the server keeps open was not reported: the call waited for the server to close the
+  connection.
+
+### No library for musl is said so
+
+The messages of `oliviadb-dli` and `oliviadb-embedded` for a platform without the library (their sdists,
+the load errors) name musl (Alpine) and where to go: a glibc-based image, or the server
+(OliviaDB/oliviadb#943).
+
+- A release is published only from a tag of a commit on main, also when it is run by hand;
+  the core's libraries are used only with the core release's build attestation.
+### Fixed (the type of `Db.sum`)
+
+- `Db.sum` and `AsyncDb.sum` have the field's type (`int | None` or `Decimal | None`), as `min` and
+  `max` do; they were typed `Any`. Refs OliviaDB/oliviadb#262
+### Transactions: what `read` guards
+
+- `read` in a transaction guards the node it returns, not what is under it. The documentation said
+  "or anything under it", which was not so. New: `unchanged_since_aggregate` (the node and everything under it; refused
+  under `rows` rules and above 100,000 nodes).
+- API 2, inside a transaction: the read the commit does not check is `peek` (it was `get` before the
+  release). `read` is checked. The same word no longer means opposite things in two APIs; API 1 keeps
+  `get`, unchecked, as released.
+
+### Added (locks of in-process DL/I)
+
+- `oliviadb-dli`: `LockWaitError.holders` and `Program.waiting_for()` say which programs keep a call
+  waiting; `System.schedule` takes an `owner` to know them by (C ABI 23). Refs OliviaDB/oliviadb#1078
+### A batch above the request size limit is halved
+
+- `insert_many` sends a batch the server refuses with 413 `body-too-large` again in halves, as it
+  does for `txn-too-large`; only a node that is too large alone gets the error.
+  Refs OliviaDB/oliviadb#1122
+
+### A path a URL would rewrite is refused
+
+- A raw path with `#`, a tab, a line break or a space at the end raises `ValueError` and is not sent: the request could reach another node. Percent-encode such a key, as the typed calls do.
+
+### Less in logs, and a warning for clear text
+
+- The warning logged for a failed request, and the client's own error texts, name the route without
+  record keys and looked up values.
+- A connection without TLS to a host other than this machine logs one warning: the key and the data
+  go unencrypted.
+
+### Breaking: memory recall keeps to the thread
+
+- The LlamaIndex memory block (when `thread` is given) and the Microsoft Agent Framework memory provider recall only the episodes of their thread by default (`thread_only=True`); facts, which carry no thread, are then not recalled. Pass `thread_only=False` to recall as before.
+
+### Code-first schemas
+
+- A line break or a tab in a `label` or `description` is written as `\n` or `\t`; before, `oliviadb schema check` refused the emitted file. Refs OliviaDB/oliviadb#1096
+
+### Redirects are errors
+
+- An answer of 300 to 399 was returned as a success with an empty body, so a write that never reached the server looked done; through a proxy of the environment `urllib` followed it instead. It is now an error that names the status and the `Location`, and nothing is followed. The same in the async stores of the LangChain and LangGraph adapters. Refs OliviaDB/oliviadb#1096
+
+### Changed (checks)
+
+- `check.sh` builds, installs and tests a copy of the tree and leaves the checkout as it found it: the `egg-info` it used to leave made two pytest plugin tests fail where pytest was installed. Refs OliviaDB/oliviadb#1082
+- `OLIVIADB_REQUIRE_LIVE=1 ./check.sh`: a test skipped for want of a server, an image or a library makes the run red; `tools/allowed-skips.txt` names the skips that stay, each with its reason.
+### Changed (memory and namespaces in adapters)
+
+- `oliviadb-crewai`: a scope with an empty level (`users/`, `users//x`) raises `ValueError`; the level was
+  dropped, so the call covered more than the scope named.
+- `oliviadb-strands`: the metadata of a recalled `MemoryEntry` has a `notice` that the text is data.
+- `oliviadb-llamaindex`: `OliviaDBMemoryBlock` returns recalled text marked as data; the example passes
+  `insert_method="user"`, without which LlamaIndex puts memory blocks into the system message.
+- `oliviadb-pydantic-ai`: what `OliviaDBMemory` recalls goes to the model in a user message marked as data, not
+  into the instructions; it is not kept in the conversation history.
+- `oliviadb-agent-framework`: what is recalled goes to the model in a user message between `<memory-data>`
+  markers, not into the instructions.
+
+### Licences
+
+- The wheels with a native library carry the licence texts and copyright notices of what is
+  linked into that library, and Rust's standard library notices, in place of the list of every
+  component of the release. Refs OliviaDB/oliviadb#1010
+
+### Fixed
+
+- A plain string where a namespace (a list of strings) is meant raises `TypeError`; it was split into
+  one level per character and stored there. A lost answer to a Mem0-compatible search or listing
+  (`POST /v3/memories/search/` and the like) is sent again like other reads, not reported as an
+  unknown outcome. `EmbeddedError` no longer starts with `0 about:blank:`. Refs OliviaDB/oliviadb#1011
+- `oliviadb-dli` where no wheel fits (an older glibc, another platform): the install fails and says which
+  platforms have wheels, as `oliviadb-embedded` does; it installed a package without its library, and
+  `LoadError` now names the platforms. With a library of your own, install with
+  `OLIVIADB_DLI_WITHOUT_LIBRARY=1`. Refs OliviaDB/oliviadb#943
+- `Rows.to_json(False)` of a listing's answer is a `ValueError` that says to pass `True`: it gave the last node and dropped the others, and an empty listing was reported as a protocol error. Refs OliviaDB/oliviadb#952
+- The native clients refuse a malformed descriptor or key as `NativeProtocolError`: a presence bit outside a byte, an offset or length above 2^31 - 1, a decimal scale outside 0..255, a `bytes(n)` or number key part that does not fit, no other error and no allocation from such a number. Refs OliviaDB/oliviadb#967
+- The native clients refuse a frame longer than `max_frame` (at least 1 MiB; four times that for a CHANGE and a result's last ROWS frame) at its header and close the connection. Refs OliviaDB/oliviadb#968
+- `Node.decimal` keeps every digit of a decimal of more than 28 digits (it rounded to the context's precision).
+- One table for a request that fails on the way (spec `transport-errors.md`), for HTTP, the native clients and change streams:
+  - a client with one address retries for `retry_for` what was not sent, and reads (OliviaDB/oliviadb#1009); `ReconnectingNativeClient` and `ReconnectingAsyncNativeClient` take `retry_for` and `retries` and do the same;
+  - a certificate, or a port that does not speak TLS (or does, for a plain connection), is final: not retried, not `retryable`;
+  - a CA file that cannot be read is an `OSError` that names it, not an unavailable server (OliviaDB/oliviadb#944);
+  - the error of a connection names `host:port` once and says what happened (OliviaDB/oliviadb#1015);
+  - `ReconnectingNativeClient.timeout()`; opening a change stream over HTTP has the request timeout.
+- The native client's pauses after a 503 `busy` are drawn from their upper half, so that callers refused together do not come back together. Refs OliviaDB/oliviadb#262
+- `where={"currency": fld("currency", of=path)}` (an operand with no `Cmp`) is sent as `eq`; before, the server refused it with 422. Refs OliviaDB/oliviadb#321
+- `oliviadb-langgraph`: `OliviaDBSaver.list(config, filter=...)` reads pending writes per matched checkpoint (instead of scanning every write of the thread via `state_search`) when a filter matches only a small fraction of a thread, uses full checkpoint pages when `filter` is combined with `limit`, and reads a named `checkpoint_id` directly via `state_get`. On a 1,000-step thread `list(cfg, filter={"step": 500})` drops from 8 requests back to 5 (4 with `checkpoint_ns`), and `list(cfg, filter={"step": 500}, limit=1)` drops from 504 to 3; results match `MemorySaver`. Test: `adapters/langgraph/tests/test_history_requests.py` (failed before). Refs OliviaDB/oliviadb#883
+- `oliviadb-claude-agent-sdk`: `OliviaDBSessionStore.append` backs off with jitter on 409/412 compare-and-swap conflicts while updating the summary sidecar instead of spinning through every retry inside a single server flush window. Test: `adapters/claude-agent-sdk/tests/test_session_store.py` (`SummaryCasBackoff`, failed before).
+- Docs: `oliviadb.embedded` module docstring notes that `watch` raises `NotImplementedError` and that the agent memory and state routes answer 404 `not-found` (`NotFoundError`) in process. Refs OliviaDB/oliviadb#543
+- `string(n chars)` fields (`spec/schema.md` 4.17): the check before a write counts code points, not bytes, and a node written as `string(n)` is read by code whose type is `string(m chars)` (and the other way round) instead of `SchemaMismatchError`. A `string(n,ebcdic(37))` limit, which was not checked, is. Test: `tests/test_v2_db.py`, `tests/test_v2_live.py`. Refs OliviaDB/oliviadb#647
+- v2 `TIMESTAMP` refuses `24:00:00` (it was rolled over to the next day), a time without seconds, a space in place of `T` and the basic format; it reads what RFC 3339 5.6 allows, like `oliviadb.dsl`. Test: `tests/test_v2_db.py`. Refs OliviaDB/oliviadb#341
+- `AsyncDb.watch_started` is typed like `Db.watch_started` (paths `Watchable[C]`, a stream of `Change[C]`, not `Any`) and its stream is an async context manager: leaving `async with` ends the stream. Test: `tests/test_watch_started.py`. Refs OliviaDB/oliviadb#354
+- `oliviadb.dsl` timestamps: RFC 3339 offsets (`+02:00`, normalised to UTC), lower-case `t`/`z` and more than six fraction digits (truncated) are read; they were refused. Test: `tests/test_timestamp_parse.py`. Refs OliviaDB/oliviadb#341
+
+### Changed
+
+- Docs, tools, and testing polish: fixed `README.md` Quick start container/volume names, native TLS/pattern examples, LangChain listing, and embedded-mode note; fixed `/latest/` documentation links across READMEs and `pyproject.toml` files; aligned `OliviaDbContainer(port_range=(low, high))` to include both bounds like `OliviaDbServer`; documented `examples/backfill.py` and updated `RELEASING.md`; `tools/test-server.sh` fails promptly when `oliviadb-server` exits; `tools/check_install_docs.py` checks all `*.md` files and all repo packages (including quoted extras); `tools/check_publish_list.py` checks `publish: true` and `embedded_wheels.py`; `check.sh` runs `test_connect_options` and `test_ops_scenarios`; `tools/dli-lib.sh` and `tools/embedded-lib.sh` remove downloaded temp directories on exit; CLI tools print usage (exit 2) instead of tracebacks and wheel builders check version against `pyproject.toml`; `oliviadb-schema --plan` names the output/module instead of the temp `new.olv` path. Refs OliviaDB/oliviadb#947
+- A request on a connection or client that is closed for good raises the new `ConnectionClosedError` (an `UnavailableError`) with `retryable` false, so a retry loop stops, and the native clients' message names `ReconnectingNativeClient` / `ReconnectingAsyncNativeClient`. The reconnecting clients and the typed change streams go on over a new connection as before. Refs OliviaDB/oliviadb#957
+- The parsers of dates, timestamps, decimals and integers take ASCII digits only (a timestamp whose hour was written
+  in another script's digits was read), and a timestamp that an offset carries outside what `datetime` holds is not a
+  value instead of an `OverflowError`. The cases are the specification's `conformance/value-parse.json`. Refs
+  OliviaDB/oliviadb#341
+- API 2: `txn_result(key)` of `v2.Db`, the stored result of the transaction sent under an idempotency key, or nothing when none has committed, without writing (needs a server of 0.7). Refs OliviaDB/oliviadb#351
+- API 2: transactions that read: `t.peek`, `t.read`, `t.unchanged_since`, `t.update_checked`, `t.check`, `t.update_as` with `t.insert_bound`, and `db.run_txn`, which runs the function again after a 412 for a version the run read itself. Refs OliviaDB/oliviadb#351
+- API 2: a write type-checks only for what the profile grants (`spec/sdk-dsl.md` 3). `Txn` and `Db` `insert`,
+  `insert_auto`, `put`, `update` and `delete` ask for the `CanInsert`, `CanUpdate`, `CanDelete` or `CanPut` base of
+  the last key, which the generated key classes carry; code generated earlier is generated again. Refs
+  OliviaDB/oliviadb#355
+- API 2: watching without API 1 code: the generated `watch_...` functions give what `v2.Db.changes` takes, with typed changes (needs `oliviadb` 0.7 codegen). Refs OliviaDB/oliviadb#335
+- API 2: `include` reads the records a page's reference field names (generated `...Include` values; needs `oliviadb` 0.7 codegen). Refs OliviaDB/oliviadb#335
+- Code-first schema emitter (`oliviadb.schema` / `oliviadb-schema`): quote non-ASCII identifiers in backquotes, refuse duplicate or non-positive field numbers before invoking `oliviadb`, align emitted layout with `oliviadb schema fmt` (`history` before `subject`, no blank line between indexes, profile defaults), catch missing `OLIVIADB_CLI` and module/model errors cleanly without tracebacks (`0` ok, `1` failure, `2` usage, `3` schema/plan refused), and pass the shared `conformance.olv` fixture. Refs OliviaDB/oliviadb#923
+- `check.sh`: fail on git-tracked files above 2 MiB (`tools/check_large_files.py`, with a short `ALLOW` list and unit test `tools/test_check_large_files.py`).
+- The adapters `oliviadb-pydantic-ai`, `-haystack`, `-strands`, `-claude-agent-sdk`, `-agno`, `-ag2`, `-mem0` and `-memori` are published on PyPI from 0.7.0. The release asks PyPI for every project's trusted publisher before anything is built, so a missing one stops it at the start. Refs OliviaDB/oliviadb#735
+- `TooLargeError` (413) and `RateLimitedError` (429, a subclass of `UnavailableError`), as in the other SDKs. Refs OliviaDB/oliviadb#326
+- `run_txn` waits 1 ms to min(20 * 2^(k-1), 200) ms, drawn at random, before the k-th further run after a 412, so writers of one record no longer use up their runs against each other. Refs OliviaDB/oliviadb#351
+- `json.dumps(model, default=json_default)` keeps the case of a variant: `"kind": {"kind": "corporate", "reg_no": ...}` (the discriminator's member was left out). Refs OliviaDB/oliviadb#262
+- A 401 is an error of its own, `AuthenticationError`, apart from the 403 of a grant. Refs OliviaDB/oliviadb#262
+- **API 2 `Masked`** prints and serialises to JSON as the text the server sent (`str`, `to_json`) (OliviaDB/oliviadb#357).
+- `dsl.c_date` now requires `YYYY-MM-DD` (refusing 10-character ISO week dates like `2026-W01-1` that Python 3.11+ `date.fromisoformat` accepts) and `v2.dec_rescale` refuses `bool`, non-integer, negative or `> 63` scales and unknown rounding modes. Test: `tests/test_timestamp_parse.py`. Refs OliviaDB/oliviadb#341
+- Documentation of listings with `where`: from the next server release `limit` is the most matches a page holds (before, the nodes examined). Paging is unchanged: follow `next` until there is none. Refs OliviaDB/oliviadb#340
+- Idempotency keys on one-node writes: `idempotency_key=` on `insert`, `put`, `update` and `delete` (`Db` and `AsyncDb`) and on the native clients' `write`; a write without an answer is sent again under it, as a keyed transaction is. Over HTTP the key is a header (printable ASCII). Test: `tests/test_keyed_writes.py`. Refs OliviaDB/oliviadb#322 <!-- gitleaks:allow -->
+- **Behaviour change**, code generated by `oliviadb codegen` 0.7.0: `X.node()` refuses a model whose `path` is the path of another node that was read (`dataclasses.replace(mine, path=theirs.path)`, or a model built by the program with such a path); 0.6.5 wrote to the other record. `dataclasses.replace` of other fields keeps working: the model carries the path it was read with in a hidden `_origin` (not in `repr`, `==` or `asdict`). A model rebuilt from `dataclasses.asdict(model)` is refused; name the node by its typed key or the parent's handle. Regenerate the code and update the client together. `require_server_path` takes `origin` and `handle`. Refs OliviaDB/oliviadb#557
+- **A stale version the caller gave no longer runs the transaction function again**: `run_txn` (sync and async) runs it again after a 412 only when the run read the refused version itself (`t.read`, `t.update_checked`, or `t.get` with the version given to `unchanged_since`); a version from outside the run is refused at once, so the function's side effects do not happen twice. Tests changed because they expected the second run: `tests/test_typed_grants.py`, `tests/test_aio.py`, `tests/test_write_conditions.py`. `txn_result` on a server before 0.7 is `NotSupportedError`. Refs OliviaDB/oliviadb#351
+- `t.read(..)` (`read_async`) in a typed transaction: a `get` that the commit checks (`unchanged_since`);
+  `Db.txn_result(key)` (also `AsyncDb`), the stored result of an idempotency key without writing (spec
+  `sdk-dsl.md` 3). Test: `tests/test_txn_reads.py`. Refs OliviaDB/oliviadb#351, OliviaDB/oliviadb#322.
+- Code-first schemas need no field numbers: `olv.field()`, with `renamed_from=` and `removed=` for renames and removals; `oliviadb` keeps the numbers in the schema's `.lock` file. Refs OliviaDB/oliviadb#877, OliviaDB/oliviadb#627.
+- Typed reads: a field name that the server numbers differently from the generated code, under a layout the server never had, is a `SchemaMismatchError` instead of being read by number. Refs OliviaDB/oliviadb#877.
+- One change stream on both transports (spec `sdk-dsl.md` 8): `Db.watch_stream` and `watch_started` (also `AsyncDb`, and the new `v2.Db.changes`) give a `WatchStream` that is credit-controlled (the loop's pace is the flow control, `buffer=`), has `position`, resumes by itself after `stream-paused`, a lost connection or a busy server, and ends with `PositionExpired` (a `GoneError`) when the history is gone. Over HTTP it is a paged pull (`GET /v1/changes`) instead of server-sent events; `watch_started(wait=)` is not used any more. `NativeClient.changes(paths, start, buffer)` grants credit to a server that does it, and bounds its queue against an older one. Tests: `tests/test_v2_live.py`, `tests/test_change_stream.py`. Refs OliviaDB/oliviadb#333, OliviaDB/oliviadb#354
+
+### Added
+
+- `ConflictError.expected_revision` and `actual_revision`: the two revisions of a state write's version conflict as `int` (the problem document has them as decimal strings). Refs OliviaDB/oliviadb#984
+- **A node with what is under it, API 2** (`sdk-dsl.md` 3.6): `Db.get_tree` reads the generated subtree type from one state as a `Tree` (`value`, `version`, `cuts`, `complete`); `rest` goes on with a cut listing. Refs OliviaDB/oliviadb#353
+- **API 2 totals** (`sdk-dsl.md` 3.5): `count`, `sum`, `min`, `max`, `avg` and `group_by` of a listing of the version 2 handle, with the generated field handles (`...Fields`); exact, folded page by page in one state unless the listing says `snapshot("any")`. Refs OliviaDB/oliviadb#335
+- **API 2 reads give the version** (`sdk-dsl.md` 3.4): `get_versioned` of the version 2 handle returns the node and its version (`Versioned`), which `if_version` of a later write takes. Refs OliviaDB/oliviadb#335
+- **API 2 listings** (`sdk-dsl.md` 3.2): `Db.list`, `Db.next` and `Db.all` of the listing a generated `list_...` function returns, with `from_`/`to` bounds of the key, a cursor bound to its listing and pinned to one state where the profile has `as_of`, `snapshot("required")`. Test: `tests/test_v2_db.py`. Refs OliviaDB/oliviadb#353
+- **One state or a sign** (both APIs): `snapshot="required"` on `list`, `list_pages`, `list_all`, `count`, `sum`, `min`, `max` and `group_by` keeps the server's `ForbiddenError` of a profile without `as_of allowed`; `Page.one_state` and `one_state` of the iteration say whether everything read came from one state. Without the option the behaviour is as before. Refs OliviaDB/oliviadb#324
+- Declared conditions of code generated by `oliviadb codegen` 0.7.0: `require=` on writes (both APIs), `Account.Condition.of(e)`; `fld(field, of=path)` compares with a field of another node; `ConflictError.conflicts`. Refs OliviaDB/oliviadb#321, OliviaDB/oliviadb#326
+- `Written.twin_id()`, and a `Twin` in `position=("before", id)`. Refs OliviaDB/oliviadb#352.
+- `XPath.from_text(text)` of code generated by `oliviadb codegen` 0.7.0 makes the typed path from the text a refusal (`existing`) or a lookup hit gives; it checks the type with the new `Path.require_type`. Refs OliviaDB/oliviadb#356
+- `oliviadb.dsl.PRESENT`, and `None` on an optional field of a `check`: typed conditions for "has a value" and "has no value" (`check` refused `None` before; a required field still does). Refs OliviaDB/oliviadb#280.
+- The version 2 handle (`v2.Db`) has `get_many`, `lookup`, `search` and `vector_search`; `vector_search` on the native clients. Test: `tests/test_v2_live.py` (scenario "reads").
+- `dsl.year`, `month` and `day`: the computed keys of `Db.group_by` without a string. Test: `tests/test_v2_live.py` (against a server). Refs OliviaDB/oliviadb#324
+- v2 `ConditionFailedError.failed(condition)`: a 412 `condition-failed` of a version 2 write is matched to the condition of the request by value, named or not. Test: `tests/test_v2_live.py` (against a server). Refs OliviaDB/oliviadb#321
+- `v2.idempotency_key(LedgerOp.POST, ref)`: the wire key `post:ref`, the same in every SDK; and a transaction under an idempotency key whose outcome is unknown (504, no answer) is sent again under it, three times at most (also `Db.txn` and `run_txn` of `oliviadb.dsl`). Tests: `tests/test_v2_db.py`, `tests/test_v2_live.py`. Refs OliviaDB/oliviadb#322
+- `v2.Db.get_as_of(read, version_or_datetime, *keys)`. Test: `tests/test_v2_live.py`. Refs OliviaDB/oliviadb#325
+- `oliviadb-mem0` (new): `OliviaDBVectorStore`, a Mem0 OSS vector store, registered as the provider `"oliviadb"` by `register()`. Tests compare it with Mem0's Qdrant store, directly and through `Memory`, and continue in a second process. Refs OliviaDB/oliviadb#735
+- `oliviadb-memori` (new): Memori bring-your-own-database storage, `Memori(conn=OliviaDBConnection(client))`. Tests compare the driver with Memori's SQLite driver and resume a conversation in a second process. Refs OliviaDB/oliviadb#735
+- `oliviadb-ag2` (new): `OliviaDBKnowledgeStore` (an AG2 `KnowledgeStore`, atomic appends across processes) and `OliviaDBStorage` (an AG2 history `Storage`, resumable in another process), with `events_decoder`. Tests: `adapters/ag2/tests/test_ag2.py` (every scenario gives the results of ag2's own stores). Refs OliviaDB/oliviadb#732
+- `oliviadb-agno` (new): `OliviaDb`, an Agno database (sessions, runs, memories, metrics, evals, knowledge, traces) on OliviaDB for `Agent(db=...)`, built on Agno's `JsonDb`. Tests: `adapters/agno/tests/test_agno.py` (every scenario gives the results of `JsonDb`). Refs OliviaDB/oliviadb#732
+- `oliviadb-claude-agent-sdk` (new): `OliviaDBSessionStore`, a Claude Agent SDK `SessionStore` (transcripts mirrored to OliviaDB and resumed on another host; subagents, summaries and deletion included). Tests: the SDK's own conformance suite and store helpers against `adapters/claude-agent-sdk/tests/test_session_store.py`. Refs OliviaDB/oliviadb#732
+- `oliviadb-strands` (new): `OliviaDBStorage`, a Strands `Storage` for `SnapshotSessionManager` (a conversation resumed by session id, also in a second process), and `OliviaDBMemoryStore`, a `MemoryStore` for `MemoryManager`. Tests: `adapters/strands/tests/test_strands.py` (every scenario gives the results of the SDK's `InMemoryStorage`). Refs OliviaDB/oliviadb#732
+- `oliviadb-haystack` (new): `OliviaDBDocumentStore` (the document store protocol and the extended operations, sync and async) and the retrievers `OliviaDBEmbeddingRetriever` and `OliviaDBBM25Retriever`. Tests: `adapters/haystack/tests/test_standard.py` runs Haystack's own document store suite (`haystack.testing.document_store`, 123 tests pass, 4 skipped as not applicable: they need `recreate_index`), `test_retrieval.py` the retrievers, serialization and a second process. Refs OliviaDB/oliviadb#732
+- `oliviadb-pydantic-ai` (new): `OliviaDBConversationStore`, a Pydantic AI `ConversationStore` (a conversation as a log of message entries and a compare-and-set record; resumed by id in a fresh process), and `OliviaDBMemory`, a capability that recalls into the instructions and remembers the exchange. Tests: `adapters/pydantic-ai/tests/test_pydantic_ai.py` (every scenario gives the results of the framework's `InMemoryConversationStore`). Refs OliviaDB/oliviadb#732
+- v2 `Db.put`, `Db.insert_auto` (an insert at `Type/+` whose key the server assigns) and `returning` on `insert`: the typed read takes its key from the answer's path (`Txn.put`, `Txn.insert_auto`). Test: `tests/test_v2_db.py`. Refs OliviaDB/oliviadb#565
+- `v2.Cmp`, `v2.cond_value` and `v2.cond`: the typed `XCond` objects of `--api 2` code (`v2.cond(AccountCond(balance=v2.Cmp(ge=Decimal(0))), "funded")`) give a `Condition` for `where` and `after`. Test: `tests/test_v2_db.py`. Refs OliviaDB/oliviadb#565
+- `v2.Db.update` and `Txn.update` send `to_add()` of a generated patch as `add` (numeric fields: `add_balance=...`); an update may be only an add. Test: `tests/test_v2_db.py`. Refs OliviaDB/oliviadb#565
+- `oliviadb.v2.Db`, the database handle of `--api 2` code: `get`, `insert`, `update` (conditions, `if_version`, `returning=<read class>` gives the typed node), `delete`, `transaction` (handles read with `Written.get`, idempotency key) and `find`, on an HTTP or native client. Test: `tests/test_v2_db.py`. Refs OliviaDB/oliviadb#565
+- A test of the native codec against the specification's byte-level vectors (`conformance/native-frames.json`, a copy with its hash pinned in `tests/test_native_vectors.py`): varints, frames, DESCRIBE, ROWS and CHANGE; the DL/I frames are not read (the DL/I binding calls the C library). Refs OliviaDB/oliviadb#437
+- `Txn.update(...)` returns a `Returning[M]` handle, and `Written.get(handle)` (after the commit: `t.written` of `Db.txn`, or what `run_txn` returns) is the node as `returning=True` showed it, as the generated model: no named bound value and no JSON by position. Test: `tests/test_returning_handle.py`. Open under #320: `returning` on `insert`, a typed result for field names, `Committed<T>`. Refs OliviaDB/oliviadb#320
+- `Written.paths`: the path each operation of a write answered (the key a `+` insert took inside a transaction), and `Written.ops` holds `WriteOp` members (a `str` enum, so `== "insert"` still holds; an op the client does not know stays a string). Test: `PerOperationAnswersTest` (`tests/test_written_path.py`, failed before). Refs OliviaDB/oliviadb#356
+- A type whose last key part is `auto per_parent` (`ModelType(auto_key=True)`, set by `oliviadb codegen` from 0.7.0): the new-node class has no such key part and `insert` (also in a transaction, `insert_many`) goes to `.../+`; the answer's path has the assigned value. Test: `tests/test_auto_key_insert.py` (failed before). Refs OliviaDB/oliviadb#560
+
+### Deprecated
+
+- `oliviadb.v2.run_retry` and `run_retry_async` (the v2 retry controller): no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8. No replacement is needed.
 ## [0.6.13] - 2026-12-25
 `oliviadb-embedded` and `oliviadb-dli` of this release carry the 0.6.13 core: see the
 [release notes](https://docs.olivia-db.com/latest/release-notes/). The client code does not change.

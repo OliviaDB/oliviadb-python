@@ -22,6 +22,8 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from unittest import mock
+
 from oliviadb import (
     ConflictError,
     ForbiddenError,
@@ -56,6 +58,15 @@ class Node:
                 length = int(self.headers.get("content-length") or 0)
                 if length:
                     self.rfile.read(length)
+                if self.path == "/v1/capabilities":
+                    # Asked once before the first write (test_txn_id.py); not one of the requests counted.
+                    data = b'{"features": [], "limits": {}}'
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 n = outer.n
                 outer.n += 1
                 r = handler(n, self)
@@ -425,6 +436,10 @@ class NativeServer:
                         s.sendall(frame(0x13, stream, status_body(200)))
                 elif mode == "busy_always":
                     s.sendall(frame(0x14, stream, status_body(503, True, "busy")))
+                elif mode == "busy_non_retryable":
+                    s.sendall(frame(0x14, stream, status_body(503, False, "busy")))
+                elif mode == "refuse503_open":
+                    s.sendall(frame(0x14, stream, status_body(503, False)))
                 elif mode == "refuse503retry_open":
                     # The same refusal, on a connection that stays up: the client must not wait for it to end.
                     s.sendall(frame(0x14, stream, status_body(503, True)))
@@ -529,6 +544,15 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(c.write("POST", "Shelf/x", {})[0], 200)
         self.assertEqual(srv.requests, 3)
 
+    def test_the_busy_pauses_are_drawn_from_their_upper_half(self):
+        # So that callers refused together do not come back together (issue 262).
+        srv = self.serve("busy_twice")
+        c = connect(srv)
+        self.addCleanup(c.close)
+        with mock.patch("random.uniform", side_effect=lambda low, high: low) as drawn:
+            self.assertEqual(c.write("POST", "Shelf/x", {})[0], 200)
+        self.assertEqual([x.args for x in drawn.call_args_list], [(0.025, 0.05), (0.05, 0.1)])
+
     def test_a_503_busy_is_sent_again_only_for_busy_retry_seconds(self):
         srv = self.serve("busy_always")
         c = connect(srv).busy_retry(0.5)
@@ -544,6 +568,18 @@ class NativeTest(unittest.TestCase):
         with self.assertRaises(UnavailableError):
             c.write("POST", "Shelf/x", {})
         self.assertEqual(srv.requests, n + 1, "no retry at 0")
+
+    def test_non_retryable_503_is_not_retried(self):
+        # Issue 296: a 503 with retryable: false (even with type busy) is raised at once.
+        for mode in ("busy_non_retryable", "refuse503_open"):
+            srv = self.serve(mode)
+            c = connect(srv)
+            self.addCleanup(c.close)
+            with self.assertRaises(UnavailableError) as e:
+                c.write("POST", "Shelf/x", {})
+            self.assertEqual(e.exception.status, 503)
+            self.assertFalse(e.exception.retryable)
+            self.assertEqual(srv.requests, 1, f"{mode} must not be retried")
 
     def test_a_request_waiting_for_a_stream_slot_ends_at_the_timeout(self):
         # Issue 296: the wait for a max_streams slot had no limit.
@@ -589,6 +625,41 @@ class NativeTest(unittest.TestCase):
         for th in threads:
             th.join(10)
         self.assertEqual(done, list(range(6)))
+
+    def test_many_threads_on_small_stream_limit_do_not_starve(self):
+        # Issue 296: many threads sharing a small max_streams limit make fair progress; no waiter
+        # stalls for a large fraction of the run.
+        srv = self.serve("ok", max_streams=4)
+        c = connect(srv)
+        self.addCleanup(c.close)
+        run_for = 1.5
+        stop = time.monotonic() + run_for
+        worker_max: list[float] = []
+        worker_counts: list[int] = []
+        lock = threading.Lock()
+
+        def worker():
+            local_max = 0.0
+            local_n = 0
+            while time.monotonic() < stop:
+                t0 = time.monotonic()
+                st, _ = c.write("POST", "Shelf/x", {})
+                self.assertEqual(st, 200)
+                dt = time.monotonic() - t0
+                if dt > local_max:
+                    local_max = dt
+                local_n += 1
+            with lock:
+                worker_max.append(local_max)
+                worker_counts.append(local_n)
+
+        with concurrent.futures.ThreadPoolExecutor(32) as pool:
+            futs = [pool.submit(worker) for _ in range(32)]
+            for f in futs:
+                f.result()
+        self.assertEqual(len(worker_counts), 32)
+        self.assertGreater(min(worker_counts), 0)
+        self.assertLess(max(worker_max), 0.5, f"max request wait {max(worker_max):.3f} s in {run_for} s run")
 
     def test_a_request_that_gets_no_answer_ends_at_the_timeout(self):
         srv = self.serve(lambda _n: "silent")
@@ -781,7 +852,13 @@ class NativeTest(unittest.TestCase):
         held = []
         threading.Thread(target=lambda: [held.append(mute.accept()[0]) for _ in range(4)], daemon=True).start()
         c = ReconnectingNativeClient.tls(
-            [f"127.0.0.1:{mute.getsockname()[1]}"], "token", "k", context=ssl.create_default_context(), timeout=0.3
+            [f"127.0.0.1:{mute.getsockname()[1]}"],
+            "token",
+            "k",
+            context=ssl.create_default_context(),
+            timeout=0.3,
+            retry_for=0,  # one attempt: what one connect may take is measured
+            retries=0,
         )
         t0 = time.monotonic()
         with self.assertRaises(UnavailableError):

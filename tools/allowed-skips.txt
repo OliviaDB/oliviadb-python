@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Skips that stay with OLIVIADB_REQUIRE_LIVE=1 (tools/check_skips.py): a pattern over the test's name, two
+# spaces, # and the reason.
+test_constraints.*pydantic*  # the system python has no pydantic; check.sh runs this file again with an adapter's venv
+test_pytest_plugin.Fixtures.*  # the system python has no pytest; check.sh runs this file again with an adapter's venv
+test_embedded.WithoutTheLibraryTest.*  # the error without a library: a run that requires the library cannot show it

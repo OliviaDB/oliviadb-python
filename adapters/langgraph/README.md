@@ -22,7 +22,7 @@ delta-channel history). The asynchronous methods run on an httpx client, no thre
 pip install oliviadb-langgraph
 ```
 
-Python 3.10 or later.
+Python 3.11 or later (LangGraph 1.3 needs it).
 
 ## Example
 

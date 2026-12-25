@@ -147,6 +147,22 @@ class InsertManyTest(unittest.TestCase):
             self.assertEqual(r.inserted, 0)
             self.assertIsInstance(r.items[0].error, OliviaDbError)
 
+    def test_a_chunk_above_the_request_size_limit_is_halved_after_a_413(self) -> None:
+        # Issue 1122: the server limits a request body to 1 MiB (413 `body-too-large`, nothing
+        # applied). 20 nodes of 90 KB are 1.8 MB: halved, all are stored.
+        class Limited(Fake):
+            def txn(self, body: Any) -> tuple[int, Any]:
+                self.txns.append(body)
+                if len(body["ops"]) * 90_000 > 1 << 20:
+                    kind = "https://olivia-db.com/problems/body-too-large"
+                    raise OliviaDbError.of(413, {"type": kind, "detail": "x"})
+                return 200, {"results": [{"op": "insert"} for _ in body["ops"]], "version": 1}
+
+        f = Limited()
+        r = Db(f).insert_many(COLL, items(20), chunk=100)
+        self.assertEqual([len(t["ops"]) for t in f.txns], [20, 10, 10])
+        self.assertEqual(r.inserted, 20)
+
     def test_in_order_the_first_failed_chunk_stops_the_rest(self) -> None:
         f = Fake(fail_chunk=1)
         r = Db(f).insert_many(COLL, items(25), chunk=10)

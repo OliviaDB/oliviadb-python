@@ -21,4 +21,4 @@ with Embedded(open("ledger.olv").read()) as store:
 The wheel holds `liboliviadb_embedded_ffi` (C ABI version 1) for Linux x86_64 and aarch64 and macOS arm64
 and x86_64, in `oliviadb/_native/`; `OLIVIADB_EMBEDDED_LIB` names another file. The Linux wheels need glibc
 2.28 or later (from 0.6.8; 2.38 before). Where no wheel fits, installing `oliviadb-embedded` fails and says so. The page that describes the
-mode, its limits and the other languages is https://docs.olivia-db.com/embedded-aggregates/.
+mode, its limits and the other languages is https://docs.olivia-db.com/latest/embedded-aggregates/.

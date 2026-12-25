@@ -44,7 +44,17 @@ def main(argv: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     d = os.path.abspath(argv[0])
-    max_frame = int(argv[argv.index("--max-frame") + 1]) if "--max-frame" in argv else None
+    max_frame: int | None = None
+    if "--max-frame" in argv:
+        idx = argv.index("--max-frame")
+        if idx + 1 >= len(argv):
+            print("usage: spawn-server.py DIR [--max-frame N]", file=sys.stderr)
+            return 2
+        try:
+            max_frame = int(argv[idx + 1])
+        except ValueError:
+            print(f"spawn-server: --max-frame requires an integer, got {argv[idx + 1]!r}", file=sys.stderr)
+            return 2
     template, binary = os.environ.get("OLIVIADB_TEST_DIR"), os.environ.get("OLIVIADB_SERVER_BIN")
     if not template or not binary or not os.path.exists(os.path.join(template, "config.json")):
         print("spawn-server: the test server was not started from a core build", file=sys.stderr)

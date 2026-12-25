@@ -62,7 +62,7 @@ class FakeServer:
             if body.get("reverse"):
                 keys.reverse()
             page, nxt = self._page([(k,) for k in keys], body)
-            return {"items": [self._item(ns, k) for (k,) in page], "next": nxt[0] if nxt else None}
+            return {"items": [self._item(ns, k) for (k,) in page], "next": nxt}
         if path == "/v1/state/search":
             pre = tuple(body["namespace_prefix"])
             entries = sorted((n, k) for (n, k) in self.docs if n[: len(pre)] == pre)
@@ -174,6 +174,72 @@ class History(unittest.TestCase):
         # routes that exist (see CHANGELOG).
         self.assertEqual(marks[5], 1 + 1 + 1, marks)
         print(f"one step: {marks[5]} requests")
+
+    def test_filtered_listing_on_long_thread_does_not_scan_all_writes_or_single_pages(self):
+        """OliviaDB/oliviadb#883: on a 1,000-step thread, `list(cfg, filter={'step': 500})` must
+        not pull every pending write of the thread via state_search (matching 0.6.0's <= 5
+        requests), and `list(cfg, filter={'step': 500}, limit=1)` must not read one checkpoint
+        per page; results must equal MemorySaver."""
+        from langgraph.checkpoint.base import empty_checkpoint
+        from langgraph.checkpoint.memory import MemorySaver
+        from oliviadb_langgraph import OliviaDBSaver
+
+        srv = FakeServer()
+        s = OliviaDBSaver(srv, root=("t",))
+        ref = MemorySaver()
+        cfg_s = {"configurable": {"thread_id": "th", "checkpoint_ns": ""}}
+        cfg_r = {"configurable": {"thread_id": "th", "checkpoint_ns": ""}}
+        versions = {f"c{i}": f"{1:032}.0" for i in range(4)}
+        for n in range(1002):
+            ck = empty_checkpoint()
+            ch = f"c{n % 4}"
+            versions = {**versions, ch: f"{n + 2:032}.0"}
+            ck["channel_versions"] = dict(versions)
+            ck["channel_values"] = {k: f"{k}-{v}" for k, v in versions.items()}
+            md = {"source": "loop", "step": n, "parents": {}}
+            nv = {ch: versions[ch]} if n else dict(versions)
+            cfg_s = s.put(cfg_s, ck, md, nv)
+            cfg_r = ref.put(cfg_r, ck, md, nv)
+            ws = [("c0", f"w{n}"), ("c1", n), ("c2", n * 2)]
+            s.put_writes(cfg_s, ws, f"task{n}")
+            ref.put_writes(cfg_r, ws, f"task{n}")
+
+        def plain(tuples):
+            return [(t.config, t.checkpoint, t.metadata, t.parent_config, t.pending_writes) for t in tuples]
+
+        # Without checkpoint_ns and without limit (the exact #883 call): 1 namespaces + 2 list
+        # pages + 1 get_many + 1 writes list = 5 requests (0.6.5 sent 8 via 4 state_search pages).
+        srv.calls.clear()
+        got = list(s.list({"configurable": {"thread_id": "th"}}, filter={"step": 500}))
+        want = list(ref.list({"configurable": {"thread_id": "th"}}, filter={"step": 500}))
+        self.assertEqual(plain(got), plain(want))
+        self.assertEqual(srv.count("/v1/state/search"), 0, srv.calls)
+        self.assertLessEqual(len(srv.calls), 5, srv.calls)
+
+        # With checkpoint_ns and without limit: 2 list pages + 1 get_many + 1 writes list = 4.
+        srv.calls.clear()
+        got_ns = list(s.list({"configurable": {"thread_id": "th", "checkpoint_ns": ""}}, filter={"step": 500}))
+        want_ns = list(ref.list({"configurable": {"thread_id": "th", "checkpoint_ns": ""}}, filter={"step": 500}))
+        self.assertEqual(plain(got_ns), plain(want_ns))
+        self.assertLessEqual(len(srv.calls), 4, srv.calls)
+
+        # With filter AND limit=1: must use full checkpoint pages, not limit=1 pages (was 504).
+        srv.calls.clear()
+        got_lim = list(
+            s.list({"configurable": {"thread_id": "th", "checkpoint_ns": ""}}, filter={"step": 500}, limit=1)
+        )
+        want_lim = list(
+            ref.list({"configurable": {"thread_id": "th", "checkpoint_ns": ""}}, filter={"step": 500}, limit=1)
+        )
+        self.assertEqual(plain(got_lim), plain(want_lim))
+        self.assertLessEqual(len(srv.calls), 4, srv.calls)
+
+        # A filter that matches the whole thread still uses the batched search for writes.
+        srv.calls.clear()
+        got_all = list(s.list({"configurable": {"thread_id": "th", "checkpoint_ns": ""}}, filter={"source": "loop"}))
+        self.assertEqual(len(got_all), 1002)
+        self.assertEqual(srv.count("/v1/state/search"), 4, srv.calls)
+        self.assertEqual(srv.count("/v1/state/list"), 2, srv.calls)
 
 
 @unittest.skipUnless(

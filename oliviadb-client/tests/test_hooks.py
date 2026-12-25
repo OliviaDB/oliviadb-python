@@ -91,6 +91,7 @@ class HooksTest(unittest.TestCase):
         seen: list[ReconnectEvent] = []
         c = ReconnectingNativeClient(connector).add_reconnect_listener(seen.append)
         self.addCleanup(c.close)
+        c.retry_for, c.retries = 0, 0  # one attempt per call: the hook hears each connect
         c.write("POST", "Shelf/x", {})
         srv.drop_connections()
         time.sleep(0.3)

@@ -25,14 +25,19 @@ def main() -> int:
         print("check_install_docs: no projects found in release.yml")
         return 1
     bad = []
-    for md in sorted(ROOT.rglob("README.md")):
+    for md in sorted(ROOT.rglob("*.md")):
         if any(part.startswith(".") for part in md.relative_to(ROOT).parts):
             continue
         for n, line in enumerate(md.read_text().splitlines(), 1):
-            for m in re.finditer(r"pip install ((?:\S+\s+)*?)(oliviadb[\w.-]*)", line):
-                name = re.split(r"[=<>\[ ]", m.group(2))[0]
-                if name in ours and name not in yes:
-                    bad.append(f"{md.relative_to(ROOT)}:{n}: `pip install {name}`, but {name} is not published on PyPI")
+            for m in re.finditer(r"pip install\s+(.+)", line):
+                for tok in re.findall(
+                    r"""['"]?([A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[^\]]+\])?(?:[=<>!~]=?[^\s'"`]+)?)['"]?""", m.group(1)
+                ):
+                    name = re.split(r"[=<>!~\[ ]", tok)[0]
+                    if name in ours and name not in yes:
+                        bad.append(
+                            f"{md.relative_to(ROOT)}:{n}: `pip install {name}`, but {name} is not published on PyPI"
+                        )
     for b in bad:
         print(b)
     return 1 if bad else 0

@@ -21,41 +21,49 @@ It is tagged after the core release has published its GitHub Release (its native
 A new PyPI project needs a "pending publisher" (trusted publishing) registered by the owner
 before the first tag that publishes it: on pypi.org, Your projects, Publishing, add a pending
 publisher with owner `OliviaDB`, repository `oliviadb-python`, workflow `release.yml` and the
-project's environment (the table below); create that environment on the repository. Without
-it the project's job of the `pypi` matrix fails at the upload (the GitHub Release is still
-made) and the package is not on PyPI. `tools/check_publish_list.py` fails when a package
-directory is in neither the build list nor the matrix. `langchain-oliviadb` (environment
-`pypi-langchain`) has `publish: true`: it was not built or published for 0.6.0, so its first upload is the next release, and its pending publisher must exist before that tag.
+project's environment (the table below). The first job of `release.yml` (`publishers`,
+`tools/pypi_publisher_check.sh`) asks PyPI for every project with `publish: true` before
+anything is built: a missing publisher stops the release there. `tools/check_publish_list.py`
+fails when a package directory is in neither the build list nor the matrix.
+
+The same job checks one publisher ahead of a release: run the workflow by hand with the
+project and `check_only`. A pending publisher creates its project at that first use (empty
+until the release), which also frees one of the three pending slots.
 
 PyPI ties a trusted publisher to the repository, the workflow and the environment, refuses a
 second pending publisher with the same three, and holds at most three pending publishers at
 once. So each project is published from its own environment, listed in the `pypi` job of
 `.github/workflows/release.yml`:
 
-| Project | Environment | 0.1.0 | 0.1.1 | 0.1.2 | 0.1.3 |
-|---|---|---|---|---|---|
-| `oliviadb` (the client) | `pypi` | published | published | published | published |
-| `oliviadb-agent-framework` | `pypi-agent-framework` | published | published | published | published |
-| `oliviadb-dli` (the DL/I binding) | `pypi-dli` | published | published | published | published |
-| `oliviadb-embedded` (the library of `oliviadb.embedded`) | `pypi-embedded` | - | - | - | its trusted publisher (environment `pypi-embedded`) must be registered on PyPI before the first tag that has it |
-| `oliviadb-crewai` | `pypi-crewai` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |
-| `oliviadb-google-adk` | `pypi-google-adk` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only (its README says how to install the wheel) | GitHub Release only |
-| `oliviadb-langgraph` | `pypi-langgraph` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |
-| `oliviadb-llamaindex` | `pypi-llamaindex` | GitHub Release only | published (pending publisher registered; the first upload creates the project) | published | published |
-| `oliviadb-openai-agents` | `pypi-openai-agents` | GitHub Release only | GitHub Release only (PyPI's limit of three pending publishers; registered after 0.1.1) | GitHub Release only (its README says how to install the wheel) | GitHub Release only |
+| Project | Environment | Status |
+|---|---|---|
+| `oliviadb` (the client) | `pypi` | published on PyPI |
+| `oliviadb-embedded` (the library of `oliviadb.embedded`) | `pypi-embedded` | published on PyPI (since 0.6.1) |
+| `oliviadb-dli` (the DL/I binding) | `pypi-dli` | published on PyPI |
+| `langchain-oliviadb` | `pypi-langchain` | published on PyPI (since 0.6.0) |
+| `oliviadb-langgraph` | `pypi-langgraph` | published on PyPI |
+| `oliviadb-llamaindex` | `pypi-llamaindex` | published on PyPI |
+| `oliviadb-crewai` | `pypi-crewai` | published on PyPI |
+| `oliviadb-agent-framework` | `pypi-agent-framework` | published on PyPI |
+| `oliviadb-google-adk` | `pypi-google-adk` | published on PyPI |
+| `oliviadb-openai-agents` | `pypi-openai-agents` | published on PyPI |
+| `oliviadb-pydantic-ai` | `pypi-pydantic-ai` | GitHub Release only; on PyPI from 0.7.0 |
+| `oliviadb-haystack` | `pypi-haystack` | GitHub Release only; on PyPI from 0.7.0 |
+| `oliviadb-strands` | `pypi-strands` | GitHub Release only; on PyPI from 0.7.0 |
+| `oliviadb-claude-agent-sdk` | `pypi-claude-agent-sdk` | GitHub Release only; on PyPI from 0.7.0 |
+| `oliviadb-agno` | `pypi-agno` | GitHub Release only; on PyPI from 0.7.0 |
+| `oliviadb-ag2` | `pypi-ag2` | GitHub Release only; on PyPI from 0.7.0 |
+| `oliviadb-mem0` | `pypi-mem0` | GitHub Release only; on PyPI from 0.7.0 |
+| `oliviadb-memori` | `pypi-memori` | GitHub Release only; on PyPI from 0.7.0 |
 
-The first three have pending publishers (owner `OliviaDB`, repository `oliviadb-python`,
-workflow `release.yml`, their environment): the first upload creates each project, so no
-manual bootstrap is needed. Before the tag v0.1.0: create the environments `pypi`,
-`pypi-agent-framework` and `pypi-dli` on the repository and set
-`OLIVIADB_PYPI_PUBLISH=true`.
+Since 0.7.0 every project is `publish: true`. The pending publishers of the eight new ones
+(`pydantic-ai` to `memori`) are registered three at a time, each followed by a `check_only`
+run. To publish one project of a release that is already out, run
+`.github/workflows/release.yml` by hand (`workflow_dispatch`) on the release's tag (such as
+`v0.7.0`) with `project` (the PyPI project name); `check_only: true` only asks PyPI whether the
+trusted publisher accepts the workflow. A run on a branch is refused.
 
-For each of the other five (the table's "GitHub Release only"), once the first projects exist (and so free pending
-publisher slots): register its pending publisher with its environment, create the
-environment on the repository, and set its `publish` to true in the job's list; the next
-release publishes it.
-
-All eight are now `publish: true`: the pending publishers of `oliviadb-google-adk` and
-`oliviadb-openai-agents` were registered after 0.1.3 (environments `pypi-google-adk` and
-`pypi-openai-agents`), so the next release's first upload creates both projects and their
-READMEs say `pip install`.
+Before the release branch is pushed, run `python3 tools/check_carried_entries.py` (after `git fetch origin`):
+it lists the entries of the section being released that are also under `Unreleased` of the newest
+`next-*` branch. For each, either find its change in the release or remove the entry; confirmed
+ones go into `tools/carried-entries-confirmed.txt`. `check.sh` runs it on a `release-*` branch.

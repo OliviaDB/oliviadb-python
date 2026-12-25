@@ -4,7 +4,7 @@ command only (no dependency is added to the client).
 
     from oliviadb.testing import OliviaDbContainer
 
-    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.13", schema="ledger.olv") as db:
+    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", schema="ledger.olv") as db:
         db.add_key("teller")
         db.add_key("support", attrs={"branch": "B1"})
         http = db.http("teller")             # OliviaDbClient
@@ -18,7 +18,8 @@ key: call ``add_key`` before ``db.start()`` or use ``keys=``). The server runs t
 returns), the network API and the native protocol on ports that stay the same across a restart.
 
 Host ports and the Docker name: ``ports=(http, native)`` publishes the two ports on those host ports,
-``port_range=(from, to)`` picks both at random from ``[from, to)`` (instead of 20000-29999), and
+``port_range=(from, to)`` picks both at random from ``from`` to ``to`` (both bounds included,
+instead of 20000-29999), and
 ``name="ledger-it-1"`` is ``docker create --name``, for a CI that assigns ports or names.
 
 No Docker: ``OliviaDbServer`` runs the ``oliviadb-server`` binary as a process in its ephemeral mode (below).
@@ -215,8 +216,9 @@ class OliviaDbContainer:
         of a schema's evolution.
 
         ``ports=(http, native)``: the host ports (on 127.0.0.1) of the HTTP and the native port;
-        ``port_range=(low, high)``: pick both at random from ``[low, high)``; both default to free
-        ports of 20000-29999. ``name``: the Docker container's name (``docker create --name``).
+        ``port_range=(low, high)``: pick both at random from ``low`` to ``high`` (both bounds
+        included, matching ``OliviaDbServer``); both default to free ports of 20000-29999.
+        ``name``: the Docker container's name (``docker create --name``).
         A port or name that is taken fails ``start`` as Docker says."""
         self.image = image
         self.ephemeral = ephemeral
@@ -224,7 +226,7 @@ class OliviaDbContainer:
         self.startup_timeout = startup_timeout
         self._schema = Path(schema) if schema is not None else None
         self._keys: list[dict[str, Any]] = []
-        given = list(ports or ()) + ([port_range[0], port_range[1] - 1] if port_range else [])
+        given = list(ports or ()) + (list(port_range) if port_range else [])
         for p in given:
             if not 1 <= p <= 65535:
                 raise ValueError(f"not a port: {p}")
@@ -232,17 +234,17 @@ class OliviaDbContainer:
             raise ValueError("give ports or port_range, not both")
         if ports is not None and ports[0] == ports[1]:
             raise ValueError(f"the HTTP and the native port must differ: {ports[0]}")
-        if port_range is not None and port_range[1] - port_range[0] < 2:
-            raise ValueError(f"a range of two ports at least is needed: {port_range}")
+        if port_range is not None and port_range[1] - port_range[0] < 1:
+            raise ValueError(f"port_range {port_range} (both bounds included): a range of two ports at least is needed")
         if name is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
             raise ValueError(f"a container name is letters, digits, _ . - and starts with a letter or digit: {name!r}")
         self.name = name
         if ports is not None:
             self._http_port, self._native_port = ports
         else:
-            low, high = port_range or (20000, 30000)
-            self._http_port = _free_port(low, high)
-            self._native_port = _free_port(low, high, other=self._http_port)
+            low, high = port_range or (20000, 29999)
+            self._http_port = _free_port(low, high + 1)
+            self._native_port = _free_port(low, high + 1, other=self._http_port)
         self._id: str | None = None
         self._dir: str | None = None
         self._jwt_attr_claims: list[str] = []

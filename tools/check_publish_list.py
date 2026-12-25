@@ -8,9 +8,8 @@ matrix. A package that is not shipped says so with a `# not-published` comment l
 pyproject.toml (the test-only project of the Mem0-compatible API tests, for example).
 (langchain-oliviadb was in neither list for 0.6.0.)
 
-It also fails when a published package has no Python classifiers or no py.typed (OliviaDB/oliviadb#946),
-and when release.yml reads github.ref_name without inputs.tag: in a manual run that is the branch, not
-the tag (OliviaDB/oliviadb#945).
+It also fails when a published package has no Python classifiers or no py.typed (OliviaDB/oliviadb#946).
+(A run by hand is of the tag too: release.yml refuses another ref, tools/test_release_guard.py.)
 """
 
 import re
@@ -25,7 +24,13 @@ joined = re.sub(r"\\\n\s*", " ", workflow)
 loops = " ".join(re.findall(r"for d in (.*?); do", joined))
 built = set(re.findall(r"(?:oliviadb-client|adapters/[a-z0-9-]+)", loops))
 built |= set(re.findall(r"^\s*have=\$\(sed .*? (\S+)/pyproject\.toml\)", workflow, re.M))
-published = set(re.findall(r"project:\s*([A-Za-z0-9_.-]+)", workflow))
+if not re.search(r"tools/dli_wheels\.py\s+\"\$v\"\s+dist", workflow):
+    built.discard("oliviadb-dli")
+if not re.search(r"tools/embedded_wheels\.py\s+\"\$v\"\s+dist", workflow):
+    built.discard("oliviadb-embedded")
+published = {
+    p for p, flag in re.findall(r"project:\s*([A-Za-z0-9_.-]+).*?publish:\s*(true|false)", workflow) if flag == "true"
+}
 bad = []
 for pyproject in sorted(root.rglob("pyproject.toml")):
     rel = pyproject.parent.relative_to(root).as_posix()
@@ -44,9 +49,6 @@ for pyproject in sorted(root.rglob("pyproject.toml")):
         bad.append(f"{rel} ({name}) is not built by release.yml")
     if name not in published:
         bad.append(f"{rel} ({name}) is not in the pypi job's matrix")
-for number, line in enumerate(workflow.splitlines(), 1):
-    if re.search(r"(?<!inputs\.tag \|\| )github\.ref_name", line):
-        bad.append(f"release.yml line {number} reads github.ref_name without inputs.tag")
 if bad:
     sys.exit("check_publish_list:\n  " + "\n  ".join(bad))
 print("every package is built and published by release.yml")

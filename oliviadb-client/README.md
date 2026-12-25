@@ -45,7 +45,8 @@ A wildcard below the root is a pattern of the generated code
 
 `count`, `sum`, `min` and `max` take `where`, `to` and `prefix` like `list`, on `Db` and `AsyncDb`
 (which has the same overloads, so `page: Page[Account] = await adb.list(Account.all())` type-checks).
-`run_txn` runs its function again on a stale precondition, `retries` times (`retries=0`: once), and
+`run_txn` runs its function again on a stale precondition, `retries` times (`retries=0`: once), after
+a random pause (1 to 20 ms before the second run, the upper end doubling up to 200 ms), and
 raises the 412 at once when the function builds the same operations as the run that was refused
 (a version the caller supplied cannot become fresh). `DecodeError` and `SchemaMismatchError` are
 `OliviaDbError`s with status 0.
@@ -80,6 +81,11 @@ with db.txn(idempotency_key="pay-42") as t:
 assert t.written is not None and t.written.replayed is False
 ```
 
+`db.txn_result("pay-42")` asks for the stored result without writing (None: nothing committed under the key);
+ask it before building a transaction from data you read. `t.read(path)` is `t.get` whose node the commit
+checks: it fails with a 412, and `run_txn` runs the function again, when the node changed after the read.
+A child added under it is not such a change: `t.unchanged_since_aggregate(path, version)` covers the subtree.
+
 ## Newest first, ranges and totals per group
 
 `db.list(c, order="desc", limit=20)` lists in reverse key order (also `list_all`, `list_pages`; `after` and
@@ -95,20 +101,26 @@ for g in db.group_by(Posting.of(account), Posting.Fields.kind, sum=Posting.Field
     print(g.key["kind"], g.count, g.sum)
 ```
 
-## Change streams: where the stream starts
+## Change streams
 
-`Db.watch_started(*paths)` (and `AsyncDb.watch_started`) opens the stream now, on either transport, and returns
-once the server has fixed its start, so a write made after it returns is on the stream. `start_position` is that
-position (`None` against a server older than 0.6) and `start_confirmed` says whether the server acknowledged it.
-Below it, `NativeClient.changes`, `AsyncNativeClient.changes` (`async with`, or `await changes.started()`) and
-`OliviaDbClient.change_stream` do the same; the HTTP one waits `wait` seconds (3 by default) for a server that
-sends no `started` event and then goes on unconfirmed.
+`Db.watch_stream(*paths)` (also `watch_started`, `v2.Db.changes`, and `AsyncDb`) opens one stream, the same over
+HTTP and the native protocol. It returns once the server has fixed its start, so a write made after it is on the
+stream. The loop's pace is the flow control: at most `buffer` changes (default 256) are held, a slow loop slows
+the stream and nothing is dropped. `position` is where to open it again with `from_`. The stream resumes by itself
+after the server's `stream-paused`, a lost connection and a busy or stopping server; `PositionExpired` says the
+changes after the position are gone (read the data again, then open from `now`).
 
 ```python
-with db.watch_started(Customer.any().accounts()) as stream:
-    since = stream.start_position  # None before 0.6
-    # a write made now is on the stream
+with db.watch_stream(Customer.any().accounts(), from_=stored or "now") as stream:
+    for change in stream:
+        publish(change)
+        store(stream.position)
 ```
+
+Over HTTP it is a paged pull of `GET /v1/changes` (`poll`, 0.5 s, is the wait after an empty batch); the server
+holds nothing for it. `NativeClient.changes(paths, from, buffer)` and the asyncio client's are the raw streams:
+credit-controlled, not resumed. A server older than 0.6 does no credit; a raw or typed native stream then keeps
+at most 65,536 frames and fails with `change-buffer-full`.
 
 ## Busy servers
 
@@ -118,7 +130,7 @@ was not run and a write is safe to send again), for at most 10 s, pausing 50 ms 
 
 ## Links
 
-* Moving to 0.6 (what to change, the typed API): <https://docs.olivia-db.com/upgrade-0.6/#client-libraries>, <https://docs.olivia-db.com/migration-0.6/>
+* Moving to 0.6 (what to change, the typed API): <https://docs.olivia-db.com/latest/upgrade-0.6/#client-libraries>, <https://docs.olivia-db.com/latest/migration-0.6/>
 * Documentation: <https://docs.olivia-db.com/>
 * Repository: <https://github.com/OliviaDB/oliviadb-python> (`oliviadb-client`)
 

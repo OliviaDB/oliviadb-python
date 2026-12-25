@@ -32,6 +32,35 @@ prog = system.schedule("PARTPSB", Runtime.ASCII_BE)
 `Library.open` binds to a server too when `OLIVIADB_DLI_SERVER` is set (`unix:/path` for a socket
 on the server's host). See <https://docs.olivia-db.com/> ("DL/I programs").
 
+## Who holds the lock
+
+A call that needs a lock another program holds raises `LockWaitError`. A host with locks of its
+own (rows, files, named resources) needs to know who holds it, to see a deadlock that goes
+through both kinds of lock (C ABI 23):
+
+```python
+a = system.schedule("CUSTPSB", Runtime.ASCII_BE, owner="A")
+b = system.schedule("CUSTPSB", Runtime.ASCII_BE, owner="B")
+# ... a changes customer 0001 ...
+try:
+    b.call(1, "GHU", io, [b"CUSTOMER(CUSTNO   =0001)"])
+except LockWaitError as e:
+    e.holders  # ["A"]: the owners, or the Program objects when none was given
+b.waiting_for()  # the same question at any later time: the holder can change
+```
+
+The answer is taken from the lock table at the moment of asking. It names the programs that hold
+a lock the call needs and the programs queued before it (as PostgreSQL's `pg_blocking_pids`
+does); both really keep the call waiting. An empty list: nothing blocks it any more, make the
+call again. A program that makes another call instead of repeating the refused one gives up its
+place in the queue; one that neither calls again nor ends keeps it and is named. Cycles among
+DL/I programs alone need none of this: the call that would close one ends with `U0777`.
+
+In client mode a call waits in the server and never raises `LockWaitError`, so the host cannot
+see such a cycle there; the server's lock wait limit (`dli.programs.lock_timeout_s`) is the way
+out, and `waiting_for()` raises `LibraryError`. With a library older than C ABI 23 it raises too,
+and so does `holders`.
+
 ## HDAM databases
 
 IMS places the roots of an HDAM or PHDAM database with the randomizing module its DBD names in
@@ -114,6 +143,11 @@ x86_64) also contain OliviaDB's DL/I library `liboliviadb_dli`, built from the O
 which is Apache-2.0 too (`NOTICE-native.md`). The source distribution contains no library.
 
 ## The library
+
+The wheels carry the library for Linux x86_64 and aarch64 (glibc 2.28 or later) and macOS arm64 and
+x86_64. Elsewhere `pip install` stops and says so: build the library (`cargo build --release -p
+oliviadb-dli-lib` in the server repository), install with `OLIVIADB_DLI_WITHOUT_LIBRARY=1` set and point
+`OLIVIADB_DLI_LIB` at the file.
 
 Loaded from the file `OLIVIADB_DLI_LIB` names, else the wheel's copy, else the system's library
 search path. It needs C ABI version 13 or later (OliviaDB 0.1.0); client mode needs 14 (OliviaDB 0.1.1); `replace_records`, `check_records` and `export_records` need 20; `call_group`, `call_group_sync` and `call_reads` need 17, 18 and 19.

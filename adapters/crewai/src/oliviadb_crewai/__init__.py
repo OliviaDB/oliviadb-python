@@ -35,7 +35,14 @@ def _crewai_score(cosine: float) -> float:
 
 
 def _parts(scope: str | None) -> list[str]:
-    return [p for p in (scope or "/").split("/") if p]
+    # One leading "/" (CrewAI's way) and "/" alone are the root. An empty level is an error, never
+    # dropped: "users/" with an empty user id would otherwise search every user's records.
+    if scope in (None, "", "/"):
+        return []
+    parts = scope.removeprefix("/").split("/")
+    if not all(p.strip() for p in parts):
+        raise ValueError(f"OliviaDBStorage: the scope {scope!r} has an empty level")
+    return parts
 
 
 class OliviaDBStorage:
@@ -139,10 +146,11 @@ class OliviaDBStorage:
         limit: int = 10,
         min_score: float = 0.0,
     ) -> list[tuple[MemoryRecord, float]]:
+        prefix = self._prefix(scope_prefix)  # refuses a malformed scope before any request
         self._check_dimension({len(query_embedding)} if query_embedding else set(), write=False)
         want = limit * 3 if (categories or metadata_filter) else limit
         # Any limit: pages of at most 1000 followed by the server's cursors, read as far as needed.
-        pages = self.c.iter_state_search(self._prefix(scope_prefix), vector=list(query_embedding), page=min(want, 1000))
+        pages = self.c.iter_state_search(prefix, vector=list(query_embedding), page=min(want, 1000))
         hits = itertools.islice(pages, want)
         out = []
         for h in hits:

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-crewai"
-version = "0.6.13"
+version = "0.7.0"
 description = "CrewAI memory storage backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,11 +22,11 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against crewai 1.15.47.
-dependencies = ["oliviadb>=0.6.13", "crewai>=1.15,<2"]
+dependencies = ["oliviadb>=0.7.0", "crewai>=1.15,<2"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"
-Documentation = "https://docs.olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/latest/framework-adapters/"
 Source = "https://github.com/OliviaDB/oliviadb-python"
 Changelog = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
 Issues = "https://github.com/OliviaDB/oliviadb/issues"

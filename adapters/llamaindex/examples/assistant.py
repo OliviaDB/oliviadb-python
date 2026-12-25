@@ -25,6 +25,7 @@ def memory(client: OliviaDbClient, session: str, root=("llamaindex", "example"),
         chat_history_token_ratio=0.5,
         token_flush_size=20,
         memory_blocks=[OliviaDBMemoryBlock(client=client, thread=thread)],
+        insert_method="user",  # recalled text stays out of the system message
     )
 
 

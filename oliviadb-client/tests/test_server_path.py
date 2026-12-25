@@ -7,12 +7,14 @@ A copy that changes other fields keeps the path and is accepted."""
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import os
+import pickle
 import sys
 import unittest
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -24,6 +26,14 @@ class Account:
     number: str
     label: str
     path: str | None = None
+    # As ``oliviadb codegen`` writes a model.
+    _origin: InitVar[str | None] = None
+
+    def __post_init__(self, _origin: str | None) -> None:
+        object.__setattr__(self, "_origin", _origin)
+
+    def node(self) -> None:
+        require_server_path(self.path, "Account", self._origin, "Customer.key(..).account(..)")
 
 
 ACCOUNT: ModelType[Account] = ModelType(
@@ -63,9 +73,30 @@ class ServerPathTest(unittest.TestCase):
     def test_a_path_that_was_put_in_afterwards_is_refused_at_every_level(self) -> None:
         m = decode(ACCOUNT, NODE)
         for forged in ("Customer/B/Account/A1", "Customer/A/Account/A1~01", "Customer/A/Account/A1", ""):
-            copy = dataclasses.replace(m, path=forged)
+            changed = dataclasses.replace(m, path=forged)
             with self.assertRaises(RequestRefusedError, msg=forged):
-                require_server_path(copy.path, "Account")
+                require_server_path(changed.path, "Account")
+
+    def test_the_path_of_another_node_that_was_read_is_refused(self) -> None:
+        mine = decode(ACCOUNT, NODE)
+        other = decode(ACCOUNT, {**NODE, "path": "Customer/V/Account/A1"})
+        for wrong in (
+            dataclasses.replace(mine, path=other.path),
+            Account(number="A1", label="x", path=other.path),
+        ):
+            with self.assertRaisesRegex(RequestRefusedError, r"Customer\.key\(\.\.\)\.account\(\.\.\)"):
+                wrong.node()
+        mine.node()
+        dataclasses.replace(mine, label="y").node()
+        dataclasses.replace(dataclasses.replace(mine, label="y"), label="z").node()
+        copy.deepcopy(mine).node()
+        pickle.loads(pickle.dumps(mine)).node()
+
+    def test_the_origin_stays_out_of_repr_eq_and_asdict(self) -> None:
+        m = decode(ACCOUNT, NODE)
+        self.assertNotIn("_origin", repr(m))
+        self.assertNotIn("_origin", dataclasses.asdict(m))
+        self.assertEqual(m, Account(number="A1", label="x", path="Customer/A/Account/A1"))
 
     def test_a_built_model_and_a_model_read_back_from_json_have_no_server_path(self) -> None:
         m = decode(ACCOUNT, NODE)

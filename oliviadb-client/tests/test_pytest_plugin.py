@@ -31,6 +31,9 @@ def run_pytest(source: str, **env: str) -> subprocess.CompletedProcess[str]:
         e = {k: v for k, v in os.environ.items() if k not in ("OLIVIADB_IMAGE", "OLIVIADB_SERVER_BIN")}
         e.update(env)
         e["PYTHONPATH"] = str(ROOT / "src")
+        # Load the plugin by the explicit -p only: with the package installed, its pytest11 entry point would
+        # register it a second time ("Plugin already registered under a different name").
+        e["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         return subprocess.run(
             [sys.executable, "-m", "pytest", "-p", "oliviadb.pytest_plugin", "-p", "no:cacheprovider", "-rs", "-q", d],
             capture_output=True,

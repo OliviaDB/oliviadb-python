@@ -13,9 +13,16 @@ import subprocess
 import sys
 
 ADAPTERS = pathlib.Path(__file__).resolve().parent.parent / "adapters"
+if sys.argv[1:2] in (["-h"], ["--help"]):
+    print(__doc__, file=sys.stderr)
+    sys.exit(0)
 names = sys.argv[1:] or sorted(p.parent.name for p in ADAPTERS.glob("*/requirements-test.in"))
 for name in names:
     d = ADAPTERS / name
+    if not (d / "requirements-test.in").is_file():
+        available = ", ".join(sorted(p.parent.name for p in ADAPTERS.glob("*/requirements-test.in")))
+        print(f"refresh_pins: unknown adapter {name!r} (available: {available})", file=sys.stderr)
+        sys.exit(2)
     print(f"== {name}", flush=True)
     subprocess.run(
         [

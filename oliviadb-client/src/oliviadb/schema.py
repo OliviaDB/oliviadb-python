@@ -8,21 +8,22 @@
     @dataclass
     class Customer:
         id: str = olv.key("string(12)")
-        name: str = olv.field(1, "string(80)", pii="name")
+        name: str = olv.field("string(80)", pii="name")
 
     @olv.child(Customer, unique=True)
     @dataclass
     class Account:
         number: str = olv.key("string(20)")
-        balance: Decimal = olv.field(1, "decimal(18,2)")
+        balance: Decimal = olv.field("decimal(18,2)")
 
     bank = olv.Schema("bank", 1, Customer, Account)
     print(bank.olv())
 
 The ``.olv`` text is the source of truth (docs/schema-language.md): this module only writes it,
 in the layout of ``oliviadb schema fmt``. Nothing is inferred that the schema language needs
-spelled out: a text type with a size (``string(80)``), a decimal's precision and scale and
-every field number are written by the class's author. ``bool``, ``int`` (``int64``),
+spelled out: a text type with a size (``string(80)``) and a decimal's precision and scale are
+written by the class's author. Field numbers are kept in the schema's lock file.
+``bool``, ``int`` (``int64``),
 ``float`` (``float64``), ``date``, ``datetime`` (``timestamp``) and unsized ``str`` (``text``)
 need no type, and an ``enum.Enum`` becomes ``enum { NAME = "value" }``.
 
@@ -39,6 +40,7 @@ import datetime
 import enum
 import importlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -80,6 +82,10 @@ class SchemaError(Exception):
     """A class does not describe a valid schema (the message names the class and field)."""
 
 
+class _CliError(SchemaError):
+    """Running the `oliviadb` CLI failed (missing binary or OS error)."""
+
+
 class DeployRefused(SchemaError):
     """``oliviadb schema plan`` refused the change, or the dev deploy was not switched on."""
 
@@ -106,20 +112,36 @@ def key(type: str | None = None, *, desc: bool = False) -> Any:
 
 
 def field(
-    number: int,
+    number: int | str | None = None,
     type: str | None = None,
     *,
     pii: bool | str = False,
     label: str | None = None,
     description: str | None = None,
     optional: bool = False,
+    renamed_from: str | Sequence[str] = (),
 ) -> Any:
-    """A field with its number (its identity, never reused for another type).
+    """A field. Its number may be left out (``field()``, ``field("string(80)")``): ``oliviadb`` keeps
+    the numbers in the schema's lock file, and a renamed field then says ``renamed_from``. A number
+    that is written is the field's identity, never reused for another type.
 
     ``optional=True`` declares the field ``optional`` (it may have no value). So does a type hint
     of ``Optional[X]`` or ``X | None``.
     """
-    md = {"number": number, "type": type, "pii": pii, "label": label, "description": description, "optional": optional}
+    if isinstance(number, str):
+        if type is not None:
+            raise SchemaError(f"field({number!r}, {type!r}): the type is given twice")
+        number, type = None, number
+    former = (renamed_from,) if isinstance(renamed_from, str) else tuple(renamed_from)
+    md = {
+        "number": number,
+        "type": type,
+        "pii": pii,
+        "label": label,
+        "description": description,
+        "optional": optional,
+        "renamed_from": former,
+    }
     return dataclasses.field(metadata={_META: md})
 
 
@@ -149,9 +171,14 @@ def aggregate(
     duplicate: bool = False,
     subject: str | None = None,
     history: str | None = None,
+    removed: Sequence[str] = (),
 ) -> Any:
-    """Marks a dataclass as an aggregate's root type."""
-    opts = tuple(x for x in (f"subject {subject}" if subject else None, f"history {history}" if history else None) if x)
+    """Marks a dataclass as an aggregate's root type. ``removed`` names fields that are gone on
+    purpose (needed when the same change adds a field)."""
+    opts = tuple(
+        x for x in (f"history {history}" if history else None, f"subject {_name(subject)}" if subject else None) if x
+    )
+    opts += tuple(f"removed {_name(x)}" for x in removed)
 
     def wrap(cls: type) -> type:
         return _mark(cls, _Node(name or cls.__name__, None, ordered, False, duplicate, root, opts))
@@ -166,11 +193,13 @@ def child(
     unique: bool = False,
     duplicate: bool = False,
     ordered: bool = False,
+    removed: Sequence[str] = (),
 ) -> Any:
     """Marks a dataclass as a child type of ``parent``; ``duplicate`` allows twins."""
+    opts = tuple(f"removed {_name(x)}" for x in removed)
 
     def wrap(cls: type) -> type:
-        return _mark(cls, _Node(name or cls.__name__, parent, ordered, unique, duplicate))
+        return _mark(cls, _Node(name or cls.__name__, parent, ordered, unique, duplicate, options=opts))
 
     return wrap
 
@@ -229,18 +258,24 @@ def _type_of(cls: type, f: dataclasses.Field[Any], hints: dict[str, Any], explic
     raise SchemaError(f"{cls.__name__}.{f.name}: give its type (string(n), decimal(p,s), bytes(n), ...)")
 
 
+_PLAIN_IDENT = re.compile(r"[A-Za-z_#@$][A-Za-z0-9_#@$]*(-[A-Za-z0-9_#@$]+)*")
+
+
 def _name(s: str) -> str:
-    return s if s.replace("_", "").isalnum() else f"`{s}`"
+    return s if _PLAIN_IDENT.fullmatch(s) else f"`{s}`"
 
 
 def _q(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + escaped.replace("\n", "\\n").replace("\t", "\\t") + '"'
 
 
 def _emit(cls: type, ind: str, out: list[str]) -> None:
     n = _node(cls)
     hints = typing.get_type_hints(cls)
     keys, fields = [], []
+    key_names: set[str] = set()
+    numbers: dict[int, str] = {}
     optional_hint: dict[str, bool] = {}
     for f in dataclasses.fields(cls):
         md = f.metadata.get(_META)
@@ -251,9 +286,19 @@ def _emit(cls: type, ind: str, out: list[str]) -> None:
         if md.get("key"):
             if md.get("optional") or optional_hint[f.name]:
                 raise SchemaError(f"{cls.__name__}.{f.name}: a key part cannot be optional")
+            if f.name in key_names:
+                raise SchemaError(f"{cls.__name__}: duplicate key part {f.name}")
+            key_names.add(f.name)
             keys.append(f"{_name(f.name)}: {t}" + (" desc" if md["desc"] else ""))
         else:
-            fields.append((md["number"], f.name, t, md))
+            num = md["number"]
+            if num is not None:
+                if not isinstance(num, int) or isinstance(num, bool) or num < 1:
+                    raise SchemaError(f"{cls.__name__}.{f.name}: field numbers must be positive integers")
+                if num in numbers:
+                    raise SchemaError(f"{cls.__name__}: field number {num} used twice")
+                numbers[num] = f.name
+            fields.append((num, f.name, t, md))
     suffix = " unique" if n.unique else " duplicate"
     if n.parent is None:
         head = f"aggregate {_name(n.name)}" + (f" root {_name(n.root)}" if n.root else "") + " {"
@@ -270,9 +315,13 @@ def _emit(cls: type, ind: str, out: list[str]) -> None:
         else:
             head = f"{ind}child {_name(n.name)}{' ordered' if n.ordered else ''} {{"
         out.append(head)
+        for o in n.options:
+            out.append(f"{ind}  {o}")
     for num, name, t, md in fields:
         pii = md["pii"]
-        line = f"{ind}  {num} {_name(name)}: {t}"
+        line = f"{ind}  " + (f"{num} " if num is not None else "") + f"{_name(name)}: {t}"
+        for old in md["renamed_from"]:
+            line += f" renamed from {_name(old)}"
         if md.get("optional") or optional_hint[name]:
             line += " optional"
         if pii:
@@ -305,15 +354,22 @@ class Schema:
         for r in roots:
             out.append("")
             self._tree(r, "", out)
-        for i in self.indexes:
+        for idx, i in enumerate(self.indexes):
+            if idx == 0:
+                out.append("")
             parts = ", ".join(i.fields)
             flags = (" unique" if i.unique else "") + (" async" if i.async_ else "")
-            out.append("")
             out.append(f"index {_name(i.name)} on {_path(i.on)}({parts}){flags}")
         for p in self.profiles:
             who = f" for service {_q(p.service)}" if p.service else (f" for agent {_q(p.agent)}" if p.agent else "")
             out.append("")
             out.append(f"profile {_name(p.name)}{who} {{")
+            has_consistency = any(s.lstrip().startswith("consistency ") for s in p.settings)
+            has_txn = any(s.lstrip().startswith("txn scope ") for s in p.settings)
+            if not has_consistency:
+                out.append("  consistency strong")
+            if not has_txn:
+                out.append("  txn scope aggregate")
             out.extend(f"  {s}" for s in p.settings)
             out.extend(f"  {g}" for g in p.grants)
             out.append("}")
@@ -330,9 +386,9 @@ class Schema:
         with open(path, "w", encoding="utf-8") as f:
             f.write(self.olv())
 
-    def plan(self, deployed: str, *, oliviadb: str | None = None) -> tuple[int, str]:
+    def plan(self, deployed: str, *, oliviadb: str | None = None, label: str | None = None) -> tuple[int, str]:
         """``oliviadb schema plan`` of this schema against a deployed file or store: (exit code, text)."""
-        return _run_plan(self, deployed, oliviadb)
+        return _run_plan(self, deployed, oliviadb, label=label)
 
     def deploy_dev(self, target: str, *, deployed: str | None = None, oliviadb: str | None = None) -> bool:
         """DEV ONLY. Writes this schema to ``target`` (the file a development server names as its
@@ -356,20 +412,24 @@ class Schema:
 def _cli(oliviadb: str | None) -> str:
     exe = oliviadb or os.environ.get("OLIVIADB_CLI") or shutil.which("oliviadb")
     if not exe:
-        raise SchemaError("the oliviadb command is not on PATH (set OLIVIADB_CLI)")
+        raise _CliError("the oliviadb command is not on PATH (set OLIVIADB_CLI)")
     return exe
 
 
-def _run_plan(schema: Schema, deployed: str, oliviadb: str | None) -> tuple[int, str]:
+def _run_plan(schema: Schema, deployed: str, oliviadb: str | None, *, label: str | None = None) -> tuple[int, str]:
     import tempfile
 
+    exe = _cli(oliviadb)
     with tempfile.TemporaryDirectory() as d:
         new = os.path.join(d, "new.olv")
         schema.write(new)
-        r = subprocess.run(
-            [_cli(oliviadb), "schema", "plan", new, "--against", deployed], capture_output=True, text=True
-        )
-    return r.returncode, r.stdout + r.stderr
+        try:
+            r = subprocess.run([exe, "schema", "plan", new, "--against", deployed], capture_output=True, text=True)
+        except OSError as e:
+            raise _CliError(f"cannot run {exe} (set OLIVIADB_CLI): {e}") from e
+    out = r.stdout + r.stderr
+    display = label or f"{schema.name}.olv"
+    return r.returncode, out.replace(new, display)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -381,7 +441,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     a = ap.parse_args(argv)
     sys.path.insert(0, os.getcwd())
     mod, _, attr = a.module.partition(":")
-    obj = getattr(importlib.import_module(mod), attr or "SCHEMA", None)
+    try:
+        imported = importlib.import_module(mod)
+    except Exception as e:
+        print(f"oliviadb-schema: {a.module}: {e}", file=sys.stderr)
+        return 1
+    obj = getattr(imported, attr or "SCHEMA", None)
     if not isinstance(obj, Schema):
         print(f"oliviadb-schema: {a.module}: no Schema object {attr or 'SCHEMA'}", file=sys.stderr)
         return 3
@@ -391,12 +456,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             sys.stdout.write(obj.olv())
         if a.plan:
-            code, text = obj.plan(a.plan)
+            code, text = obj.plan(a.plan, label=a.out or a.module)
             sys.stdout.write(text) if a.out else sys.stderr.write(text)
             return code
+    except _CliError as e:
+        print(f"oliviadb-schema: {e}", file=sys.stderr)
+        return 1
     except SchemaError as e:
         print(f"oliviadb-schema: {e}", file=sys.stderr)
         return 3
+    except OSError as e:
+        print(f"oliviadb-schema: {e}", file=sys.stderr)
+        return 1
     return 0
 
 

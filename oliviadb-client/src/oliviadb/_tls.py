@@ -12,6 +12,11 @@ def client_context(ca_file: str | None = None) -> ssl.SSLContext:
     alone takes its lowest version from the Python build and the OpenSSL configuration, which
     on older systems still allow TLS 1.0 and 1.1 (deprecated by RFC 8996); the floor is set
     here so that it does not depend on them."""
-    ctx = ssl.create_default_context(cafile=ca_file)
+    try:
+        ctx = ssl.create_default_context(cafile=ca_file)
+    except OSError as e:
+        if ca_file is None or isinstance(e, ssl.SSLError):
+            raise
+        raise type(e)(e.errno, f"ca_file: {e.strerror}", ca_file) from e
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     return ctx

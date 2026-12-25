@@ -1,53 +1,54 @@
 # SPDX-License-Identifier: Apache-2.0
 """A backfill (OliviaDB/oliviadb#118): copy Shelf.label into the new field Shelf.title, paged,
-resumable, safe with writers that still write the old field (docs: design-pitfalls.md of the core)."""
+resumable, safe with writers that still write the old field (docs: design-pitfalls.md of the core).
+
+It uses the classes generated from the schema that has the new field, by a profile that may update
+it (README.md here): ``oliviadb codegen shop.olv --lang python --profile sdk --out gen``."""
 
 from __future__ import annotations
 
-from urllib.parse import urlencode
-
-from oliviadb import OliviaDbClient, PreconditionFailedError
+from oliviadb import NotFoundError, OliviaDbClient, PreconditionFailedError
+from oliviadb.dsl import Db
+from sdk_sdk import Shelf  # generated: the module is named <schema>_<profile>
 
 NAME = "2026-12-title-from-label"  # the migration's name: its checkpoint and its mark
 PAGE = 100
 
 
-def backfill(db: OliviaDbClient) -> int:
+def backfill(client: OliviaDbClient) -> int:
     """Run the step; returns the nodes copied. Run it again after a crash: it goes on from
     the checkpoint, and after it finished it does nothing."""
-    done = db.state_get(["migrations"], NAME)
+    db = Db(client)
+    done = client.state_get(["migrations"], NAME)
     if done and done["value"].get("finished"):
         return 0
-    after = (done or {"value": {}})["value"].get("after")  # the last key of the last full page
+    saved = (done or {"value": {}})["value"].get("after")  # the position after the last full page
     copied = 0
-    while True:
-        params = {"limit": str(PAGE), **({"after": after} if after else {})}
-        page = db.request("GET", "/v1/aggregates/Shelf?" + urlencode(params), None)
-        for node in page["nodes"]:
-            old = node["fields"]["label"]
-            if node["fields"].get("title") == old:
-                continue  # copied already (an earlier run, a dual writer)
-            while True:
-                try:
-                    # Only if label is still what was read: a writer that changed it meanwhile
-                    # makes the check fail (412) and the node is read again.
-                    db.request(
-                        "POST",
-                        "/v1/txn",
-                        {
-                            "ops": [
-                                {"op": "check", "path": node["path"], "where": {"label": old}},
-                                {"op": "update", "path": node["path"], "fields": {"title": old}},
-                            ]
-                        },
-                    )
-                    copied += 1
-                    break
-                except PreconditionFailedError:
-                    node = db.request("GET", "/v1/aggregates/" + node["path"], None)
-                    old = node["fields"]["label"]
-        after = page.get("next")
+    # snapshot=False: a position is a key, so the walk survives a restart of this program.
+    for page in db.list_pages(Shelf.all(), limit=PAGE, snapshot=False, resume=saved):
+        for shelf in page.nodes:
+            copied += _copy(db, shelf)
         # The checkpoint after each page: a restart goes on after the last page that finished.
-        db.state_put(["migrations"], NAME, {"after": after, "finished": after is None})
-        if after is None:
-            return copied
+        after = None if page.next is None else str(page.next)
+        client.state_put(["migrations"], NAME, {"after": after, "finished": after is None})
+    return copied
+
+
+def _copy(db: Db, shelf: Shelf) -> int:
+    path = shelf.node()
+    for _ in range(8):
+        if shelf.title == shelf.label:
+            return 0  # copied already (an earlier run, a dual writer)
+        try:
+            # Only if label is still what was read: a writer that changed it meanwhile makes the
+            # check fail (412) and the node is read again.
+            with db.txn() as t:
+                t.check(path, Shelf.Where(label=shelf.label))
+                t.update(path, Shelf.Patch(title=shelf.label))
+            return 1
+        except PreconditionFailedError:
+            try:
+                shelf = db.get(path)
+            except NotFoundError:
+                return 0  # deleted meanwhile
+    raise RuntimeError(f"{path}: label changed 8 times in a row; run the backfill again")

@@ -238,7 +238,7 @@ class WithCli(unittest.TestCase):
         with open(self.path("wide.olv"), "w", encoding="utf-8") as f:
             f.write(text2)
         r = run(self.cli, "schema", "plan", self.path("wide.olv"), "--against", self.path("deployed.olv"))
-        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout)
 
     def test_dev_deploy_is_off_by_default_and_refuses_incompatible(self) -> None:
         target = self.path("schema.olv")
@@ -330,6 +330,132 @@ class WithServer(unittest.TestCase):
         # A compatible change (a version up) starts.
         r = self.start(bank(2).olv())
         self.assertTrue(self.ready(r), "server did not start with the compatible schema")
+
+
+class WithoutNumbers(unittest.TestCase):
+    def test_numbers_may_be_left_to_the_lock_file(self) -> None:
+        # schema.md 4.22: `name: type`, `renamed from`, `removed`.
+        @olv.aggregate("A", removed=["memo"])
+        class A:
+            id: str = olv.key("string(4)")
+            full: str = olv.field("string(8)", renamed_from="name")
+            born: datetime.date = olv.field()
+
+        self.assertEqual(
+            olv.Schema("s", 1, A).olv(),
+            "schema s version 1\n\naggregate A {\n  key id: string(4)\n  removed memo\n"
+            "  full: string(8) renamed from name\n  born: date\n}\n",
+        )
+
+
+class ConfStatus(enum.Enum):
+    active = "A"
+    closed = "C"
+
+
+class ConformanceAndValidation923(unittest.TestCase):
+    def test_emits_conformance_fixture_and_quotes_non_ascii(self) -> None:
+        @olv.aggregate("Customer", history="7y", subject="id")
+        @dataclass
+        class ConfCustomer:
+            id: str = olv.key("string(12)")
+            name: str = olv.field(1, "string(80)", pii="name", label="Full name")
+            active: bool = olv.field(2)
+            email: str = olv.field(3, "string(120)", optional=True)
+            status: ConfStatus = olv.field(4)
+            Größe: int = olv.field(5, "int32")
+
+        @olv.child(ConfCustomer, "Account", unique=True)
+        @dataclass
+        class ConfAccount:
+            number: str = olv.key("string(20)")
+            balance: Decimal = olv.field(1, "decimal(18,2)")
+            opened: datetime.date = olv.field(2)
+            updated: datetime.datetime = olv.field(3)
+
+        s = olv.Schema(
+            "conformance",
+            1,
+            ConfCustomer,
+            ConfAccount,
+            indexes=[
+                olv.Index("customer_by_email", ConfCustomer, ["email"], unique=True),
+                olv.Index("account_by_opened", ConfAccount, ["opened desc"], async_=True),
+            ],
+            profiles=[olv.Profile("app", service="app", grants=["get Customer/{id}/**", "list Customer limit 50"])],
+        )
+        with open(os.path.join(HERE, "fixtures", "conformance.olv"), encoding="utf-8") as f:
+            expected = f.read()
+        self.assertEqual(s.olv(), expected)
+        if CLI:
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "conformance.olv")
+                s.write(p)
+                r = run(CLI, "schema", "check", p)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(run(CLI, "schema", "fmt", p).stdout, expected)
+
+    def test_refuses_duplicate_field_numbers_and_handles_missing_cli_without_traceback(self) -> None:
+        @olv.aggregate()
+        @dataclass
+        class Dup:
+            id: str = olv.key("string(4)")
+            a: str = olv.field(1, "string(3)")
+            b: int = olv.field(1, "int32")
+
+        with self.assertRaisesRegex(olv.SchemaError, "field number 1 used twice"):
+            olv.Schema("dup", 1, Dup).olv()
+
+        src = os.path.join(HERE, "..", "src")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "ok_mod.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "from dataclasses import dataclass\n"
+                    "from oliviadb import schema as olv\n"
+                    "@olv.aggregate()\n@dataclass\nclass Item:\n"
+                    '    id: str = olv.key("string(8)")\n    v: int = olv.field(1, "int32")\n'
+                    'SCHEMA = olv.Schema("items", 1, Item)\n'
+                )
+            with open(os.path.join(d, "dup_mod.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "from dataclasses import dataclass\n"
+                    "from oliviadb import schema as olv\n"
+                    "@olv.aggregate()\n@dataclass\nclass Dup:\n"
+                    '    id: str = olv.key("string(8)")\n'
+                    '    a: str = olv.field(1, "string(3)")\n    b: int = olv.field(1, "int32")\n'
+                    'SCHEMA = olv.Schema("dup", 1, Dup)\n'
+                )
+            env = {**os.environ, "PYTHONPATH": src, "OLIVIADB_CLI": "/nonexistent/oliviadb-bin"}
+            # Missing OLIVIADB_CLI: exit 1, one line on stderr, no Traceback.
+            r = subprocess.run(
+                [sys.executable, "-m", "oliviadb.schema", "ok_mod", "--plan", os.path.join(d, "dep.olv")],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            # Duplicate field number: exit 3, no Traceback.
+            r2 = subprocess.run(
+                [sys.executable, "-m", "oliviadb.schema", "dup_mod"],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r2.returncode, 3, r2.stderr)
+            self.assertIn("field number 1 used twice", r2.stderr)
+            self.assertNotIn("Traceback", r2.stderr)
+            # --help exits 0.
+            r3 = subprocess.run(
+                [sys.executable, "-m", "oliviadb.schema", "--help"],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
 
 
 if __name__ == "__main__":

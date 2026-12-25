@@ -208,11 +208,11 @@ class TypedGrantsTest(unittest.TestCase):
         with self.assertRaises(OliviaDbError):
             Db(n).run_txn(lambda t: t.ops.append({"op": "unchanged", "path": "/S/a", "since": 5}))
         self.assertEqual(len(calls), 1)
-        # A version read afresh by each run is sent again, up to the retries.
+        # A version the run did not read itself is stale in every run (OliviaDB/oliviadb#351).
         calls.clear()
         with self.assertRaises(OliviaDbError):
             Db(n).run_txn(lambda t: t.ops.append({"op": "unchanged", "path": "/S/a", "since": t.attempt}), retries=2)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 1)
 
 
 class ListAllTest(unittest.TestCase):

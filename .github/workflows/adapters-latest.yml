@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        adapter: [agent-framework, crewai, google-adk, langchain, langgraph, llamaindex, mem0-compat, openai-agents]
+        adapter: [agent-framework, crewai, google-adk, langchain, langgraph, llamaindex, mem0-compat, openai-agents, pydantic-ai, haystack, strands, claude-agent-sdk, agno, ag2, mem0, memori]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

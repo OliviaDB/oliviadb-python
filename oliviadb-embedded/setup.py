@@ -28,7 +28,9 @@ class WheelWithLibrary(bdist_wheel):
         if not any(NATIVE.glob("*oliviadb_embedded_ffi.*")):
             sys.exit(
                 "oliviadb-embedded has no wheel for this platform. Wheels exist for Linux x86_64 and aarch64 "
-                "with glibc 2.28 or later and for macOS arm64 and x86_64. Elsewhere, build the library from "
+                "with glibc 2.28 or later and for macOS arm64 and x86_64, none for musl (Alpine). On musl, use a "
+                "glibc-based image (Debian, Ubuntu, UBI), or run the OliviaDB server (container image "
+                "ghcr.io/oliviadb/oliviadb) and reach it with a network client. Elsewhere, build the library from "
                 "https://github.com/OliviaDB/oliviadb (cargo build --release -p oliviadb-embedded-ffi), install "
                 "`oliviadb` alone and set OLIVIADB_EMBEDDED_LIB to the file."
             )

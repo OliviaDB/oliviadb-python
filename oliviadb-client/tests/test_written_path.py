@@ -23,5 +23,29 @@ class WrittenPathTest(unittest.TestCase):
         self.assertEqual(w.path, "Note/N9")
 
 
+class PerOperationAnswersTest(unittest.TestCase):
+    """OliviaDB/oliviadb#356: what each operation of a transaction did and where (``results[]`` of
+    network-api.md ``TxnResult``): the key a ``+`` insert took, as a typed op."""
+
+    def test_each_operation_has_its_op_and_path(self) -> None:
+        from oliviadb.dsl import WriteOp
+
+        w = _written(
+            {
+                "version": 5,
+                "results": [
+                    {"op": "insert", "path": "Account/A1/Posting/7"},
+                    {"op": "update", "path": "Account/A1"},
+                    {"op": "frobnicate"},
+                ],
+            }
+        )
+        self.assertEqual(w.paths, ("Account/A1/Posting/7", "Account/A1", None))
+        self.assertEqual(w.ops[:2], (WriteOp.INSERT, WriteOp.UPDATE))
+        self.assertEqual(w.ops[0], "insert")
+        self.assertEqual(w.ops[2], "frobnicate")
+        self.assertIsNone(w.path)
+
+
 if __name__ == "__main__":
     unittest.main()

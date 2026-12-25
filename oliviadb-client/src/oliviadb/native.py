@@ -28,6 +28,7 @@ import contextlib
 import functools
 import json
 import queue
+import random
 import socket
 import ssl
 import struct
@@ -39,9 +40,13 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from . import (
+    _NO_TXN_ID,
+    RETRY_FOR,
+    ConnectionClosedError,
+    NotSupportedError,
     OliviaDbError,
     OutcomeUnknownError,
     ReconnectEvent,
@@ -51,21 +56,40 @@ from . import (
     UnavailableError,
     _add_listener,
     _call_hooks,
+    _closed,
     _emit,
+    _final_failure,
     _is_tls_failure,
     _logging,
     _outcome_unknown,
     _remove_listener,
     _traceparent_of,
     _unavailable,
+    _warn_clear_text,
 )
 from ._tls import client_context
+from .txnid import CAPABILITY, new_txn_id, op_paths
 
 _T = TypeVar("_T")
 
 _HEADER = 10
+#: The largest offset or length a descriptor gives (spec section 5, "What a client refuses").
+_MAX_SIZE = 2**31 - 1
+_I128_END = 1 << 127
+#: ``max_frame`` where READY has not said another (spec section 2).
+_DEFAULT_MAX_FRAME = 1 << 20
 _MORE = 0x02
 _HELLO, _READY, _AUTH, _AUTH_OK = 0x01, 0x02, 0x03, 0x04
+#: The most change records a stream holds that the reader has not taken: the credit granted to the
+#: server (spec ``sdk-dsl.md`` 8).
+DEFAULT_CHANGE_CREDIT = 256
+#: Against a server without credit (older than 0.6), the most frames a change stream keeps before
+#: it fails with ``change-buffer-full``.
+CHANGE_BUFFER_WITHOUT_CREDIT = 65_536
+#: The feature a server lists when it does credit.
+_CREDIT_FEATURE = "watch.start-ack"
+_CREDIT = 0x23
+
 _REQUEST, _DESCRIBE, _ROWS, _JSON, _ERROR, _CHANGE, _END, _UNDESCRIBE, _STARTED = (
     0x10,
     0x11,
@@ -103,6 +127,10 @@ class NativeProtocolError(OliviaDbError):
         return str(self.detail)
 
 
+class _TlsAlert(OSError):
+    """The peer of a plain connection answered with a TLS alert."""
+
+
 class NativeConnectError(UnavailableError, ConnectionError):
     """The connection could not be made: refused or reset, no answer to the handshake, a TLS handshake
     that failed (a certificate the CA does not vouch for) or a server that did not select ALPN
@@ -118,6 +146,10 @@ class NativeConnectError(UnavailableError, ConnectionError):
         """The error of a connect that failed with ``cause``."""
         if _is_tls_failure(cause):
             return cls(f"{detail} (the server's certificate is not trusted: pass ca_file=)", retryable=False)
+        if isinstance(cause, _TlsAlert):
+            return cls(f"{detail} (is this a TLS port? use connect_tls)", retryable=False)
+        if _final_failure(cause):
+            return cls(f"{detail} (does the port speak TLS?)", retryable=False)
         return cls(detail)
 
     def __str__(self) -> str:
@@ -174,6 +206,13 @@ class _Rd:
                 return v
         raise NativeProtocolError("a varint longer than 10 bytes")
 
+    def size(self) -> int:
+        """A varint that is an offset or a length in a descriptor."""
+        v = self.varint()
+        if v > _MAX_SIZE:
+            raise NativeProtocolError(f"an offset or a length of {v} (at most {_MAX_SIZE})")
+        return v
+
     def lp(self) -> bytes:
         return self.take(self.varint())
 
@@ -197,6 +236,17 @@ def _lp(b: bytes) -> bytes:
     return _varint(len(b)) + b
 
 
+def _check_length(n: int, op: int, flags: int, max_frame: int) -> None:
+    """Refuses a frame longer than the connection accepts, at its header (spec section 2, "The
+    length a client accepts"): ``n`` is the length field. READY may carry a smaller ``max_frame``
+    than the default. A CHANGE (two nodes) and the last ROWS frame of a result (a tree read's cut
+    listings) may be four times as long."""
+    long = op == _CHANGE or (op == _ROWS and not flags & _MORE)
+    most = max(max_frame, _DEFAULT_MAX_FRAME) * (4 if long else 1)
+    if n + 4 > most:
+        raise NativeProtocolError(f"a frame of {n + 4} bytes, above max_frame (at most {most} here)")
+
+
 def _frame(op: int, stream: int, body: bytes) -> bytes:
     return struct.pack(">IBBI", _HEADER - 4 + len(body), op, 0, stream) + body
 
@@ -216,16 +266,23 @@ class Type:
     members: tuple[tuple[str, str], ...] = ()
 
 
+def _type_number(s: str, most: int) -> int:
+    """A type's whole number from 0 to ``most``, in digits only."""
+    if not (s.isascii() and s.isdigit() and len(s) <= 10 and int(s) <= most):
+        raise ValueError(s)
+    return int(s)
+
+
 def parse_type(t: str) -> Type:
     bad = NativeProtocolError(f"type {t}")
     try:
         if t.startswith("string("):
             return Type("string")
         if t.startswith("bytes(") and t.endswith(")"):
-            return Type("bytes", length=int(t[6:-1]))
+            return Type("bytes", length=_type_number(t[6:-1], _MAX_SIZE))
         if t.startswith("decimal(") and t.endswith(")"):
             parts = t[8:-1].split(",")
-            return Type("decimal", scale=int(parts[1].strip()) if len(parts) > 1 else 0)
+            return Type("decimal", scale=_type_number(parts[1].strip(), 255) if len(parts) > 1 else 0)
     except ValueError:
         raise bad from None
     if t.startswith("int"):
@@ -321,8 +378,8 @@ def _read_field(r: _Rd) -> Field:
         type_text=text,
         type=parse_type(text),
         tail=r.u8() == 1,
-        offset=r.varint(),
-        length=r.varint(),
+        offset=r.size(),
+        length=r.size(),
         scale=r.u8(),
         shown=r.u8(),
     )
@@ -345,7 +402,7 @@ def _describe(body: bytes) -> tuple[int, Desc]:
         if coll not in ("", "binary"):
             raise NativeProtocolError(f"key collation {coll}: this client reads binary collations only")
         key.append(KeyPart(name, t, desc))
-    fixed = r.varint()
+    fixed = r.size()
     fields = [_read_field(r) for _ in range(r.varint())]
     for _ in range(r.varint()):
         d = r.varint()
@@ -363,7 +420,9 @@ def _describe(body: bytes) -> tuple[int, Desc]:
     # ends after ``children``.
     if r.p < len(r.b):
         for _ in range(r.varint()):
-            number, byte, bit = r.varint(), r.varint(), r.u8()
+            number, byte, bit = r.varint(), r.size(), r.u8()
+            if bit > 7:
+                raise NativeProtocolError(f"presence bit {bit} outside 0..8")
             fields = [replace(f, presence=(byte, bit)) if f.number == number else f for f in fields]
     return id_, Desc(layout, type_path, bucket, ordinal, key, fixed, fields, defaults, children)
 
@@ -379,7 +438,8 @@ def _packed(b: bytes) -> int | None:
     v = 0
     for i, x in enumerate(b):
         hi, lo = x >> 4, x & 15
-        if hi > 9:
+        # More than a 128-bit integer holds: not a decimal.
+        if hi > 9 or v >= _I128_END:
             return None
         v = v * 10 + hi
         if i + 1 < len(b):
@@ -575,7 +635,7 @@ class Node:
             return None
         b = self._bytes_of(f)
         v = None if b is None else _packed(b)
-        return None if v is None else Decimal(v).scaleb(-f.type.scale)
+        return None if v is None else Decimal(f"{v}E-{f.type.scale}")
 
     def timestamp(self, f: Field) -> _Int | None:
         """A timestamp field: microseconds since 1970-01-01T00:00:00Z."""
@@ -738,12 +798,18 @@ def _key_part(b: bytes, p: list[int], t: Type, desc: bool) -> KeyValue:
     if k in ("int", "decimal", "date", "timestamp"):
         h = by(p[0])
         n = h - 0x80 if h >= 0x80 else 0x80 - h
+        if n > 16:
+            raise NativeProtocolError(f"an integer key part of {n} bytes (at most 16)")
         m = 0
         for i in range(n):
             x = by(p[0] + 1 + i)
             m = (m << 8) | (x if h >= 0x80 else ~x & 0xFF)
         p[0] += 1 + n
-        return m if h >= 0x80 else -m
+        number = m if h >= 0x80 else -m
+        end = 1 << 63 if k in ("date", "timestamp") else _I128_END
+        if not -end <= number < end:
+            raise NativeProtocolError(f"a {k} key part out of range")
+        return number
     if k == "float64":
         kk = int.from_bytes(bytes(by(p[0] + i) for i in range(8)), "big")
         p[0] += 8
@@ -754,6 +820,8 @@ def _key_part(b: bytes, p: list[int], t: Type, desc: bool) -> KeyValue:
         p[0] += 1
         return x != 0
     if k == "bytes":
+        if t.length > len(b) - p[0]:
+            raise NativeProtocolError("a key part shorter than its encoding")
         v = bytes(by(p[0] + i) for i in range(t.length))
         p[0] += t.length
         return v
@@ -868,6 +936,10 @@ def _head(
     return r.p, version, nxt, base, applied, tokens, cuts
 
 
+class _ListingAnswer(ValueError):
+    """``to_json(False)`` of an answer that is not one node: the caller's mistake."""
+
+
 @dataclass
 class Rows:
     """A read's answer: its frames as received, nodes read from them on demand."""
@@ -929,8 +1001,9 @@ class Rows:
         version = None if self.version is None else _int_json(self.version)
         if listing:
             return {"next": self.next, "nodes": tops, "version": version}
-        if not tops:
-            raise NativeProtocolError("a node read without its node")
+        # A node read answers with one node and no next page (OliviaDB/oliviadb#952).
+        if len(tops) != 1 or self.next is not None:
+            raise _ListingAnswer("this answer is a listing, not one node: pass true to to_json")
         v = tops.pop()
         v["version"] = version
         if self.cuts:
@@ -972,7 +1045,8 @@ def _fuzz_frames(data: bytes) -> int:
                 for f in e.desc.fields:
                     e.str(f), e.int(f), e.decimal(f), e.timestamp(f), e.date(f), e.json(f)
         for listing in (False, True):
-            with contextlib.suppress(NativeProtocolError):
+            # Arbitrary rows are no node read's answer: that refusal is expected too.
+            with contextlib.suppress(NativeProtocolError, _ListingAnswer):
                 rows.to_json(listing)
     return nodes
 
@@ -1027,14 +1101,17 @@ CONNECT_TIMEOUT = 30.0
 
 
 def _lost(r: _Closed, mutating: bool) -> OliviaDbError:
-    """What a request fails with when its connection ended: a request that never left, or a read,
-    is ``UnavailableError`` (sending it again is safe); a write that was sent may have been
-    applied: ``OutcomeUnknownError``."""
+    """What a request fails with when its connection ended: one that never left is
+    ``ConnectionClosedError`` (this ``NativeClient`` cannot send it: connect again or use
+    ``ReconnectingNativeClient``); a read that was sent is a retryable ``UnavailableError`` (spec
+    ``transport-errors.md`` 3); a write that was sent may have been applied:
+    ``OutcomeUnknownError``."""
+    again = "connect again (or use ReconnectingNativeClient)"
     if not r.sent:
-        return _unavailable(f"the connection is closed: {r.why}")
+        return _closed(f"the connection is closed: {r.why}; {again}")
     if mutating:
         return _outcome_unknown(f"the connection ended: {r.why}")
-    return _unavailable(f"the connection ended: {r.why}")
+    return _unavailable(f"the connection ended: {r.why}; {again}")
 
 
 def find_params(by: Sequence[str], key: Sequence[str], params: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1052,7 +1129,7 @@ def find_params(by: Sequence[str], key: Sequence[str], params: Mapping[str, str]
 def _mutating(route: int, params: Mapping[str, str]) -> bool:
     """Whether a request on this route can change data (and so may have been applied when no
     answer came)."""
-    if route in (0x01, 0x02, 0x03, 0x06, 0x0A, 0x0B, 0x0D, 0x0E, 0x12, 0x15):
+    if route in (0x01, 0x02, 0x03, 0x06, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x12, 0x15):
         return False
     # A transaction under an idempotency key may be sent again (the server answers a repeat with the
     # stored result, OliviaDB/oliviadb#322), but a copy that was sent and got no answer may have been
@@ -1066,6 +1143,26 @@ def _mutating(route: int, params: Mapping[str, str]) -> bool:
 def _txn_params(body: Mapping[str, Any]) -> dict[str, str]:
     k = body.get("idempotency_key")
     return {"idempotency-key": k} if isinstance(k, str) and k else {}
+
+
+def _write_params(method: str, key: str | None) -> dict[str, str]:
+    return {"method": method} if key is None else {"method": method, "idempotency-key": key}
+
+
+def _require_txn_ids(has: bool) -> None:
+    if not has:
+        raise NotSupportedError(422, _NO_TXN_ID)
+
+
+@contextlib.contextmanager
+def _carrying(handle: str | None) -> Iterator[None]:
+    """An unknown outcome of the request inside carries its handle."""
+    try:
+        yield
+    except OutcomeUnknownError as e:
+        if handle is not None:
+            e.problem.setdefault("txn_id", handle)
+        raise
 
 
 _ALPN = "oliviadb/1"
@@ -1096,7 +1193,8 @@ def _retry_busy(f: Callable[..., _T]) -> Callable[..., _T]:
             except OliviaDbError as e:
                 if not _is_busy(e) or time.monotonic() + pause > deadline:
                     raise
-            time.sleep(pause)
+            # From the upper half of the pause: callers refused together do not come back together.
+            time.sleep(random.uniform(pause / 2, pause))
             pause = min(pause * 2, 1.0)
 
     return run
@@ -1166,16 +1264,26 @@ class _Link:
         self.rfile = sock.makefile("rb")
         self.keepalive = KEEPALIVE
         self.wake = threading.Event()
+        #: ``host:port: `` of the server, for the text of errors.
+        self.where = ""
         #: From READY: the largest frame the server accepts, and the requests in flight it
         #: accepts on a connection (defaults of spec ``native-protocol.md`` section 3).
         self.max_frame = 1 << 20
         self.max_streams = 1024
         #: From READY: the server sends STARTED first on a change stream (it repeats ``change_started=1``).
         self.change_started = False
-        #: Signalled when a stream ends or the connection does; shares ``slock``.
-        self.slots = threading.Condition(self.slock)
-        #: Requests waiting for a stream slot, in the order they came: a slot goes to the first.
-        self.waiting: collections.deque[object] = collections.deque()
+        #: From READY: the server does credit for change streams.
+        self.credit = False
+        self.txn_ids = False  # the server has ``txn.id`` (spec 4.15)
+        #: Requests waiting for a stream slot, in the order they came: each has its own condition
+        #: on ``slock``, so freeing a slot wakes only the next waiter in line.
+        self.waiting: collections.deque[threading.Condition] = collections.deque()
+
+    def wake_next(self) -> None:
+        """Wakes the waiter at the head of the queue when a slot is free or the connection ended.
+        Caller holds ``slock``."""
+        if self.waiting and (self.closed is not None or len(self.streams) < self.max_streams):
+            self.waiting[0].notify()
 
     def read_frame(self) -> tuple[int, int, bytes] | None:
         h = self.rfile.read(4)
@@ -1183,10 +1291,16 @@ class _Link:
             return None
         if len(h) < 4:
             raise OSError("the connection ended inside a frame")
+        if h[:2] == b"\x15\x03":  # no frame is that long: a TLS alert record
+            raise _TlsAlert("the peer answered with a TLS alert")
         n = int.from_bytes(h, "big")
         if n < 6:
             raise NativeProtocolError("a frame shorter than its header")
-        f = self.rfile.read(n)
+        head = self.rfile.read(2)
+        if len(head) < 2:
+            raise OSError("the connection ended inside a frame")
+        _check_length(n, head[0], head[1], self.max_frame)
+        f = head + self.rfile.read(n - 2)
         if len(f) < n:
             raise OSError("the connection ended inside a frame")
         return f[0], f[1], f[2:]
@@ -1216,7 +1330,7 @@ class _Link:
                         q.put((o, flags, body, descs))
         except (OSError, NativeProtocolError, ValueError) as e:
             why = str(e)
-        self.shut(why)
+        self.shut(self.where + why)
 
     def shut(self, why: str) -> None:
         """Ends the connection: the reason (the first one stays), waiting requests told, the
@@ -1226,7 +1340,8 @@ class _Link:
                 self.closed = why
             why = self.closed
             qs = list(self.streams.values())
-            self.slots.notify_all()
+            for waiter in self.waiting:
+                waiter.notify()
         for q in qs:
             q.put(_Closed(why, True))
         with contextlib.suppress(OSError):
@@ -1291,10 +1406,11 @@ class NativeClient:
     connects again by itself. A read can be sent again; for a write whose answer you did not get,
     read before you write again. A ``Changes`` stream is read by one thread at a time."""
 
-    def __init__(self, sock: socket.socket, scheme: str, credential: str) -> None:
+    def __init__(self, sock: socket.socket, scheme: str, credential: str, where: str = "") -> None:
         # The socket's timeout (set by the connect methods) limits the handshake; the connection is
         # blocking afterwards (a request has its own timeout, ``timeout()``).
         link = _Link(sock)
+        link.where = f"{where}: " if where else ""
         self._link = link
         self._sock = sock
         self._wlock = link.wlock
@@ -1306,7 +1422,7 @@ class NativeClient:
             b"\x00\x01\x00\x01"
             + _varint(2)
             + _lp(b"client")
-            + _lp(b"oliviadb-python 0.6.13")
+            + _lp(b"oliviadb-python 0.7.0")
             # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
             + _lp(b"change_started")
             + _lp(b"1")
@@ -1335,15 +1451,21 @@ class NativeClient:
                             link.max_streams = int(v)
                         if k == "change_started":
                             link.change_started = v == "1"
+                        if k == "features":
+                            link.credit = _CREDIT_FEATURE in v.split(",")
+                            link.txn_ids = CAPABILITY in v.split(",")
         except BaseException as e:
             # A failed handshake leaves no open socket behind.
             link.rfile.close()
             sock.close()
             if isinstance(e, TimeoutError):
-                raise NativeConnectError(f"no answer to the handshake within {sock.gettimeout() or 0:g} s") from e
+                raise NativeConnectError(
+                    f"{link.where}the handshake timed out after {sock.gettimeout() or 0:g} s"
+                ) from e
             if isinstance(e, OSError) and not isinstance(e, NativeConnectError):
-                hint = "" if isinstance(sock, ssl.SSLSocket) else " (is this a TLS port? use connect_tls)"
-                raise NativeConnectError.failed(f"the handshake failed: {e}{hint}", e) from e
+                plain = not isinstance(sock, ssl.SSLSocket) and not isinstance(e, _TlsAlert)
+                hint = " (is this a TLS port? use connect_tls)" if plain else ""
+                raise NativeConnectError.failed(f"{link.where}the handshake failed: {e}{hint}", e) from e
             raise
         limit = sock.gettimeout()
         sock.settimeout(None)
@@ -1380,7 +1502,8 @@ class NativeClient:
         ``OliviaDbError`` and a ``ConnectionError``)."""
         s = _open_socket(host, port, timeout)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return cls(s, scheme, credential)
+        _warn_clear_text(host)
+        return cls(s, scheme, credential, f"{host}:{port}")
 
     @classmethod
     def connect_tls(
@@ -1411,7 +1534,7 @@ class NativeClient:
             s = ctx.wrap_socket(raw, server_hostname=name)
         except TimeoutError as e:
             raw.close()
-            raise NativeConnectError(f"{host}:{port}: TLS handshake: no answer within {timeout or 0:g} s") from e
+            raise NativeConnectError(f"{host}:{port}: TLS handshake timed out after {timeout or 0:g} s") from e
         except (OSError, ssl.CertificateError) as e:  # ssl.SSLError is an OSError
             raw.close()
             raise NativeConnectError.failed(f"{host}:{port}: TLS handshake: {e}", e) from e
@@ -1420,7 +1543,7 @@ class NativeClient:
             s.close()
             raise NativeConnectError(f"{host}:{port}: the server selected ALPN {got or 'none'}, not {_ALPN}")
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return cls(s, scheme, credential)
+        return cls(s, scheme, credential, f"{host}:{port}")
 
     @classmethod
     def connect_unix(cls, path: str, scheme: str, credential: str) -> NativeClient:
@@ -1434,7 +1557,7 @@ class NativeClient:
         return cls(s, scheme, credential)
 
     def _send(
-        self, route: int, path: str, params: Mapping[str, str], body: bytes
+        self, route: int, path: str, params: Mapping[str, str], body: bytes, bound: int | None = None
     ) -> tuple[int, queue.Queue[_Received]]:
         b = bytes([route]) + _lp(path.encode()) + _varint(len(params))
         for k in sorted(params):
@@ -1454,35 +1577,41 @@ class NativeClient:
                     "retryable": False,
                 },
             )
-        q: queue.Queue[_Received] = queue.Queue()
+        q: queue.Queue[_Received] = queue.Queue() if bound is None else _ChangeQueue(bound)
         with self._slock:
             # At most `max_streams` requests in flight: wait for a slot (the wait ends with the
             # connection) rather than have the server answer 429.
             link = self._link
             if link.closed is None and (link.waiting or len(self._streams) >= link.max_streams):
                 # First come, first served: a request that arrives while others wait queues behind
-                # them and does not take a slot that was freed for the one in front. The wait is
-                # bounded by the request timeout (nothing was sent: UnavailableError).
-                me = object()
-                link.waiting.append(me)
+                # them with its own condition and does not take a slot that was freed for the one
+                # in front. The wait is bounded by the request timeout (nothing was sent:
+                # UnavailableError).
+                turn = threading.Condition(self._slock)
+                link.waiting.append(turn)
                 limit = self._timeout
                 deadline = None if limit is None else time.monotonic() + limit
                 try:
-                    while link.closed is None and not (link.waiting[0] is me and len(self._streams) < link.max_streams):
+                    while link.closed is None and not (
+                        link.waiting[0] is turn and len(self._streams) < link.max_streams
+                    ):
                         left = None if deadline is None else deadline - time.monotonic()
                         if left is not None and left <= 0:
                             raise _unavailable(
                                 f"no free stream within {limit:g} s: {link.max_streams} requests are in flight "
                                 "on this connection (max_streams of READY)"
                             )
-                        link.slots.wait(left)
-                finally:
-                    link.waiting.remove(me)
-                    link.slots.notify_all()
+                        turn.wait(left)
+                except BaseException:
+                    link.waiting.remove(turn)
+                    link.wake_next()
+                    raise
+                link.waiting.remove(turn)
             s = self._link.next
             self._link.next += 2
             self._streams[s] = q
             closed = self._link.closed
+            link.wake_next()
         if closed is not None:
             q.put(_Closed(closed, False))
             return s, q
@@ -1495,14 +1624,14 @@ class NativeClient:
             # partial one (a send that timed out): the connection is no longer usable.
             self._link.shut(f"write: {e}")
             if _mutating(route, params):
-                raise _outcome_unknown(f"the request could not be sent: {e}") from e
-            raise _unavailable(f"the request could not be sent: {e}") from e
+                raise _outcome_unknown(f"{self._link.where}the request could not be sent: {e}") from e
+            raise _unavailable(f"{self._link.where}the request could not be sent: {e}") from e
         return s, q
 
     def _done(self, s: int) -> None:
         with self._slock:
             self._streams.pop(s, None)
-            self._link.slots.notify_all()
+            self._link.wake_next()
 
     #: How long a request waits for its answer (``None``: without a limit); see ``timeout``.
     _timeout: float | None = REQUEST_TIMEOUT
@@ -1557,7 +1686,7 @@ class NativeClient:
             r = q.get(timeout=self._timeout)
         except queue.Empty:
             self._cancel(s)
-            detail = f"no answer within {self._timeout:g} s"
+            detail = f"{self._link.where}timed out: no answer within {self._timeout:g} s"
             raise (_outcome_unknown(detail) if mutating else _unavailable(detail)) from None
         if isinstance(r, _Closed):
             raise _lost(r, mutating)
@@ -1636,17 +1765,51 @@ class NativeClient:
     def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/txn``: the HTTP route's status and answer. A body with an ``idempotency_key`` is
         also sent as the request parameter ``idempotency-key``, and may then be sent again after a
-        connection was lost (OliviaDB/oliviadb#322)."""
-        return self._json(0x04, "", _txn_params(body), body)
+        connection was lost (OliviaDB/oliviadb#322). A transaction without a key gets a transaction
+        handle when the server has ``txn.id``; its unknown outcome carries it."""
+        handle = body.get("txn_id")
+        if handle is not None:
+            _require_txn_ids(self._link.txn_ids)
+        elif self._link.txn_ids and not body.get("idempotency_key") and not body.get("lookup"):
+            handle = new_txn_id(*op_paths(body))
+            body = {**body, "txn_id": handle}
+        with _carrying(handle):
+            return self._json(0x04, "", _txn_params(body), body)
+
+    def outcome(self, txn_id: str) -> Any:
+        """:meth:`oliviadb.OliviaDbClient.outcome` over the native protocol."""
+        _require_txn_ids(self._link.txn_ids)
+        return self._json(0x04, "", {}, {"lookup": True, "txn_id": txn_id})[1]
 
     def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/aggregates:batchGet`` (route ``BATCH_GET``): several nodes in one snapshot.
         A read: it is sent again after a lost connection."""
         return self._json(0x12, "", {}, body)
 
-    def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
-        """``POST``, ``PATCH`` or ``DELETE /v1/aggregates/{path}``: the status and JSON answer."""
-        return self._json(0x05, path, {"method": method}, body)
+    def vector_search(self, index: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """``POST /v1/vector-search/{index}`` (route ``VECTOR_SEARCH``, spec ``native-protocol.md`` 4.1): a read."""
+        return self._json(0x09, index, {}, body)
+
+    def write(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any],
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> tuple[int, Any]:
+        """``POST``, ``PATCH`` or ``DELETE /v1/aggregates/{path}``: the status and JSON answer.
+        ``idempotency_key``: the parameter ``idempotency-key``; ``txn_id``: the write's handle
+        (parameter ``txn-id``), a fresh one when the server has them and there is no key."""
+        if txn_id is not None:
+            _require_txn_ids(self._link.txn_ids)
+        elif self._link.txn_ids and idempotency_key is None:
+            txn_id = new_txn_id(path)
+        params = _write_params(method, idempotency_key)
+        if txn_id is not None:
+            params["txn-id"] = txn_id
+        with _carrying(txn_id):
+            return self._json(0x05, path, params, body)
 
     def proposal(
         self, method: str, path: str = "", params: Mapping[str, str] | None = None, body: Any = None
@@ -1697,7 +1860,7 @@ class NativeClient:
 
     def agg_erase_subject(self, aggregate: str, subject: str, request_state: str | None = None) -> tuple[int, Any]:
         """Irreversibly erase an aggregate subject (admin). It needs the confirmation of another
-        principal with the admin profile: the first call answers ``(202, {"input_required": ...,
+        principal with the admin scope: the first call answers ``(202, {"input_required": ...,
         "request_state": ...})``; after the other principal confirmed at the URL in it, call again
         with that ``request_state`` to erase."""
         body: dict[str, Any] = {"aggregate": aggregate, "subject": subject}
@@ -1716,14 +1879,25 @@ class NativeClient:
         """Compact deleted recall-index entries out of the live files (admin)."""
         return self._json(0x0F, "", {}, {})
 
-    def changes(self, paths: list[str], start: str) -> Changes:
+    def changes(self, paths: list[str], start: str, buffer: int = DEFAULT_CHANGE_CREDIT) -> Changes:
         """The change stream of native aggregates under ``paths``, from a position (``start``,
         ``now`` or a record's), until the returned ``Changes`` is closed. It returns when the server
         has fixed the stream's start (``STARTED``): ``Changes.start_position`` is that position, and
         a write made after this returns is on the stream. A server older than 0.6 sends no
         acknowledgement: ``start_position`` is ``None`` and the start was fixed when the server first
-        read the log, so a write made right after may fall before it."""
-        s, q = self._send(0x06, "", {"path": " ".join(paths), "from": start}, b"")
+        read the log, so a write made right after may fall before it.
+
+        At most ``buffer`` records are sent ahead of the reader (credit): a slow reader slows the
+        stream and nothing is dropped. A server without credit (older than 0.6) pushes what it
+        finds; the stream then keeps at most ``CHANGE_BUFFER_WITHOUT_CREDIT`` frames and fails with
+        ``change-buffer-full``. This raw stream ends with the server's errors (``stream-paused``);
+        ``Db.watch_started`` resumes by itself."""
+        window = max(1, min(buffer, 2**32 - 1))
+        params = {"path": " ".join(paths), "from": start}
+        credit = self._link.credit
+        if credit:
+            params["credit"] = str(window)
+        s, q = self._send(0x06, "", params, b"", window + 8 if credit else CHANGE_BUFFER_WITHOUT_CREDIT)
         position: str | None = None
         if self._link.change_started:
             # The server fixes the start before it answers: a write made after this returns is on the
@@ -1738,7 +1912,15 @@ class NativeClient:
             except BaseException:
                 self._done(s)
                 raise
-        return Changes(self, s, q, position)
+        return Changes(self, s, q, position, window if credit else None)
+
+    def _grant(self, stream: int, n: int) -> None:
+        if self._link.closed is None:
+            try:
+                with self._wlock:
+                    self._sock.sendall(_frame(_CREDIT, stream, _varint(n)))
+            except OSError:
+                pass  # the connection has ended: the next read says so
 
     def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
         """The fields of a writer layout a descriptor of this connection described: (number, name,
@@ -1764,6 +1946,57 @@ class NativeClient:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+class _Grant:
+    """The credit of one change stream: given back once half of the window has been taken."""
+
+    def __init__(self, window: int) -> None:
+        self.window = window
+        self.taken = 0
+
+    def took(self) -> int:
+        self.taken += 1
+        if self.taken < max(1, self.window // 2):
+            return 0
+        n, self.taken = self.taken, 0
+        return n
+
+
+class _ChangeQueue(queue.Queue):  # type: ignore[type-arg]
+    """A change stream's queue of at most ``cap`` frames: past it the frames are dropped and the
+    reader is told after the ones kept (never silently)."""
+
+    def __init__(self, cap: int) -> None:
+        super().__init__()
+        self.cap = cap
+        self.overflowed = False
+
+    def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+        if isinstance(item, tuple) and item[0] == _CHANGE and self.qsize() >= self.cap:
+            if not self.overflowed:
+                self.overflowed = True
+                super().put(_OVERFLOW)
+            return
+        if self.overflowed and isinstance(item, tuple):
+            return
+        super().put(item)
+
+
+_OVERFLOW: Any = object()
+
+
+def _overflow(cap: int) -> OliviaDbError:
+    return OliviaDbError.of(
+        503,
+        {
+            "type": "https://olivia-db.com/problems/change-buffer-full",
+            "title": "change buffer full",
+            "detail": f"change buffer full ({cap} frames not yet read): the stream was cancelled; open it "
+            "again from the position of the last change read",
+            "retryable": False,
+        },
+    )
 
 
 class Change:
@@ -1848,7 +2081,14 @@ class Changes:
     """A change stream (``CHANGES``): its records as they come. Read by one thread at a time; it
     shares the connection with other requests, and ``close()`` cancels it."""
 
-    def __init__(self, conn: NativeClient, stream: int, q: queue.Queue[_Received], start: str | None = None) -> None:
+    def __init__(
+        self,
+        conn: NativeClient,
+        stream: int,
+        q: queue.Queue[_Received],
+        start: str | None = None,
+        credit: int | None = None,
+    ) -> None:
         #: The position the stream starts after, as the server fixed it; ``None`` when it did not say.
         self.start_position = start
         self._conn = conn
@@ -1856,6 +2096,7 @@ class Changes:
         self._q = q
         self._ended = False
         self._closed = False
+        self._grants = None if credit is None else _Grant(credit)
 
     @property
     def start_confirmed(self) -> bool:
@@ -1882,8 +2123,15 @@ class Changes:
         if isinstance(r, _Closed):
             self._ended = True
             raise _lost(r, False)
+        if r is _OVERFLOW:
+            self._ended = True
+            self._conn._cancel(self._stream)
+            self._conn._done(self._stream)
+            raise _overflow(CHANGE_BUFFER_WITHOUT_CREDIT)
         o, _, b, d = r
         if o == _CHANGE:
+            if self._grants is not None and (n := self._grants.took()):
+                self._conn._grant(self._stream, n)
             return Change(b, d)
         if o == _STARTED:
             return None
@@ -1922,6 +2170,12 @@ class ReconnectingNativeClient:
     and raises ``OutcomeUnknownError``: read before you write again. A refusal by the server
     (conflict, not found, ...) is not sent again. Thread-safe."""
 
+    #: How long, and for how many rounds of the nodes, a request is tried again.
+    retry_for: float = RETRY_FOR
+    retries: int = 3
+    _nodes: int = 1
+    _request_timeout: float | bool | None = False  # False: the connection's own default
+
     def __init__(self, connector: Callable[[], NativeClient]) -> None:
         """``connector`` makes a connection: ``lambda: NativeClient.connect_tcp(host, port,
         "token", key)``, or one that tries the nodes of an HA pair in order."""
@@ -1933,6 +2187,22 @@ class ReconnectingNativeClient:
         self._on_reconnect: list[Callable[[ReconnectEvent], None]] = []
         self._cur: NativeClient | None = None
         self._closed = False
+        self._advance: Callable[[], None] = lambda: None
+
+    def timeout(self, seconds: float | None) -> ReconnectingNativeClient:
+        """``NativeClient.timeout`` for this connection and every one it makes later."""
+        with self._lock:
+            self._request_timeout = seconds
+            if self._cur is not None:
+                self._cur.timeout(seconds)
+        return self
+
+    def _configure(self, nodes: int, good: list[int], retry_for: float, retries: int) -> ReconnectingNativeClient:
+        def advance() -> None:
+            good[0] = (good[0] + 1) % nodes
+
+        self._advance, self._nodes, self.retry_for, self.retries = advance, nodes, retry_for, retries
+        return self
 
     @classmethod
     def tls(
@@ -1945,6 +2215,8 @@ class ReconnectingNativeClient:
         ca_file: str | None = None,
         server_name: str | None = None,
         timeout: float | None = CONNECT_TIMEOUT,
+        retry_for: float = RETRY_FOR,
+        retries: int = 3,
     ) -> ReconnectingNativeClient:
         """:meth:`tcp` over TLS (:meth:`NativeClient.connect_tls`): ``nodes`` (``host:port`` each)
         tried in order, the one that answered last first; a node that does not connect, finish the
@@ -1952,9 +2224,12 @@ class ReconnectingNativeClient:
         if not nodes:
             raise ValueError("no nodes")
         good = [0]
+        # A CA file that cannot be read is said now, not as a node that is unavailable.
+        context = context or client_context(ca_file)
 
         def connect() -> NativeClient:
             last: BaseException | None = None
+            final: BaseException | None = None  # spec 2.1: stays the answer after one pass
             for k in range(len(nodes)):
                 i = (good[0] + k) % len(nodes)
                 host, _, port = nodes[i].rpartition(":")
@@ -1971,17 +2246,26 @@ class ReconnectingNativeClient:
                     )
                 except (OSError, OliviaDbError) as e:
                     last = e
+                    if getattr(e, "retryable", None) is False:
+                        final = e
                     continue
                 good[0] = i
                 return c
             assert last is not None
-            raise last
+            raise final or last
 
-        return cls(connect)
+        return cls(connect)._configure(len(nodes), good, retry_for, retries)
 
     @classmethod
     def tcp(
-        cls, nodes: Sequence[str], scheme: str, credential: str, timeout: float | None = CONNECT_TIMEOUT
+        cls,
+        nodes: Sequence[str],
+        scheme: str,
+        credential: str,
+        timeout: float | None = CONNECT_TIMEOUT,
+        *,
+        retry_for: float = RETRY_FOR,
+        retries: int = 3,
     ) -> ReconnectingNativeClient:
         """Plain TCP to ``nodes`` (``host:port`` each), tried in order, the one that answered last
         first. A node that does not connect and answer the handshake within ``timeout`` seconds is
@@ -1992,6 +2276,7 @@ class ReconnectingNativeClient:
 
         def connect() -> NativeClient:
             last: BaseException | None = None
+            final: BaseException | None = None  # spec 2.1: stays the answer after one pass
             for k in range(len(nodes)):
                 i = (good[0] + k) % len(nodes)
                 host, _, port = nodes[i].rpartition(":")
@@ -1999,13 +2284,15 @@ class ReconnectingNativeClient:
                     c = NativeClient.connect_tcp(host, int(port), scheme, credential, timeout)
                 except (OSError, OliviaDbError) as e:
                     last = e
+                    if getattr(e, "retryable", None) is False:
+                        final = e
                     continue
                 good[0] = i
                 return c
             assert last is not None
-            raise last
+            raise final or last
 
-        return cls(connect)
+        return cls(connect)._configure(len(nodes), good, retry_for, retries)
 
     @property
     def closed(self) -> bool:
@@ -2016,22 +2303,22 @@ class ReconnectingNativeClient:
         """The connection requests go through now, made when there is none or it has ended. The
         connector runs without the client's lock (callers that need no new connection never wait
         for it), one connect at a time; after failed connects the next waits a little longer each
-        time (50 ms, doubling, at most 2 s)."""
+        time (50 ms, doubling, at most 1 s)."""
         with self._lock:
             if self._closed:
-                raise _unavailable("the client is closed")
+                raise _closed("the client is closed")
             if self._cur is not None and not self._cur.closed:
                 return self._cur
         with self._connect_lock:
             with self._lock:
                 if self._closed:
-                    raise _unavailable("the client is closed")
+                    raise _closed("the client is closed")
                 if self._cur is not None and not self._cur.closed:
                     return self._cur  # another thread connected while this one waited
                 observe = self._observe
                 failures = self._failures
             if failures:
-                time.sleep(min(0.05 * (1 << min(failures - 1, 6)), 2.0))
+                time.sleep(min(0.05 * (1 << min(failures - 1, 6)), 1.0))
             try:
                 c = self._connector().observe(*observe)
             except (OSError, OliviaDbError) as e:
@@ -2046,8 +2333,10 @@ class ReconnectingNativeClient:
                 self._failures = 0
                 if self._closed:
                     c.close()
-                    raise _unavailable("the client is closed")
+                    raise _closed("the client is closed")
                 self._cur = c
+                if self._request_timeout is not False:
+                    c.timeout(self._request_timeout)
                 if self._observe != observe:
                     c.observe(*self._observe)
             return c
@@ -2080,40 +2369,42 @@ class ReconnectingNativeClient:
         return self.observe(_remove_listener(self._observe[0], fn), self._observe[1])
 
     def _call(self, f: Callable[[NativeClient], _T], keyed: bool = False) -> _T:
-        c = self.connection()
-        try:
-            return f(c)
-        except OutcomeUnknownError as e0:
-            # A keyed transaction whose answer was lost: sent again under its key on a new connection
-            # (the server replays the stored result when the first copy committed). When that cannot
-            # be done either, the first copy may still have committed: the outcome stays unknown.
-            if not keyed or self._closed:
-                raise
+        deadline = time.monotonic() + self.retry_for
+        budget = self.retries * self._nodes
+        attempt = 0
+        # A keyed write whose answer was lost: it goes again under its key (the server replays the
+        # stored result when the first copy committed), and whatever then ends the retries without
+        # an answer is an unknown outcome.
+        unknown: OutcomeUnknownError | None = None
+        while True:
+            c: NativeClient | None = None
             try:
-                return f(self.connection())
-            except UnavailableError as e1:
-                raise _outcome_unknown(
-                    f"the first copy got no answer and sending it again failed ({e1.detail})"
-                ) from e0
-        except UnavailableError as e:
-            # Unavailable is sent again only where that is safe: a request that never left, or a
-            # read that got no answer (the client's own errors, marked retryable, on a connection
-            # that ended), or a refusal the server marked retryable. A refusal without that mark
-            # (503 retryable:false) was answered: it is raised even when the server then closed the
-            # connection. A write that was sent is OutcomeUnknownError and is not sent again.
-            if self._closed or e.problem.get("retryable") is not True:
-                raise
-            if e.answered:
-                # The server answered, and a node that refuses (shutting down) ends the connection
-                # right after: whether the reader has seen that yet is a race, and a request sent
-                # into the ending connection would be lost. Leave this connection to the requests
-                # that are in flight on it and go on with a new one (another node, if there is one).
+                c = self.connection()
+                return f(c)
+            except OutcomeUnknownError as e:
+                if not keyed or self._closed:
+                    raise
+                unknown, last = unknown or e, cast(OliviaDbError, e)
+            except UnavailableError as e:
+                # Sent again only where that is safe: a request that never left, a read that got
+                # no answer, or a refusal the server marked retryable.
+                if self._closed or not (e.problem.get("retryable") is True or isinstance(e, ConnectionClosedError)):
+                    if unknown is not None and not e.answered:
+                        raise _outcome_unknown(f"the first copy got no answer, then {e.detail}") from unknown
+                    raise
+                last = e
+            attempt += 1
+            if attempt > budget and time.monotonic() >= deadline:
+                if unknown is not None:
+                    raise _outcome_unknown(f"the first copy got no answer, then {last.detail}") from unknown
+                raise last
+            if c is not None:
+                # Another node, if there is one; the requests in flight on this connection stay on it.
                 with self._lock:
                     if self._cur is c:
                         self._cur = None
-            elif not c.closed:
-                raise
-            return f(self.connection())
+                        self._advance()
+                time.sleep(min(0.05 * (1 << min(attempt - 1, 6)), 1.0))
 
     def get(self, path: str, params: Mapping[str, str] | None = None) -> Rows:
         return self._call(lambda c: c.get(path, params))
@@ -2127,15 +2418,31 @@ class ReconnectingNativeClient:
     def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return self._call(lambda c: c.txn(body), keyed=bool(body.get("idempotency_key")))
 
+    def outcome(self, txn_id: str) -> Any:
+        """:meth:`oliviadb.OliviaDbClient.outcome` over the native protocol."""
+        return self._call(lambda c: c.outcome(txn_id), keyed=True)
+
     def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return self._call(lambda c: c.batch_get(body))
 
-    def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
-        return self._call(lambda c: c.write(method, path, body))
+    def vector_search(self, index: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        return self._call(lambda c: c.vector_search(index, body))
 
-    def changes(self, paths: list[str], start: str = "now") -> Changes:
-        """The change stream on one connection: it does not resume on another after a restart."""
-        return self.connection().changes(paths, start)
+    def write(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any],
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> tuple[int, Any]:
+        keyed = idempotency_key is not None
+        return self._call(lambda c: c.write(method, path, body, idempotency_key, txn_id), keyed=keyed)
+
+    def changes(self, paths: list[str], start: str = "now", buffer: int = DEFAULT_CHANGE_CREDIT) -> Changes:
+        """The change stream on one connection: it does not resume on another after a restart
+        (``Db.watch_started`` does)."""
+        return self.connection().changes(paths, start, buffer)
 
     def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
         c = self._cur

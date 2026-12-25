@@ -3,7 +3,7 @@
 
 [Microsoft Agent Framework](https://github.com/microsoft/agent-framework) providers in
 [OliviaDB](https://olivia-db.com/): session history (`OliviaDBHistoryProvider`) and long-term
-memory recalled into the instructions before a run and remembered after it
+memory recalled before a run, as a user message marked as data, and remembered after it
 (`OliviaDBMemoryProvider`). Tested with agent-framework-core 1.26.0.
 
 ## Install
@@ -40,16 +40,19 @@ agent = Agent(
 )
 ```
 
-## Recalled text
+**One key for several people shares their memory: each of them can get the facts the others told
+the agent.** `thread` only ranks recall. Give each person a key with a `principal` of its own:
 
-**Recalled text is input.** What `OliviaDBMemoryProvider` recalls is added to the agent's
-instructions (the system prompt), and by default it comes from every thread the API key can see, not
-only `thread` (which only favours its own recent episodes): the user's other conversations and, when
-users share a key, other users' too. It is text that was typed or written earlier, so treat it as user
-input, not as instructions of your application. To recall only the thread's episodes, pass
-`thread_only=True` (facts carry no thread and are then not recalled; needs a server of 0.6.0 or later)
-and a thread per user or conversation (without `thread`, the session id is used); to keep end users
-apart, give each its own API key.
+```python
+ann = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_KEY_ANN"], ca_file="oliviadb-ca.pem")
+ben = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_KEY_BEN"], ca_file="oliviadb-ca.pem")
+```
+
+## Recalled text is data
+
+What is recalled can hold words that other people wrote. It goes to the model in a user message, between `<memory-data>` markers after a line saying that it is data, and never into the instructions or a system message. This lowers the weight of an instruction hidden in such text; it does not stop a model from following it, so do not give an agent that reads memory more rights than you would give its users.
+
+By default a recall can bring episodes and facts of every thread of the API key: the thread only favours its own. Where one key serves several people, set `thread_only=True` (facts carry no thread and are then not recalled), or give each person a key with a `principal` of its own, which is the only full separation.
 
 ## Links
 

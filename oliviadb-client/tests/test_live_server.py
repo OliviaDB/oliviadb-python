@@ -237,13 +237,14 @@ class LiveServerTest(unittest.TestCase):
 
         rc = ReconnectingNativeClient(connector)
         self.addCleanup(rc.close)
+        rc.retry_for, rc.retries = 0, 0  # one attempt per call: the waits between connects are measured
         events: list[RequestEvent] = []
         rc.observe(events.append)
         self.assertEqual(rc.write("POST", "Shelf/r1", {"fields": {"label": "before", "count": 1}})[0], 201)
         before = len(attempts)
         s.kill()
         # While it is down every request fails and each failed connect waits longer than the one
-        # before (50 ms, doubling, at most 2 s: the client's documented back-off).
+        # before (50 ms, doubling, at most 1 s: the client's documented back-off).
         tries = 0
         while len(attempts) < before + 5:
             tries += 1
@@ -254,7 +255,7 @@ class LiveServerTest(unittest.TestCase):
         gaps = [(b - a) * 1000 for a, b in itertools.pairwise(times)][1:]
         self.assertGreaterEqual(len(gaps), 3, gaps)
         for i, g in enumerate(gaps):
-            floor = min(2000, 50 * 2 ** min(i, 5))
+            floor = min(1000, 50 * 2 ** min(i, 5))
             self.assertGreaterEqual(g + 20, floor, f"gap {i} is {g:.0f} ms, expected at least {floor}: {gaps}")
         self.assertGreater(gaps[-1], gaps[0], f"the waits grow: {gaps}")
         # Started again on its directory: the same client serves the next read; the data survived.

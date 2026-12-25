@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -40,11 +41,14 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast, overload
 
 from ._tls import client_context
+from .txnid import CAPABILITY, is_write, new_txn_id, op_paths, txn_route
 
 __all__ = [
+    "AuthenticationError",
     "ChangeEvents",
     "ConditionFailedError",
     "ConflictError",
+    "ConnectionClosedError",
     "DuplicateKeyError",
     "Event",
     "ForbiddenError",
@@ -53,24 +57,29 @@ __all__ = [
     "IntegrityError",
     "InvalidRequestError",
     "NotFoundError",
+    "NotSupportedError",
     "NotYetVisibleError",
     "OliviaDbClient",
     "OliviaDbError",
     "OutcomeUnknownError",
     "PreconditionFailedError",
+    "RateLimitedError",
     "ReconnectEvent",
     "ReferencedError",
     "RequestEvent",
     "RetryEvent",
     "StaleRecordError",
+    "TooLargeError",
     "TraceparentSource",
     "UnavailableError",
     "UniqueViolationError",
     "new_traceparent",
+    "new_txn_id",
     "otel_traceparent",
     "path_template",
+    "txn_route",
 ]
-__version__ = "0.6.13"
+__version__ = "0.7.0"
 
 
 @dataclass(frozen=True)
@@ -233,6 +242,37 @@ def _call_hooks(hook: Any, ev: Any) -> None:
                 h(ev)
 
 
+def _refuse_rewritten(path: str) -> None:
+    """A path a URL does not carry as written is not sent: a ``#`` starts a fragment, a tab or a line
+    break is dropped and a space at the end is cut, so the request would reach another node than the
+    one named. A key with such a character is percent-encoded, as the typed calls do."""
+    if any(c in path for c in "#\t\r\n") or (path and path[-1] <= " "):
+        raise ValueError(
+            f"{path_template(path)}: a '#', a tab, a line break or a space at the end cannot be sent "
+            "in a URL; percent-encode it"
+        )
+
+
+_CLEAR_WARNED: set[str] = set()
+
+
+def _warn_clear_text(host: str) -> None:
+    """Says once per host that the credential goes unencrypted, unless it stays on this machine."""
+    h = host.strip("[]").lower()
+    try:
+        local = ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        local = h == "localhost" or h.endswith(".localhost")
+    if local or h in _CLEAR_WARNED:
+        return
+    _CLEAR_WARNED.add(h)
+    LOG.warning(
+        "the connection to %s is not encrypted: the API key or token and the data can be read "
+        "on the way; use https:// (native protocol: connect_tls)",
+        host,
+    )
+
+
 def _emit(hook: Any, ev: RequestEvent) -> None:
     if _logging() or (ev.error is not None and LOG.isEnabledFor(logging.WARNING)):
         with contextlib.suppress(Exception):
@@ -241,7 +281,7 @@ def _emit(hook: Any, ev: RequestEvent) -> None:
                 "%s %s %s -> %s in %.1f ms%s",
                 ev.protocol,
                 ev.method,
-                ev.path,
+                path_template(ev.path) if ev.error is not None else ev.path,
                 ev.status,
                 ev.duration * 1000,
                 f" ({ev.error})" if ev.error is not None else "",
@@ -273,7 +313,8 @@ class OliviaDbError(Exception):
 
     ``OliviaDbError.of(status, problem)`` gives the subclass a caller can handle apart:
     ``NotFoundError``, ``ConflictError``, ``PreconditionFailedError``, ``ForbiddenError``,
-    ``InvalidRequestError``, ``UnavailableError`` (not done: sending it again is safe) and
+    ``AuthenticationError`` (401), ``InvalidRequestError``, ``UnavailableError`` (not done:
+    sending it again is safe) and
     ``OutcomeUnknownError`` (a write that was sent and whose answer did not come: read before you
     write again). Refusals that say more are subclasses of those: ``ConditionFailedError`` (a
     ``where`` or ``after`` of the write did not hold), ``StaleRecordError`` (the node changed since
@@ -333,12 +374,18 @@ class OliviaDbError(Exception):
             else:
                 cls = PreconditionFailedError
         elif status == 410:
-            cls = GoneError
+            cls = PositionExpired if reason == "position-expired" else GoneError
+        elif status == 401:
+            cls = AuthenticationError
         elif status == 403:
             cls = ForbiddenError
         elif status in (400, 422):
             cls = InvalidRequestError
-        elif status in (429, 503):
+        elif status == 413:
+            cls = TooLargeError
+        elif status == 429:
+            cls = RateLimitedError
+        elif status == 503:
             cls = UnavailableError
         else:
             cls = OliviaDbError
@@ -443,6 +490,29 @@ class NotFoundError(OliviaDbError):
 class ConflictError(OliviaDbError):
     """409: the node exists already, a unique index holds the key, a reference blocks the delete."""
 
+    @property
+    def conflicts(self) -> list[dict[str, Any]]:
+        """Every ``exists`` and ``unique-index`` conflict of the refused transaction (``op_index``,
+        ``reason``, ``path``, ``existing``, ``index``), in the order of its operations, at most 32; empty
+        when the server does not send them (spec ``native-protocol.md`` 4.11, ``errors.conflicts``)."""
+        v = self.problem.get("conflicts")
+        return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+    @property
+    def expected_revision(self) -> int | None:
+        """On a version conflict of a state write: the revision the write named."""
+        return self._revision("expected_revision")
+
+    @property
+    def actual_revision(self) -> int | None:
+        """On a version conflict of a state write: the revision the document has."""
+        return self._revision("actual_revision")
+
+    def _revision(self, member: str) -> int | None:
+        # The server writes it as a decimal string, like every 64-bit member of a problem.
+        v = self.problem.get(member)
+        return int(v) if isinstance(v, str) and v.isascii() and v.isdigit() else None
+
 
 class PreconditionFailedError(OliviaDbError):
     """412: the node changed since the version the write named (``expected_version``)."""
@@ -466,12 +536,37 @@ class GoneError(OliviaDbError):
     """410: the version asked for is older than the history kept."""
 
 
+class PositionExpired(GoneError):
+    """A change stream's position is older than the changes the server keeps (spec ``sdk-dsl.md`` 8):
+    the changes after it are gone, so read the current data again and open a new stream.
+    ``position`` is the one refused, ``oldest_position`` the oldest the server accepts (``None``
+    from a server older than 0.7)."""
+
+    @property
+    def position(self) -> str | None:
+        p = self.problem.get("position")
+        return p if isinstance(p, str) else None
+
+    @property
+    def oldest_position(self) -> str | None:
+        p = self.problem.get("oldest_position")
+        return p if isinstance(p, str) else None
+
+
 class ForbiddenError(OliviaDbError):
     """403: no grant covers the request."""
 
 
+class AuthenticationError(OliviaDbError):
+    """401: the credential does not authenticate. Sending it again fails again."""
+
+
 class InvalidRequestError(OliviaDbError):
     """400 or 422: the request is not valid."""
+
+
+class NotSupportedError(InvalidRequestError):
+    """The server is older than the call needs; nothing was written."""
 
 
 class UnavailableError(OliviaDbError):
@@ -479,6 +574,20 @@ class UnavailableError(OliviaDbError):
     request that was sent and got no answer is never this: it is ``OutcomeUnknownError``, also a transaction
     under an idempotency key (it is safe to send again under its key, but the first copy may have
     committed, OliviaDB/oliviadb#659)."""
+
+
+class ConnectionClosedError(UnavailableError):
+    """This client or connection is closed: no later request on it can succeed, so ``retryable`` is
+    false. The request was not done. Connect again, or use ``ReconnectingNativeClient`` /
+    ``ReconnectingAsyncNativeClient``, which do that themselves."""
+
+
+class RateLimitedError(UnavailableError):
+    """429: the server's rate limit; the request was not done."""
+
+
+class TooLargeError(OliviaDbError):
+    """413: the request or the transaction is larger than allowed (``limit``); nothing was written."""
 
 
 class IntegrityError(OliviaDbError):
@@ -504,10 +613,26 @@ class ConditionFailedError(IntegrityError, PreconditionFailedError):
     run its function again. ``phase``, ``condition_name``, ``condition_index``, ``op_index``, ``path``;
     ``field``, ``op`` and ``expected`` in ``problem`` when the failed condition is a plain comparison."""
 
+    #: The condition of a version 2 write that did not hold, as sent (set by ``oliviadb.v2.Db``).
+    failed_condition: Mapping[str, Any] | None = None
+
+    def failed(self, condition: Any) -> bool:
+        """Whether ``condition`` (a ``v2.Condition``) is the one of the version 2 write that did not hold:
+        matched by what it says, so the application keeps a condition as a value and writes no name
+        (OliviaDB/oliviadb#321)."""
+        return self.failed_condition is not None and self.failed_condition == condition.wire()
+
 
 class OutcomeUnknownError(OliviaDbError):
     """504, or a write that was sent and whose answer did not come (timeout, connection lost): it may
-    or may not have been applied. Read before sending it again."""
+    or may not have been applied. Read before sending it again, or ask with :attr:`txn_id`."""
+
+    @property
+    def txn_id(self) -> str | None:
+        """The write's transaction handle (capability ``txn.id``): ``outcome(txn_id)`` says what
+        became of it."""
+        v = self.problem.get("txn_id")
+        return v if isinstance(v, str) else None
 
     @property
     def version(self) -> int | None:
@@ -542,7 +667,7 @@ class _Batch:
     profile's ``txn scope aggregate`` refuses a transaction that writes two aggregate records (403,
     nothing applied; OliviaDB/oliviadb#269): ``done`` then splits it into one transaction for each
     run of the same root and sets ``by_root[0]``, so that later batches are cut that way at once.
-    A 413 ``txn-too-large`` splits it in halves.
+    A 413 ``txn-too-large`` or ``body-too-large`` splits it in halves.
     Drive it with ``while (tx := b.next()) is not None: b.done(*tx, error)``; ``out`` has
     ``(start, end, sent, error)`` for every transaction, in order. After a failure the rest is not
     sent when ``stop_at_failure``."""
@@ -571,13 +696,14 @@ class _Batch:
                 self.by_root[0] = True
                 self.todo[0:0] = [(s + x, s + y) for x, y in parts]
                 return
-        # A transaction above the profile's bound (413 ``txn-too-large``, nothing applied;
-        # OliviaDB/oliviadb#269) is sent again in halves, down to one operation, which then fails.
+        # A transaction above the profile's bound (413 ``txn-too-large``; OliviaDB/oliviadb#269) or a
+        # request above the server's size limit (413 ``body-too-large``; #1122) applied nothing and
+        # is sent again in halves, down to one operation, which then fails.
         if (
             isinstance(err, OliviaDbError)
             and e - s > 1
             and err.status == 413
-            and str(err.type).endswith("txn-too-large")
+            and str(err.type).endswith(("txn-too-large", "body-too-large"))
         ):
             mid = s + (e - s + 1) // 2
             self.todo[0:0] = [(s, mid), (mid, e)]
@@ -617,10 +743,36 @@ def _is_tls_failure(e: BaseException | None) -> bool:
     return False
 
 
-def _unavailable(detail: str, tls: bool = False) -> UnavailableError:
+def _final_failure(e: BaseException | None) -> bool:
+    """A failure of the connection that the same request would meet again (spec
+    ``transport-errors.md``): a certificate, or a peer that does not speak TLS."""
+    while e is not None:
+        if isinstance(e, ssl.SSLError):
+            return not isinstance(e, (ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLSyscallError))
+        if isinstance(e, ssl.CertificateError):
+            return True
+        e = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else e.__cause__ or e.__context__
+        if not isinstance(e, BaseException):
+            return False
+    return False
+
+
+def _address(base: str) -> str:
+    """``host:port`` of a base URL, for the text of an error."""
+    u = urllib.parse.urlsplit(base)
+    host = u.hostname or ""
+    host = f"[{host}]" if ":" in host else host
+    return f"{host}:{u.port or (443 if u.scheme == 'https' else 80)}"
+
+
+def _unavailable(detail: str, tls: bool = False, retryable: bool = True) -> UnavailableError:
     if tls:
         detail = f"{detail} (the request did not reach the server: its certificate is not trusted; pass ca_file=)"
-    return UnavailableError(503, {"type": "unavailable", "detail": detail, "retryable": not tls})
+    return UnavailableError(503, {"type": "unavailable", "detail": detail, "retryable": retryable and not tls})
+
+
+def _closed(detail: str) -> ConnectionClosedError:
+    return ConnectionClosedError(503, {"type": "unavailable", "detail": detail, "retryable": False})
 
 
 def _outcome_unknown(detail: str) -> OutcomeUnknownError:
@@ -632,6 +784,46 @@ def _outcome_unknown(detail: str) -> OutcomeUnknownError:
             "retryable": False,
         },
     )
+
+
+_TXN_ID_HEADER = "OliviaDB-Txn-Id"
+_NO_TXN_ID = {"type": "not-supported", "detail": "the server has no transaction handles (capability txn.id)"}
+#: The longest a write waits for the capabilities, and how long no answer is remembered.
+_CAPS_TIMEOUT = 2.0
+_CAPS_RETRY_AFTER = 30.0
+
+
+class _Handle:
+    """The transaction handle of one call: the caller's, or one made when a node first takes it."""
+
+    def __init__(self, value: str | None, one_node: str | None) -> None:
+        self.value, self.given, self.one_node = value, value is not None, one_node
+        self.sent = False  # whether the last attempt carried it
+
+    def attach(
+        self, body: dict[str, Any] | None, data: bytes | None, h: dict[str, str]
+    ) -> tuple[bytes | None, dict[str, str]]:
+        if self.value is None:
+            self.value = new_txn_id(*(op_paths(body) if self.one_node is None else [self.one_node]))
+        if self.one_node is not None:
+            return data, {**h, _TXN_ID_HEADER: self.value}
+        if self.given:
+            return data, h
+        return json.dumps({**(body or {}), "txn_id": self.value}, ensure_ascii=False).encode(), h
+
+
+def _handle_of(method: str, path: str, body: dict[str, Any] | None, headers: dict[str, str] | None) -> _Handle | None:
+    """The handle a request takes: the caller's (also for a lookup), a fresh one for a write without an
+    idempotency key, else none."""
+    write = is_write(method, path)
+    one_node = path.split("?")[0][len("/v1/aggregates/") :] if write and path != "/v1/txn" else None
+    given = (headers or {}).get(_TXN_ID_HEADER) if one_node is not None else (body or {}).get("txn_id")
+    if given is not None:
+        return _Handle(given, one_node)
+    keyed = (body or {}).get("idempotency_key") or any(k.lower() == "idempotency-key" for k in headers or {})
+    if not write or keyed or (body or {}).get("lookup"):
+        return None
+    return _Handle(None, one_node)
 
 
 #: The ``POST`` routes of the network API that only read (the API description's other ``POST``
@@ -656,8 +848,21 @@ _READ_POSTS = frozenset(
         "/v1/state/list",
         "/v1/state/namespaces",
         "/v1/state/search",
+        # The Mem0-compatible searches and listings (`POST /v1/memories/` adds: not one of them).
+        "/v2/memories/",
+        "/v2/memories/search/",
+        "/v3/memories/",
+        "/v3/memories/search/",
     }
 )
+
+
+def _levels(namespace: list[str], name: str = "namespace") -> list[str]:
+    """A copy of a namespace. A plain string is refused: it would become one level per character
+    (OliviaDB/oliviadb#1011), a namespace the program never reads again."""
+    if isinstance(namespace, (str, bytes)):
+        raise TypeError(f"{name} is a list of strings, e.g. [{namespace!r}], not {type(namespace).__name__}")
+    return list(namespace)
 
 
 def _is_read(method: str, path: str) -> bool:
@@ -666,6 +871,13 @@ def _is_read(method: str, path: str) -> bool:
         return True
     p = path.split("?", 1)[0]
     return method == "POST" and (p in _READ_POSTS or p.startswith(("/v1/search/", "/v1/vector-search/")))
+
+
+def _before_tls(e: BaseException) -> bool:
+    """A connect that failed before TLS began: no such host, refused, no route."""
+    return isinstance(e, (socket.gaierror, ConnectionRefusedError)) or (
+        isinstance(e, OSError) and e.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)
+    )
 
 
 class _ConnectFailed(OSError):
@@ -799,6 +1011,20 @@ class ChangeEvents:
         self.close()
 
 
+def _redirected(status: int, location: str | None) -> dict[str, Any]:
+    """The problem of a redirect: the client does not follow one, so the server did not answer."""
+    to = f"to {location}" if location else "without a Location"
+    detail = f"HTTP {status}: a redirect {to} is not followed; give the client the server's own address"
+    return {"type": "about:blank", "title": "redirect", "status": status, "detail": detail, "retryable": False}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """``urllib`` follows a redirect by default, and turns a POST into a GET without its body."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 def _follow(fetch: Any, field: str, page: int) -> Iterator[Any]:
     """The items of every page, passing each page's ``next`` to ``fetch`` for the following one.
     A full page without ``next`` comes from a server that does not page with cursors: refused,
@@ -929,7 +1155,8 @@ class _Stream:
         return cast(Iterator[bytes], iter(self._resp))
 
     def read(self, n: int = -1) -> bytes:
-        return cast(bytes, self._resp.read(n))
+        # Python 3.10 takes read(-1) as "to the end of the connection", not of the answer.
+        return cast(bytes, self._resp.read(None if n < 0 else n))
 
     def close(self) -> None:
         self._resp.close()
@@ -1003,6 +1230,10 @@ class OliviaDbClient:
         if not urls:
             raise ValueError("no base URL")
         self.bases = [u.rstrip("/") for u in urls]
+        for u in self.bases:
+            parsed = urllib.parse.urlsplit(u)
+            if parsed.scheme == "http" and parsed.hostname:
+                _warn_clear_text(parsed.hostname)
         self.cur = 0
         self.auth = f"Bearer {token}" if token is not None else f"Token {api_key}"
         self.timeout = timeout
@@ -1015,6 +1246,9 @@ class OliviaDbClient:
         self._tl = threading.local()
         self.ctx = client_context(ca_file) if ca_file else None
         self._closed = False
+        # Whether each node has ``txn.id``: the answer (None: none came) and until when it holds.
+        self._caps: dict[int, tuple[bool | None, float]] = {}
+        self._caps_lock = threading.Lock()
         self._pools: list[_Pool | None] = [
             None if pool_size <= 0 or _uses_proxy(b) else _Pool(b, pool_size, timeout, self.ctx) for b in self.bases
         ]
@@ -1074,9 +1308,65 @@ class OliviaDbClient:
         stream: bool = False,
         resend: bool | None = None,
     ) -> tuple[int, dict[str, Any]] | _Stream:
-        """One request (see ``_request_inner``), reported to ``on_request`` when it ends."""
+        """One request (see ``_request_inner``), reported to ``on_request`` when it ends. A write gets a
+        transaction handle (:mod:`oliviadb.txnid`), which every resend of it carries."""
+        _refuse_rewritten(path)
+        txn = _handle_of(method, path, body, headers)
+        try:
+            return self._reported(method, path, body, headers, stream, resend, txn)
+        except OutcomeUnknownError as e:
+            if txn is not None and txn.sent and txn.value is not None:
+                e.problem.setdefault("txn_id", txn.value)
+            raise
+
+    def _node_txn_ids(self, node: int) -> bool | None:
+        """Whether node ``node`` has ``txn.id`` (``GET /v1/capabilities``, spec 4.15), None when it could
+        not be learnt. One request for all the writes that run at once, a short one, never an error: the
+        answer is kept until a request to the node fails on the way; a request without one, 30 s."""
+        known = self._caps.get(node)
+        if known is not None and time.monotonic() < known[1]:
+            return known[0]
+        with self._caps_lock:
+            known = self._caps.get(node)
+            if known is not None and time.monotonic() < known[1]:
+                return known[0]
+            has: bool | None = None
+            keep = _CAPS_RETRY_AFTER
+            try:
+                h = {"Authorization": self.auth, "Accept": "application/json"}
+                wait = min(_CAPS_TIMEOUT, self.timeout)
+                status, _, raw = self._exchange(node, "GET", "/v1/capabilities", None, h, False, True, wait)
+                if status == 200:
+                    features = _object(cast(bytes, raw)).get("features")
+                    has = isinstance(features, list) and CAPABILITY in features
+                elif 400 <= status < 500 and status != 429:
+                    has = False
+                if has is not None:
+                    keep = float("inf")
+            except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
+                pass
+            self._caps[node] = (has, time.monotonic() + keep)
+            return has
+
+    def outcome(self, txn_id: str) -> dict[str, Any]:
+        """What became of the write with this handle (spec ``native-protocol.md`` 4.15): ``state``
+        ``committed`` (with ``results``, ``version``), ``refused`` (with ``problem``) or ``never``.
+        ``never`` closes the handle: a first request still on its way is then refused. A ``ConflictError``
+        that is retryable (``in-progress``), a 503 or a 504 is no outcome: ask again."""
+        return self._request("POST", "/v1/txn", {"lookup": True, "txn_id": txn_id}, resend=True)[1]
+
+    def _reported(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+        headers: dict[str, str] | None,
+        stream: bool,
+        resend: bool | None,
+        txn: _Handle | None,
+    ) -> tuple[int, dict[str, Any]] | _Stream:
         if self.on_request is None and not _logging():
-            return self._request_inner(method, path, body, headers, stream, resend)
+            return self._request_inner(method, path, body, headers, stream, resend, txn)
         t0 = time.monotonic()
         # The source is asked once per request: the header is the one it gave, passed down.
         sent = headers["traceparent"] if headers and "traceparent" in headers else _traceparent_of(self.traceparent)
@@ -1084,7 +1374,7 @@ class OliviaDbClient:
             headers = {**(headers or {}), "traceparent": sent}
         status, err = 0, None
         try:
-            r = self._request_inner(method, path, body, headers, stream, resend)
+            r = self._request_inner(method, path, body, headers, stream, resend, txn)
             status = 200 if isinstance(r, _Stream) else r[0]
             return r
         except OliviaDbError as e:
@@ -1113,6 +1403,7 @@ class OliviaDbClient:
         headers: dict[str, str] | None = None,
         stream: bool = False,
         resend: bool | None = None,
+        txn: _Handle | None = None,
     ) -> tuple[int, dict[str, Any]] | _Stream:
         """One request with the retry contract of the network API: an answer with ``retryable``
         was not done and goes again (at once to the node a 503 names as primary, else the next
@@ -1123,7 +1414,7 @@ class OliviaDbClient:
         ``step_id``); any other write ends as
         ``OutcomeUnknownError``. Transport failures are ``OliviaDbError``s, not ``OSError``s."""
         if self._closed:
-            raise _unavailable("the client is closed")
+            raise _closed("the client is closed")
         read = _is_read(method, path)
         again = read or bool(resend)
         data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
@@ -1142,17 +1433,34 @@ class OliviaDbClient:
         # A write that was sent once and got no answer may have been applied (and is sent again under
         # its key): whatever then ends the retries is an unknown outcome, not "not done" (#659).
         maybe_applied = False
+        #: The nodes whose connection failed in this request, and the failure that the same request
+        #: would meet again (a certificate): after one, each other node is tried once (spec 2.1).
+        failed_at: set[int] = set()
+        final_error: tuple[str, BaseException] | None = None
 
         def may_retry() -> bool:
             # Failing over takes seconds: a count of attempts alone gave up before it was done.
             return attempt < budget or time.monotonic() < deadline
 
         while True:
+            sent_data, sent_h = data, h
+            if txn is not None:
+                # Per node: a node without the capability never gets the handle (spec 4.15).
+                has = self._node_txn_ids(self.cur)
+                txn.sent = bool(has)
+                if has:
+                    sent_data, sent_h = txn.attach(body, data, h)
+                elif txn.given and has is None:
+                    raise _unavailable(
+                        f"{method} {path_template(path)}: not sent: the server's capabilities did not come"
+                    )
+                elif txn.given:
+                    raise NotSupportedError(422, dict(_NO_TXN_ID))
             try:
-                status, rh, raw = self._exchange(self.cur, method, path, data, h, stream, again)
-                if stream and status < 400:
+                status, rh, raw = self._exchange(self.cur, method, path, sent_data, sent_h, stream, again)
+                if stream and 200 <= status < 300:
                     return cast(_Stream, raw)
-                if status < 400:
+                if 200 <= status < 300:
                     return status, _object(cast(bytes, raw))
                 body_bytes = cast(bytes, raw) if not stream else b""
                 if stream:
@@ -1162,6 +1470,8 @@ class OliviaDbClient:
                     problem = _object(body_bytes)
                 except ValueError:
                     problem = {"type": "about:blank", "detail": body_bytes.decode(errors="replace"), "retryable": False}
+                if 300 <= status < 400:
+                    problem = _redirected(status, rh.get("Location"))
                 err = OliviaDbError.of(status, problem)
                 pool = self._pools[self.cur]
                 if pool is not None and _not_serving(status, problem):
@@ -1193,24 +1503,34 @@ class OliviaDbClient:
                         time.sleep(wait)
                     continue
                 if maybe_applied and isinstance(err, UnavailableError):
-                    raise _outcome_unknown(f"{method} {path}: the first copy got no answer, then {err.detail}") from err
+                    raise _outcome_unknown(
+                        f"{method} {path_template(path)}: the first copy got no answer, then {err.detail}"
+                    ) from err
                 raise err from None
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                self._caps.pop(self.cur, None)  # asked again on the next connection
                 sent = not _not_sent(e)
+                where = f"{method} {path_template(path)}: {_address(self.bases[self.cur])}"
                 if sent and not again:
-                    raise _outcome_unknown(f"{method} {path}: no answer ({e})") from e
+                    raise _outcome_unknown(f"{where}: no answer ({e})") from e
                 if sent and not read:
                     maybe_applied = True
-                # A node that is down, or a read that got no answer: the next node (only when
-                # there is another).
-                if len(self.bases) == 1 or not may_retry():
+                # A node that is down, or a read that got no answer: the next node, or the same
+                # one after a pause (one address may stand for a pair, or a server that restarts).
+                final = _final_failure(e)
+                failed_at.add(self.cur)
+                if final:
+                    final_error = where, e
+                if len(failed_at) >= len(self.bases) if final_error else not may_retry():
                     if maybe_applied:
-                        raise _outcome_unknown(f"{method} {path}: no answer ({e})") from e
-                    raise _unavailable(f"{method} {path}: {e}", tls=_is_tls_failure(e)) from e
+                        raise _outcome_unknown(f"{where}: no answer ({e})") from e
+                    at, cause = final_error or (where, e)
+                    tls = _is_tls_failure(cause)
+                    raise _unavailable(f"{at}: {cause}", tls=tls, retryable=final_error is None) from cause
                 attempt += 1
                 self._tl.attempts = attempt + 1
                 self._next(None)
-                wait = 0.2 * attempt if attempt % len(self.bases) == 0 else 0.0
+                wait = min(0.2 * attempt, 1.0) if not final_error and attempt % len(self.bases) == 0 else 0.0
                 _call_hooks(self.on_retry, RetryEvent("http", method, path, attempt, e, wait))
                 if wait:
                     time.sleep(wait)
@@ -1224,6 +1544,7 @@ class OliviaDbClient:
         h: dict[str, str],
         stream: bool,
         again: bool,
+        timeout: float | None = None,
     ) -> tuple[int, Any, bytes | _Stream]:
         """One HTTP exchange with node ``node``: the status, the headers and the body (read to its
         end, or for ``stream`` the open answer). A connection that is not new may have been closed
@@ -1233,7 +1554,7 @@ class OliviaDbClient:
         have been applied: the caller's ``OutcomeUnknownError``)."""
         pool = self._pools[node]
         if pool is None:
-            return self._exchange_urllib(self.bases[node], method, path, data, h, stream)
+            return self._exchange_urllib(self.bases[node], method, path, data, h, stream, timeout)
         resent = False
         while True:
             conn, reused = pool.take()
@@ -1242,9 +1563,11 @@ class OliviaDbClient:
                     try:
                         conn.connect()
                     except (OSError, http.client.HTTPException) as e:
-                        raise _ConnectFailed(f"{pool.host}: {e}") from e
-                if stream and conn.sock is not None:
-                    conn.sock.settimeout(None)
+                        step = "TLS handshake: " if pool.https and not _before_tls(e) else ""
+                        raise _ConnectFailed(f"{step}{e}") from e
+                sock = conn.sock
+                if sock is not None:
+                    sock.settimeout(self.timeout if timeout is None else timeout)
                 try:
                     conn.request(method, pool.prefix + path, body=data, headers=h)
                 except (BrokenPipeError, ConnectionResetError) as sent_failed:
@@ -1260,6 +1583,10 @@ class OliviaDbClient:
                 else:
                     resp = conn.getresponse()
                 if stream:
+                    # The answer's head has the request's timeout; a stream then waits without one.
+                    with contextlib.suppress(OSError):
+                        if sock is not None:
+                            sock.settimeout(None)
                     return resp.status, resp.headers, _Stream(resp, conn)
                 body = resp.read()
             except BaseException as e:
@@ -1275,18 +1602,28 @@ class OliviaDbClient:
                     # it "not sent" (#659).
                     raise _ResentFailed(f"the first copy got no answer and sending it again failed: {e}") from e
                 raise
+            if timeout is not None and conn.sock is not None:
+                conn.sock.settimeout(self.timeout)
             pool.give(conn)
             return resp.status, resp.headers, body
 
     def _exchange_urllib(
-        self, base: str, method: str, path: str, data: bytes | None, h: dict[str, str], stream: bool
+        self,
+        base: str,
+        method: str,
+        path: str,
+        data: bytes | None,
+        h: dict[str, str],
+        stream: bool,
+        timeout: float | None = None,
     ) -> tuple[int, Any, bytes | _Stream]:
         """``_exchange`` through ``urllib``: a connection per request, the environment's proxies."""
         req = urllib.request.Request(base + path, data=data, method=method, headers=h)
+        opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=self.ctx))
         try:
             resp = cast(
                 http.client.HTTPResponse,
-                urllib.request.urlopen(req, timeout=None if stream else self.timeout, context=self.ctx),
+                opener.open(req, timeout=None if stream else timeout or self.timeout),
             )
         except urllib.error.HTTPError as e:
             raw = e.read()
@@ -1518,7 +1855,7 @@ class OliviaDbClient:
         return self._post(
             "/v1/state/put",
             {
-                "namespace": list(namespace),
+                "namespace": _levels(namespace),
                 "key": key,
                 "value": value,
                 "ttl_ms": ttl_ms,
@@ -1539,9 +1876,9 @@ class OliviaDbClient:
         ``[{"key", "version"}, ...]`` in the order given."""
         return cast(
             "list[dict[str, Any]]",
-            self._post("/v1/state/put", {"namespace": list(namespace), "items": list(items), "visibility": visibility})[
-                "items"
-            ],
+            self._post(
+                "/v1/state/put", {"namespace": _levels(namespace), "items": list(items), "visibility": visibility}
+            )["items"],
         )
 
     def state_update(
@@ -1559,16 +1896,16 @@ class OliviaDbClient:
         "attempts", "pessimistic"}."""
         return self._post(
             "/v1/state/update",
-            {"namespace": list(namespace), "key": key, "ops": ops, "create": create, "visibility": visibility},
+            {"namespace": _levels(namespace), "key": key, "ops": ops, "create": create, "visibility": visibility},
         )
 
     def state_append(self, namespace: list[str], value: Any, ttl_ms: int | None = None) -> dict[str, Any]:
         """Add a document under a fresh increasing key; returns {"key", "version"}."""
-        return self._post("/v1/state/append", {"namespace": list(namespace), "value": value, "ttl_ms": ttl_ms})
+        return self._post("/v1/state/append", {"namespace": _levels(namespace), "value": value, "ttl_ms": ttl_ms})
 
     def state_get(self, namespace: list[str], key: str) -> dict[str, Any] | None:
         try:
-            return self._post("/v1/state/get", {"namespace": list(namespace), "key": key})
+            return self._post("/v1/state/get", {"namespace": _levels(namespace), "key": key})
         except OliviaDbError as e:
             if e.status == 404:
                 return None
@@ -1586,7 +1923,7 @@ class OliviaDbClient:
             out: list[dict[str, Any] | None] = []
             try:
                 for i in range(0, len(keys), 100):
-                    r = self._post("/v1/state/get_many", {"namespace": list(namespace), "keys": keys[i : i + 100]})
+                    r = self._post("/v1/state/get_many", {"namespace": _levels(namespace), "keys": keys[i : i + 100]})
                     out.extend(r["items"])
                 return out
             except OliviaDbError as e:
@@ -1596,7 +1933,7 @@ class OliviaDbClient:
         return [self.state_get(namespace, k) for k in keys]
 
     def state_delete(self, namespace: list[str], key: str | None = None, prefix: bool = False) -> int:
-        r = self._post("/v1/state/delete", {"namespace": list(namespace), "key": key, "prefix": prefix or None})
+        r = self._post("/v1/state/delete", {"namespace": _levels(namespace), "key": key, "prefix": prefix or None})
         return int(r["deleted"])
 
     def state_clear(self, namespace: list[str]) -> int:
@@ -1606,7 +1943,7 @@ class OliviaDbClient:
         deleted. A server that refuses the argument (422, ``unknown argument``) gets one request per
         document instead, which is not atomic."""
         try:
-            return int(self._post("/v1/state/delete", {"namespace": list(namespace), "all": True})["deleted"])
+            return int(self._post("/v1/state/delete", {"namespace": _levels(namespace), "all": True})["deleted"])
         except OliviaDbError as e:
             if not (e.status == 422 and "unknown argument" in str(e)):
                 raise
@@ -1627,7 +1964,7 @@ class OliviaDbClient:
         """``{"items": [...], "next": cursor | None}``: pass ``next`` as ``after`` for the next page."""
         return self._post(
             "/v1/state/list",
-            {"namespace": list(namespace), "after": after, "limit": limit, "reverse": reverse or None},
+            {"namespace": _levels(namespace), "after": after, "limit": limit, "reverse": reverse or None},
         )
 
     def iter_state_list(
@@ -1664,8 +2001,8 @@ class OliviaDbClient:
         return self._post(
             "/v1/state/namespaces",
             {
-                "prefix": prefix,
-                "suffix": suffix,
+                "prefix": None if prefix is None else _levels(prefix, "prefix"),
+                "suffix": None if suffix is None else _levels(suffix, "suffix"),
                 "max_depth": max_depth,
                 "limit": limit,
                 "offset": offset or None,
@@ -1730,7 +2067,7 @@ class OliviaDbClient:
         return self._post(
             "/v1/state/search",
             {
-                "namespace_prefix": list(namespace_prefix),
+                "namespace_prefix": _levels(namespace_prefix, "namespace_prefix"),
                 "query": query,
                 "vector": vector,
                 "filter": filter,

@@ -8,6 +8,7 @@ server is tested in the core (tests/codegen_python.rs)."""
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import sys
 import unittest
@@ -39,6 +40,7 @@ from oliviadb.dsl import (
     decode,
     default_of,
     encode_fields,
+    json_default,
     to_json,
 )
 
@@ -158,6 +160,16 @@ class DslTest(unittest.TestCase):
 
 
 class EvolutionTest(unittest.TestCase):
+    def test_a_name_numbered_elsewhere_needs_the_models_layout(self) -> None:
+        # spec/sdk-dsl.md 1: a name under another number is read only when the server has the
+        # model's layout; else the schema was numbered in two places (schema.md 4.22).
+        model = [(number, name, ty) for number, name, ty in ACCOUNT.numbered]
+        (first, second) = model[:2]
+        server = [(first[0], second[1], first[2]), (second[0], first[1], second[2])]
+        v = {"type": "Account", "layout": "sha256:server", "fields": {first[1]: "1", second[1]: "a"}}
+        with self.assertRaisesRegex(SchemaMismatchError, f"field {first[0]} in the generated code"):
+            adapt(ACCOUNT, v, lambda layout: server if layout == "sha256:server" else None)
+
     def test_an_older_layout_is_read_by_field_number(self) -> None:
         # Written: balance under an older name, kind with one member less, a field the model lacks;
         # the model adds field 5 (spec/schema.md 4.5: a new field reads as its type's default).
@@ -331,6 +343,17 @@ class CutTreeTest(unittest.TestCase):
         self.assertEqual(made.key(), ("key", "S%201"))
         with self.assertRaisesRegex(ValueError, "no typed key"):
             Ref("S%201").key()
+
+
+class VariantJsonTest(unittest.TestCase):
+    def test_the_json_of_a_variant_says_which_case_it_is(self) -> None:
+        """OliviaDB/oliviadb#262. The case is the discriminator's value, keyed by the field's own name
+        (spec sdk-dsl.md 4: ``{ kind: "retail", birthDate }`` in TypeScript)."""
+        for kind, want in ((KindA(x="v"), {"kind": "a", "x": "v"}), (KindB(), {"kind": "b"})):
+            a = Account(number="1", balance=Decimal("2.50"), kind=kind)
+            got = json.loads(json.dumps(a, default=json_default))
+            self.assertEqual(got["kind"], want)
+            self.assertEqual(got["balance"], "2.50")
 
 
 if __name__ == "__main__":

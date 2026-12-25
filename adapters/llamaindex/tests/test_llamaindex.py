@@ -187,10 +187,14 @@ class ThreadOnly(unittest.TestCase):
         c.remember(a, f"The secret pet is {word}.", uuid.uuid4().hex)
         c.remember(b, "Something unrelated about tea.", uuid.uuid4().hex)
         ask = [msg("user", f"What is {word}?")]
-        loose = OliviaDBMemoryBlock(client=c, thread=b)
+        loose = OliviaDBMemoryBlock(client=c, thread=b, thread_only=False)
         self.assertIn(word, asyncio.run(loose._aget(ask)))
-        strict = OliviaDBMemoryBlock(client=c, thread=b, thread_only=True)
+        # A thread given: only it, unless asked otherwise.
+        strict = OliviaDBMemoryBlock(client=c, thread=b)
+        self.assertIn("<memory-data>", asyncio.run(loose._aget(ask)))  # recalled text is marked as data
         self.assertNotIn(word, asyncio.run(strict._aget(ask)))
+        # No thread given: the block has none of its own to keep to.
+        self.assertIn(word, asyncio.run(OliviaDBMemoryBlock(client=c)._aget(ask)))
 
 
 class StepIds(unittest.TestCase):

@@ -5,10 +5,11 @@ annotation is an error, as on the blocking side."""
 
 from __future__ import annotations
 
-from typing import Any
+from decimal import Decimal
+from typing import Any, assert_type
 
 from oliviadb.aio import AsyncDb
-from oliviadb.dsl import Db, Listable, Many, Page, Unique
+from oliviadb.dsl import Db, Listable, Many, Page, SumField, Unique
 from oliviadb.dsl import LookupHit as Hit
 
 
@@ -39,3 +40,11 @@ def orders(adb: AsyncDb, db: Db, notes: Notes) -> None:
     db.list(notes, order="desc")
     db.list(notes, order="descending")  # type: ignore[call-overload]
     adb.list(notes, order="descending")  # type: ignore[call-overload]
+
+
+async def totals(adb: AsyncDb, db: Db, notes: Notes, size: SumField[Note, int], price: SumField[Note, Decimal]) -> None:
+    """OliviaDB/oliviadb#262: a sum has the field's type, as ``min`` and ``max`` do."""
+    assert_type(db.sum(notes, size), int | None)
+    assert_type(db.sum(notes, price), Decimal | None)
+    assert_type(await adb.sum(notes, size), int | None)
+    assert_type(await adb.sum(notes, price), Decimal | None)

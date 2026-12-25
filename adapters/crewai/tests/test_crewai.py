@@ -184,5 +184,18 @@ class CrewMemory(unittest.TestCase):
         self.assertEqual([h.record.scope for h in m2.recall("build server", depth="shallow")], ["/customers/acme"])
 
 
+class EmptyScopeLevel(unittest.TestCase):
+    def test_an_empty_level_of_a_scope_is_an_error_never_dropped(self):
+        from oliviadb_crewai import OliviaDBStorage
+
+        # No server: the refusal comes before any request.
+        storage = OliviaDBStorage(None)
+        for scope in ("/teams/", "teams//x", "teams/ /x", "//"):
+            with self.assertRaisesRegex(ValueError, "empty level", msg=scope):
+                storage.search([1.0], scope_prefix=scope)
+        self.assertEqual(storage._prefix("/teams/ann"), ["crewai", "memory", "teams", "ann"])
+        self.assertEqual(storage._prefix("/"), ["crewai", "memory"])
+
+
 if __name__ == "__main__":
     unittest.main()

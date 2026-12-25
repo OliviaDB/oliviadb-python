@@ -24,6 +24,14 @@ aggregate Vault {
   3 secret: decimal(9,2)
 }
 
+// A field the profile masks and may write around: putting back what was read is refused
+// (422 `masked-value`), a patch of the other fields is not.
+aggregate Account {
+  key id: string(16)
+  1 label: string(40)
+  2 secret: string(32) optional
+}
+
 index book_by_isbn on Shelf/Book(isbn) unique
 
 profile sdk for service "sdk-agent" {
@@ -38,6 +46,12 @@ profile sdk for service "sdk-agent" {
   list   Vault limit 100
   insert Vault
   mask   Vault.secret redact
+  get    Account/{id}
+  insert Account
+  update Account/{id}
+  list   Account limit 100
+  delete Account/{id}
+  mask   Account.secret redact
   insert Shelf
   insert Shelf/{id}/Book
   insert Shelf/{id}/Log

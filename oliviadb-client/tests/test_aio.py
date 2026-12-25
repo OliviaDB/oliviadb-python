@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from oliviadb.aio import AsyncDb
-from oliviadb.dsl import Insertable, Path, Txn
+from oliviadb.dsl import Db, Insertable, Path, Txn
 from test_typed_grants import NODE, SHELF, FakeNative, Rows, Shelves
 
 COLL = Shelves(Path.root("Shelf"), SHELF)
@@ -114,19 +114,19 @@ class AsyncDbTest(unittest.IsolatedAsyncioTestCase):
         # OliviaDB/oliviadb#351: AsyncDb copied TXN_RETRIES at import; Db read it at the call.
         import oliviadb.dsl as dsl
         from oliviadb import OliviaDbError
+        from test_txn_reads import GET, Fake
 
-        class Conflict(FakeNative):
+        class Conflict(Fake):
             def txn(self, body: Any) -> tuple[int, Any]:
                 self.txns.append(body)
                 raise OliviaDbError(412, {"title": "precondition failed"})
 
-        n = Conflict()
-        adb = AsyncDb(n)
+        adb = AsyncDb(Db(Conflict()))
         seen: list[int] = []
 
         async def f(t: Txn) -> None:
             seen.append(t.attempt)
-            t.ops.append({"op": "unchanged", "path": "/Note/a", "since": t.attempt})  # read afresh each run
+            await t.read_async(GET)  # read afresh each run
 
         old = dsl.TXN_RETRIES
         dsl.TXN_RETRIES = 0

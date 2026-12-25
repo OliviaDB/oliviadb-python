@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Against a real oliviadb-server: OLIVIADB_SERVER_URL and OLIVIADB_API_KEY (memory profile) and
-OLIVIADB_ADMIN_KEY (admin profile) name a running server; skipped otherwise."""
+OLIVIADB_ADMIN_KEY (admin scope) name a running server; skipped otherwise."""
 
 import os
 import sys
@@ -67,7 +67,7 @@ class ClientTest(unittest.TestCase):
             OliviaDbClient(URL, api_key="wrong").recall("x", 100)
         self.assertEqual(e.exception.status, 401)
         self.assertFalse(e.exception.retryable)
-        # A key without the admin profile is refused an admin route (when the server was
+        # A key without the admin scope is refused an admin route (when the server was
         # given one: a server with a single key, as a Docker image, has none).
         if os.environ.get("OLIVIADB_API_KEY") != os.environ.get("OLIVIADB_ADMIN_KEY"):
             with self.assertRaises(OliviaDbError) as e:

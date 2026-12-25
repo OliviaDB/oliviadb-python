@@ -29,10 +29,10 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.13
+docker run -d --name oliviadb-quickstart -p 8443:8443 -v oliviadb-quickstart-data:/data ghcr.io/oliviadb/oliviadb:0.7.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
-docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
-export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key)
+docker cp oliviadb-quickstart:/data/tls/server.pem oliviadb-ca.pem
+export OLIVIADB_API_KEY=$(docker exec oliviadb-quickstart cat /data/api-key)
 python3 -m venv .venv && . .venv/bin/activate
 pip install oliviadb
 ```
@@ -68,7 +68,8 @@ in JSON (the HTTP route's status and answer); agent memory and state stay on HTT
 ```python
 from oliviadb.native import NativeClient
 
-# TLS (the image's native port, OLIVIADB_NATIVE=1); ca_file for its self-signed certificate.
+# Requires a server started with OLIVIADB_NATIVE=1, -p 7655:7655, and a schema declaring Shelf
+# (for example, tools/sdk.olv). Pass ca_file for the image's self-signed certificate.
 with NativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliviadb-ca.pem") as db:
     for n in db.get("Shelf/s1", {"tree": "true"}).nodes():
         print(n.desc.type_name, n.str(n.desc.field("label")))
@@ -78,8 +79,8 @@ with NativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliv
 
 | Object | Share across threads? | How many | Closing, reconnecting |
 |---|---|---|---|
-| `OliviaDbClient` (HTTP) | yes | one per process | `close()` or `with` ends the client and closes its idle connections; it keeps up to 8 per node alive (HTTP keep-alive, `pool_size`; 0: a connection per request; a node reached through the environment's proxy uses `urllib`, one connection per request), so a request does not pay a TCP and TLS handshake; the next request after a server restart connects again; with several nodes it fails over; a write that was sent and got no answer is never sent again (`OutcomeUnknownError`) |
-| `NativeClient` | yes: each request travels on its own stream and gets its own answer | one per process (per server); a few when many threads issue small reads in a tight loop | `close()` or `with` (a client nobody holds is closed when collected); a PING every 60 s keeps it open through quiet periods (`keepalive(seconds)`); one that ended is not reconnected by `NativeClient` (requests raise `UnavailableError`, `closed` is true); `ReconnectingNativeClient` connects again by itself, trying the nodes in order (`ReconnectingNativeClient.tcp(["db1:7000", "db2:7000"], "token", key)`): it sends again a request that never left and a read, never a write that was sent (`OutcomeUnknownError`: read before you write again); a request waits 30 s (`timeout(seconds)`) |
+| `OliviaDbClient` (HTTP) | yes | one per process | `close()` or `with` ends the client and closes its idle connections; it keeps up to 8 per node alive (HTTP keep-alive, `pool_size`; 0: a connection per request; a node reached through the environment's proxy uses `urllib`, one connection per request), so a request does not pay a TCP and TLS handshake; the next request after a server restart connects again; with several nodes it fails over; a write that was sent and got no answer is sent again only under an idempotency key (else `OutcomeUnknownError`) |
+| `NativeClient` | yes: each request travels on its own stream and gets its own answer | one per process (per server); a few when many threads issue small reads in a tight loop | `close()` or `with` (a client nobody holds is closed when collected); a PING every 60 s keeps it open through quiet periods (`keepalive(seconds)`); one that ended is not reconnected by `NativeClient` (requests raise `UnavailableError`, `closed` is true); `ReconnectingNativeClient` connects again by itself, trying the nodes in order (`ReconnectingNativeClient.tcp(["db1:7000", "db2:7000"], "token", key)`): it sends again a request that never left and a read, never a write that was sent without an idempotency key (`OutcomeUnknownError`: read before you write again); a request waits 30 s (`timeout(seconds)`) |
 | `Db` (typed) | yes | one per process, over one of the two clients | its client's |
 | the `Txn` of `Db.txn` | no: one function call collects it and it is sent when the function returns | one per transaction | sent with the transaction |
 | `Changes`, `watch_stream` | one thread reads it | one per watch | `close()` cancels it, from any thread, and wakes a `next()` that is waiting |
@@ -98,9 +99,9 @@ one connection, no worker thread.
 ```python
 from oliviadb.native_async import AsyncNativeClient
 
-async with await AsyncNativeClient.connect_tcp("localhost", 7655, "token", api_key) as db:
+async with await AsyncNativeClient.connect_tls("localhost", 7655, "token", api_key, ca_file="oliviadb-ca.pem") as db:
     rows = await db.get("Shelf/s1", {"tree": "true"})  # the same Rows as NativeClient
-    async with db.changes(["Shelf/**"], "now") as changes:  # cancelled on the server when left
+    async with db.changes(["Shelf/*"], "now") as changes:  # cancelled on the server when left
         async for change in changes:
             print(change.to_json())
 ```
@@ -184,7 +185,7 @@ A change stream waits for the server's acknowledgement: `NativeClient.changes`, 
 | `oliviadb-client/` | distribution `oliviadb`, `import oliviadb` (`oliviadb.OliviaDbClient`): memory (remember, recall, feedback), paths, agent state, native aggregates, change streams; a list of node URLs with failover to the primary |
 | `oliviadb-embedded/` | distribution `oliviadb-embedded`: the wheels carry `liboliviadb_embedded_ffi`, which `oliviadb.embedded` (`Embedded`, `EmbeddedClient`) loads: the aggregate engine in the process for tests and tools, no server; `pip install "oliviadb[embedded]"` ([its README](oliviadb-embedded/README.md)) |
 | `oliviadb-dli/` | distribution `oliviadb-dli`, `import oliviadb_dli`: DL/I calls on OliviaDB's DL/I library (schedule a PSB, GU/GN/ISRT/REPL/DLET with SSAs, PCB masks). Its wheels carry `liboliviadb_dli`; wheel and library are Apache-2.0 ([its README](oliviadb-dli/README.md)) |
-| `adapters/` | LangGraph, LlamaIndex, CrewAI, Google ADK, OpenAI Agents, Microsoft Agent Framework, a Mem0-compatible API; `bench/paths.py` compares the adapter paths with the direct API |
+| `adapters/` | LangChain (`langchain-oliviadb`), LangGraph, LlamaIndex, CrewAI, Google ADK, OpenAI Agents, Microsoft Agent Framework, PydanticAI, Haystack, Strands, Claude Agent SDK, Agno, AG2, Memori, and a Mem0-compatible API; `bench/paths.py` compares the adapter paths with the direct API |
 | `docs/adapters.md` | what each adapter maps and how it was measured |
 
 The contract is the network API of the specification repository (`oliviadb-spec`,
@@ -216,18 +217,18 @@ change stream (`watch`) is not available in process (`NotImplementedError`): use
 `oliviadb.testing.OliviaDbContainer` runs the server with your schema and keys in a Docker container (the
 `docker` command, no other package): a client of each protocol per principal, `restart_with`, `cli`,
 restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a test (the core's
-[testing page](https://olivia-db.com/testing/) has the details):
+[testing page](https://docs.olivia-db.com/latest/testing/) has the details):
 
 ```python
 from oliviadb.testing import OliviaDbContainer
 
 # 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.13", schema="ledger.olv", keys={"teller": {}}).start()
+db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", schema="ledger.olv", keys={"teller": {}}).start()
 
 # 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 #    thrown away when the server ends. restart_with is refused.
 fast = OliviaDbContainer(
-    "ghcr.io/oliviadb/oliviadb:0.6.13", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
+    "ghcr.io/oliviadb/oliviadb:0.7.0", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
 ).start()
 ```
 
@@ -249,11 +250,11 @@ session fixtures `oliviadb_container` (the image in `OLIVIADB_IMAGE`; skipped wi
    from oliviadb.testing import OliviaDbServer
 
    with OliviaDbServer(name="ledger-it-1", port_range=(21100, 21200), schema="ledger.olv", principal="teller") as srv:
-       http = srv.http()
+       with srv.http() as http:
+           ...
    ```
 
-   There is no embedded mode for aggregates in Python (the engine is the server's, in Rust); the in-process mode is the
-   Rust crate `oliviadb-embedded`.
+   For in-process aggregates with no server process at all, use `oliviadb.embedded` (see [Embedded aggregates](#embedded-aggregates) above).
 
 ## Checks
 

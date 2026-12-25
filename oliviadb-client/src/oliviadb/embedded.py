@@ -17,7 +17,9 @@ The engine is the C library ``liboliviadb_embedded_ffi`` (C ABI version 1, heade
 ``OLIVIADB_EMBEDDED_TARGET`` (a cargo target directory of the core: ``release/``). A refusal of a request
 raises the ``OliviaDbError`` subclass the HTTP client raises; a failure of the library itself (not found,
 another ABI version, a refused schema, a closed store) is an :class:`EmbeddedError`, a client-side
-``OliviaDbError`` with status 0. The change stream (``watch``) is not available in process."""
+``OliviaDbError`` with status 0. The change stream (``watch``; raises ``NotImplementedError``) and
+the agent memory and state routes (404 ``not-found``, ``NotFoundError``) are not available in
+process."""
 
 from __future__ import annotations
 
@@ -31,7 +33,7 @@ import threading
 from collections.abc import Callable
 from typing import Any, cast
 
-from . import OliviaDbClient, OliviaDbError
+from . import NotSupportedError, OliviaDbClient, OliviaDbError, _Handle
 from . import _Stream as _HttpStream
 
 __all__ = ["ABI_VERSION", "Embedded", "EmbeddedClient", "EmbeddedError", "available", "library_path"]
@@ -49,6 +51,7 @@ class EmbeddedError(OliviaDbError):
 
     def __init__(self, message: str) -> None:
         super().__init__(0, {"type": "about:blank", "detail": message, "retryable": False})
+        self.args = (message,)  # no "0 about:blank:" in front: there was no request
 
 
 _NO_STREAM = "the change stream (watch) is not available in process: use OliviaDbServer or the container"
@@ -72,7 +75,9 @@ def library_path() -> pathlib.Path:
         return pathlib.Path(target) / "release" / _libname()
     raise EmbeddedError(
         f"oliviadb embedded: no {_libname()} found. `pip install oliviadb-embedded` brings it on Linux x86_64 "
-        "and aarch64 with glibc 2.28 or later and on macOS; elsewhere there is no wheel for the platform: set "
+        "and aarch64 with glibc 2.28 or later and on macOS; there is no wheel for other platforms, musl (Alpine) "
+        "among them: use a glibc-based image (Debian, Ubuntu, UBI), or run the OliviaDB server (container "
+        "image ghcr.io/oliviadb/oliviadb) and reach it with a network client. Elsewhere set "
         "OLIVIADB_EMBEDDED_LIB to the file, or OLIVIADB_EMBEDDED_TARGET to a cargo target directory of the core "
         "built with `cargo build --release -p oliviadb-embedded-ffi`"
     )
@@ -291,7 +296,12 @@ class EmbeddedClient(OliviaDbClient):
         headers: dict[str, str] | None = None,
         stream: bool = False,
         resend: bool | None = None,
+        txn: _Handle | None = None,
     ) -> tuple[int, dict[str, Any]] | _HttpStream:
+        # No answer is lost in process: no handle is made. A transaction's own is in its body; the
+        # header of a one-node write cannot be passed on.
+        if txn is not None and txn.given and txn.one_node is not None:
+            raise NotSupportedError(422, {"type": "not-supported", "detail": "give the handle to a transaction"})
         if stream or path.startswith("/v1/changes"):
             raise NotImplementedError(_NO_STREAM)
         if self._closed:

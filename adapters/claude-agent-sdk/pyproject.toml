@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oliviadb-claude-agent-sdk"
+version = "0.7.0"
+description = "Claude Agent SDK SessionStore (session transcripts) backed by OliviaDB"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
+# Built and tested against claude-agent-sdk 0.2.200 (requirements-test.txt).
+dependencies = ["oliviadb>=0.7.0", "claude-agent-sdk>=0.2.200,<1"]
+
+[project.urls]
+Homepage = "https://olivia-db.com/"
+Documentation = "https://docs.olivia-db.com/latest/framework-adapters/"
+Source = "https://github.com/OliviaDB/oliviadb-python"
+Changelog = "https://github.com/OliviaDB/oliviadb-python/blob/main/CHANGELOG.md"
+Issues = "https://github.com/OliviaDB/oliviadb/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+oliviadb_claude_agent_sdk = ["py.typed"]

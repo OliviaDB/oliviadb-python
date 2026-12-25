@@ -37,6 +37,7 @@ async def main():
         session_id="user-1",
         chat_store=OliviaDBChatStore(client, root=("llamaindex", "assistant")),
         memory_blocks=[OliviaDBMemoryBlock(client=client, thread="assistant")],
+        insert_method="user",  # recalled text stays out of the system message
     )
     await memory.aput(ChatMessage(role="user", content="I play the cello on Sundays."))
     print(await memory.aget())
@@ -45,9 +46,23 @@ async def main():
 asyncio.run(main())
 ```
 
+**One key for several people shares their memory: each of them can get the facts the others told
+the agent.** `thread` only ranks recall. Give each person a key with a `principal` of its own:
+
+```python
+ann = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_KEY_ANN"], ca_file="oliviadb-ca.pem")
+ben = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_KEY_BEN"], ca_file="oliviadb-ca.pem")
+```
+
 ## Ids
 
 An empty id is accepted, as in the framework's own stores: the server refuses an empty namespace component, so `""` is stored as `~` and an id that begins with `~` is stored with one more `~` in front. Data that 0.5.5 stored under an id that begins with exactly one `~` (stored as it was) is moved to that name the first time the id is used; an id that begins with `~~`, or is `~`, is not moved (its stored name cannot be told from another id's).
+
+## Recalled text is data
+
+What is recalled can hold words that other people wrote. The block returns it between `<memory-data>` markers after a line saying that it is data. Where it goes is decided by LlamaIndex: by default a `Memory` puts the blocks into the system message, so pass `insert_method="user"` to `Memory.from_defaults` to keep recalled text out of it. This lowers the weight of an instruction hidden in such text; it does not stop a model from following it, so do not give an agent that reads memory more rights than you would give its users.
+
+By default a recall can bring episodes and facts of every thread of the API key: the thread only favours its own. Where one key serves several people, set `thread_only=True` on the block (facts carry no thread and are then not recalled), or give each person a key with a `principal` of its own, which is the only full separation.
 
 ## Links
 

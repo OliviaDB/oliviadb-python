@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from oliviadb.dsl import (
+    PRESENT,
     Cmp,
     Db,
     F,
@@ -91,12 +92,24 @@ class SilentDataTest(unittest.TestCase):
             ],
         )
 
-    def test_check_refuses_a_none_and_an_empty_cmp(self) -> None:
-        with self.assertRaisesRegex(RequestRefusedError, "overdraft is None"), self.db.txn() as t:
-            t.check(self.node, {"overdraft": None})  # type: ignore[arg-type]
+    def test_check_refuses_a_none_on_a_required_field_and_an_empty_cmp(self) -> None:
+        with self.assertRaisesRegex(RequestRefusedError, "balance is None"), self.db.txn() as t:
+            t.check(self.node, {"balance": None})  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
             Cmp()
         self.assertEqual(self.n.txns, [])
+
+    # ---- #280 ----
+    def test_check_of_none_on_an_optional_field_asks_that_it_is_absent(self) -> None:
+        # spec/schema.md 3: {"f": null} holds when it is absent, {"f": {"ne": null}} when it has a value.
+        # Sent, not skipped: the guard of #338 is not lost.
+        with self.db.txn() as t:
+            t.check(self.node, {"overdraft": None})
+            t.check(self.node, {"overdraft": PRESENT})
+        self.assertEqual(
+            [op["where"] for op in self.n.txns[0]["ops"]],
+            [{"overdraft": None}, {"overdraft": {"ne": None}}],
+        )
 
     # ---- #339 ----
     def test_update_checked_refuses_a_change_of_the_key_or_path(self) -> None:

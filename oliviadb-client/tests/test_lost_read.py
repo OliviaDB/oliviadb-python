@@ -18,10 +18,14 @@ from collections.abc import Callable
 from typing import Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from oliviadb import OliviaDbClient, OutcomeUnknownError, UnavailableError, _is_read
+from oliviadb import OliviaDbClient, OutcomeUnknownError, UnavailableError, _is_read, v2
 
 #: The ``POST`` routes of the API description that change something.
 WRITES = {
+    "/mcp",
+    "/v1/feedback/",
+    "/v1/memories/",
+    "/v3/memories/add/",
     "/v1/admin/aggregates/erase",
     "/v1/admin/aggregates:erase",
     "/v1/admin/bulk/load",
@@ -78,6 +82,15 @@ READS = [
 ]
 
 
+class CustomerKey:
+    """A key as generated version 2 code has it."""
+
+    TPATH = "Customer"
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"id": "1"}
+
+
 class Node:
     """A plain HTTP server that reads each request, and either answers ``{"ok": true}`` or resets the
     connection without an answer."""
@@ -115,9 +128,13 @@ class Node:
             n = re.search(rb"(?i)content-length: (\d+)", head)
             while n and len(rest) < int(n[1]):
                 rest += s.recv(65536)
-            self.paths.append(head.split(b" ")[1].decode())
-            if self.answers:
-                body = json.dumps({"ok": True, "items": [], "namespaces": []}).encode()
+            path = head.split(b" ")[1].decode()
+            # A write asks for the capabilities first (transaction handles): answered, not counted.
+            caps = path == "/v1/capabilities"
+            if not caps:
+                self.paths.append(path)
+            if self.answers or caps:
+                body = json.dumps({"ok": True, "items": [], "namespaces": [], "features": ["txn.id"]}).encode()
                 head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
                 s.sendall(head + b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
             else:
@@ -175,6 +192,24 @@ class LostRead(unittest.TestCase):
                 with contextlib.suppress(KeyError, TypeError, ValueError):
                     call(self.client(down, up))
                 self.assertEqual(len(up.paths), 1, down.paths)
+
+    def test_the_reads_of_api_2(self) -> None:
+        read = v2.Find("Customer", ("id",), ("1",), lambda n: n)
+        calls: dict[str, Callable[[v2.Db], Any]] = {
+            "get": lambda db: db.get(None, CustomerKey()),
+            "get_versioned": lambda db: db.get_versioned(None, CustomerKey()),
+            "get_many": lambda db: db.get_many(None, [CustomerKey()]),
+            "lookup": lambda db: db.lookup(None, "by_id", "1"),
+            "find": lambda db: db.find(read),
+            "outcome": lambda db: db.outcome("h"),
+        }
+        for name, call in calls.items():
+            with self.subTest(name=name):
+                down, up = self.node(False), self.node(True)
+                # The stand-in answer has no members of the real one.
+                with contextlib.suppress(Exception):
+                    call(v2.Db(self.client(down, up)))
+                self.assertEqual((len(down.paths), len(up.paths)), (1, 1), down.paths)
 
     def test_a_write_is_not_sent_again(self) -> None:
         for template in sorted(WRITES):

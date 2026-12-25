@@ -175,10 +175,6 @@ class QueryTest(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class AggregateTest(unittest.TestCase):
     """OliviaDB/oliviadb#114: ``sum``, ``min`` and ``max`` send ``aggregate=OP:FIELD`` and combine the
     pages (core spec/native-protocol.md 4.7: the sum of the pages' sums, the least of their minimums)."""
@@ -339,3 +335,7 @@ class FoldedAggregateTest(unittest.TestCase):
 
         with self.assertRaisesRegex(DecodeError, "did not advance"):
             Db(Stuck(10, lambda i: "1")).sum(self.notes, SumField("qty", c_int))  # type: ignore[arg-type]
+
+
+if __name__ == "__main__":
+    unittest.main()

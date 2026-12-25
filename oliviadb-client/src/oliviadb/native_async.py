@@ -33,6 +33,7 @@ import concurrent.futures
 import contextlib
 import functools
 import json
+import random
 import ssl
 import threading
 import time
@@ -40,19 +41,23 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from typing import Any, TypeVar
 
 from . import (
+    RETRY_FOR,
     OliviaDbError,
     ReconnectEvent,
     RequestEvent,
     RequestHooks,
     TraceparentSource,
     _add_listener,
+    _before_tls,
     _call_hooks,
+    _closed,
     _emit,
     _logging,
     _outcome_unknown,
     _remove_listener,
     _traceparent_of,
     _unavailable,
+    _warn_clear_text,
 )
 from ._tls import client_context
 from .native import (
@@ -61,6 +66,8 @@ from .native import (
     _AUTH_OK,
     _CANCEL,
     _CHANGE,
+    _CREDIT,
+    _CREDIT_FEATURE,
     _DESCRIBE,
     _END,
     _ERROR,
@@ -68,6 +75,7 @@ from .native import (
     _HELLO,
     _JSON,
     _MORE,
+    _OVERFLOW,
     _PING,
     _READY,
     _REQUEST,
@@ -76,7 +84,9 @@ from .native import (
     _STARTED,
     _UNDESCRIBE,
     BUSY_RETRY_FOR,
+    CHANGE_BUFFER_WITHOUT_CREDIT,
     CONNECT_TIMEOUT,
+    DEFAULT_CHANGE_CREDIT,
     KEEPALIVE,
     REQUEST_TIMEOUT,
     Change,
@@ -85,20 +95,28 @@ from .native import (
     NativeProtocolError,
     Rows,
     _answered,
+    _carrying,
+    _check_length,
     _Closed,
     _describe,
     _frame,
+    _Grant,
     _head,
     _is_busy,
     _lost,
     _lp,
     _mutating,
+    _overflow,
     _problem,
     _Rd,
+    _require_txn_ids,
+    _TlsAlert,
     _txn_params,
     _varint,
+    _write_params,
     find_params,
 )
+from .txnid import CAPABILITY, new_txn_id, op_paths
 
 __all__ = ["AsyncChanges", "AsyncNativeClient", "ReconnectingAsyncNativeClient"]
 
@@ -120,7 +138,8 @@ def _retry_busy(f: Callable[..., Awaitable[_T]]) -> Callable[..., Awaitable[_T]]
             except OliviaDbError as e:
                 if not _is_busy(e) or time.monotonic() + pause > deadline:
                     raise
-            await asyncio.sleep(pause)
+            # From the upper half of the pause: callers refused together do not come back together.
+            await asyncio.sleep(random.uniform(pause / 2, pause))
             pause = min(pause * 2, 1.0)
 
     return run
@@ -173,9 +192,12 @@ class AsyncNativeClient:
         self._streams: dict[int, asyncio.Queue[Any]] = {}
         self._next = 3
         self._closed: str | None = None
+        self._where = ""  # ``host:port: `` of the server, for the text of errors
         self._max_frame = 1 << 20
         self._max_streams = 1024
         self._change_started = False
+        self._credit = False
+        self._txn_ids = False  # the server has ``txn.id`` (spec 4.15)
         self._slots = asyncio.Semaphore(1024)
         self._timeout: float | None = REQUEST_TIMEOUT
         self._busy_for = BUSY_RETRY_FOR
@@ -248,8 +270,13 @@ class AsyncNativeClient:
             except ssl.SSLError as e:
                 raise NativeConnectError.failed(f"{where}: TLS handshake: {e}", e) from e
             except OSError as e:
-                raise NativeConnectError(f"{where}: {e}") from e
+                step = "TLS handshake: " if ctx is not None and not _before_tls(e) else ""
+                said = f"connection refused ({e})" if isinstance(e, ConnectionRefusedError) else str(e)
+                raise NativeConnectError(f"{where}: {step}{said}") from e
+            if ctx is None:
+                _warn_clear_text(host)
             c = cls(reader, writer, timeout)
+            c._where = f"{where}: "
             try:
                 if ctx is not None:
                     got = writer.get_extra_info("ssl_object").selected_alpn_protocol()
@@ -257,10 +284,11 @@ class AsyncNativeClient:
                         raise NativeConnectError(f"{where}: the server selected ALPN {got or 'none'}, not {_ALPN}")
                 try:
                     await c._handshake(scheme, credential)
-                except NativeConnectError:
-                    raise
+                except NativeConnectError as e:
+                    raise NativeConnectError(f"{where}: {e.detail}", bool(e.retryable)) from e
                 except OSError as e:
-                    hint = "" if ctx is not None else " (is this a TLS port? use connect_tls)"
+                    plain = ctx is None and not isinstance(e, _TlsAlert)
+                    hint = " (is this a TLS port? use connect_tls)" if plain else ""
                     raise NativeConnectError.failed(f"{where}: the handshake failed: {e}{hint}", e) from e
             except BaseException:
                 writer.close()
@@ -270,7 +298,9 @@ class AsyncNativeClient:
         try:
             c = await asyncio.wait_for(connect(), timeout or None)
         except asyncio.TimeoutError as e:
-            raise NativeConnectError(f"{where}: no connection and handshake within {timeout or 0:g} s") from e
+            raise NativeConnectError(
+                f"{where}: timed out: no connection and handshake within {timeout or 0:g} s"
+            ) from e
         c._tasks = [
             asyncio.create_task(c._read(), name="oliviadb-native-reader"),
             asyncio.create_task(c._ping(), name="oliviadb-native-keepalive"),
@@ -284,11 +314,15 @@ class AsyncNativeClient:
             if not e.partial:
                 return None
             raise OSError("the connection ended inside a frame") from None
+        if h[:2] == b"\x15\x03":  # no frame is that long: a TLS alert record
+            raise _TlsAlert("the peer answered with a TLS alert")
         n = int.from_bytes(h, "big")
         if n < 6:
             raise NativeProtocolError("a frame shorter than its header")
         try:
-            f = await self._reader.readexactly(n)
+            head = await self._reader.readexactly(2)
+            _check_length(n, head[0], head[1], self._max_frame)
+            f = head + await self._reader.readexactly(n - 2)
         except asyncio.IncompleteReadError:
             raise OSError("the connection ended inside a frame") from None
         return f[0], f[1], f[2:]
@@ -298,7 +332,7 @@ class AsyncNativeClient:
             b"\x00\x01\x00\x01"
             + _varint(2)
             + _lp(b"client")
-            + _lp(b"oliviadb-python 0.6.13")
+            + _lp(b"oliviadb-python 0.7.0")
             # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
             + _lp(b"change_started")
             + _lp(b"1")
@@ -326,6 +360,9 @@ class AsyncNativeClient:
                         self._max_streams = int(v)
                     if k == "change_started":
                         self._change_started = v == "1"
+                    if k == "features":
+                        self._credit = _CREDIT_FEATURE in v.split(",")
+                        self._txn_ids = CAPABILITY in v.split(",")
         self._slots = asyncio.Semaphore(self._max_streams)
 
     # ---- the connection's tasks ----
@@ -367,7 +404,7 @@ class AsyncNativeClient:
     def _shut(self, why: str) -> None:
         """Ends the connection: the reason (the first stays), waiting requests told."""
         if self._closed is None:
-            self._closed = why
+            self._closed = self._where + why
         for q in list(self._streams.values()):
             q.put_nowait(_Closed(self._closed, True))
         for _ in range(self._max_streams):
@@ -432,11 +469,11 @@ class AsyncNativeClient:
             )
             self._shut(why)
             if mutating:
-                raise _outcome_unknown(f"the request could not be sent: {why}") from e
-            raise _unavailable(f"the request could not be sent: {why}") from e
+                raise _outcome_unknown(f"{self._where}the request could not be sent: {why}") from e
+            raise _unavailable(f"{self._where}the request could not be sent: {why}") from e
 
     async def _send(
-        self, route: int, path: str, params: Mapping[str, str], body: bytes
+        self, route: int, path: str, params: Mapping[str, str], body: bytes, bound: int | None = None
     ) -> tuple[int, asyncio.Queue[Any]]:
         b = bytes([route]) + _lp(path.encode()) + _varint(len(params))
         for k in sorted(params):
@@ -466,10 +503,12 @@ class AsyncNativeClient:
                 "on this connection (max_streams of READY)"
             ) from None
         if self._closed is not None:
-            raise _unavailable(f"the connection is closed: {self._closed}")
+            raise _closed(
+                f"the connection is closed: {self._closed}; connect again (or use ReconnectingAsyncNativeClient)"
+            )
         s = self._next
         self._next += 2
-        q: asyncio.Queue[Any] = asyncio.Queue()
+        q: asyncio.Queue[Any] = asyncio.Queue() if bound is None else _AsyncChangeQueue(bound)
         self._streams[s] = q
         try:
             await self._write(_frame(_REQUEST, s, b), _mutating(route, params))
@@ -488,6 +527,12 @@ class AsyncNativeClient:
             with contextlib.suppress(OSError, RuntimeError):
                 self._writer.write(_frame(_CANCEL, 0, s.to_bytes(4, "big")))
 
+    def _grant(self, s: int, n: int) -> None:
+        """CREDIT for a change stream; synchronous, as ``_cancel``."""
+        if self._closed is None:
+            with contextlib.suppress(OSError, RuntimeError):
+                self._writer.write(_frame(_CREDIT, s, _varint(n)))
+
     async def _take(self, q: asyncio.Queue[Any], s: int, mutating: bool) -> tuple[int, int, bytes, Mapping[int, Desc]]:
         """The next frame of a request's stream, within the timeout; a task cancelled while it waits
         cancels the stream on the server."""
@@ -495,7 +540,7 @@ class AsyncNativeClient:
             r = await asyncio.wait_for(q.get(), self._timeout)
         except asyncio.TimeoutError:
             self._cancel(s)
-            detail = f"no answer within {self._timeout:g} s"
+            detail = f"{self._where}timed out: no answer within {self._timeout:g} s"
             raise (_outcome_unknown(detail) if mutating else _unavailable(detail)) from None
         except asyncio.CancelledError:
             self._cancel(s)
@@ -568,16 +613,49 @@ class AsyncNativeClient:
 
     async def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/txn``: the HTTP route's status and answer (an ``idempotency_key`` of the body is
-        also the request parameter ``idempotency-key``, as in ``NativeClient.txn``)."""
-        return await self._json(0x04, "", _txn_params(body), body)
+        also the request parameter ``idempotency-key``, and a transaction handle is added, as in
+        ``NativeClient.txn``)."""
+        handle = body.get("txn_id")
+        if handle is not None:
+            _require_txn_ids(self._txn_ids)
+        elif self._txn_ids and not body.get("idempotency_key") and not body.get("lookup"):
+            handle = new_txn_id(*op_paths(body))
+            body = {**body, "txn_id": handle}
+        with _carrying(handle):
+            return await self._json(0x04, "", _txn_params(body), body)
+
+    async def outcome(self, txn_id: str) -> Any:
+        """:meth:`oliviadb.OliviaDbClient.outcome` over the native protocol."""
+        _require_txn_ids(self._txn_ids)
+        return (await self._json(0x04, "", {}, {"lookup": True, "txn_id": txn_id}))[1]
 
     async def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/aggregates:batchGet``: several nodes in one snapshot."""
         return await self._json(0x12, "", {}, body)
 
-    async def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
-        """``POST``, ``PATCH`` or ``DELETE /v1/aggregates/{path}``: the status and JSON answer."""
-        return await self._json(0x05, path, {"method": method}, body)
+    async def vector_search(self, index: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """``POST /v1/vector-search/{index}`` (route ``VECTOR_SEARCH``): a read."""
+        return await self._json(0x09, index, {}, body)
+
+    async def write(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any],
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> tuple[int, Any]:
+        """``POST``, ``PATCH`` or ``DELETE /v1/aggregates/{path}``: the status and JSON answer.
+        ``idempotency_key`` and ``txn_id`` as in ``NativeClient.write``."""
+        if txn_id is not None:
+            _require_txn_ids(self._txn_ids)
+        elif self._txn_ids and idempotency_key is None:
+            txn_id = new_txn_id(path)
+        params = _write_params(method, idempotency_key)
+        if txn_id is not None:
+            params["txn-id"] = txn_id
+        with _carrying(txn_id):
+            return await self._json(0x05, path, params, body)
 
     async def proposal(
         self, method: str, path: str = "", params: Mapping[str, str] | None = None, body: Any = None
@@ -585,14 +663,33 @@ class AsyncNativeClient:
         """A proposals route (``0x08``), as ``NativeClient.proposal``."""
         return await self._json(0x08, path, {"method": method, **(params or {})}, body)
 
-    def changes(self, paths: list[str], start: str) -> AsyncChanges:
+    def changes(self, paths: list[str], start: str, buffer: int = DEFAULT_CHANGE_CREDIT) -> AsyncChanges:
         """The change stream of native aggregates under ``paths``, from a position (``start``, ``now``
         or a record's): ``async with db.changes(...) as c: async for change in c``."""
-        return AsyncChanges(self, paths, start)
+        return AsyncChanges(self, paths, start, buffer)
 
     def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
         """The fields of a writer layout a descriptor of this connection described."""
         return self.layouts.get(layout)
+
+
+class _AsyncChangeQueue(asyncio.Queue):  # type: ignore[type-arg]
+    """``_ChangeQueue`` for asyncio."""
+
+    def __init__(self, cap: int) -> None:
+        super().__init__()
+        self.cap = cap
+        self.overflowed = False
+
+    def put_nowait(self, item: Any) -> None:
+        if isinstance(item, tuple) and item[0] == _CHANGE and self.qsize() >= self.cap:
+            if not self.overflowed:
+                self.overflowed = True
+                super().put_nowait(_OVERFLOW)
+            return
+        if self.overflowed and isinstance(item, tuple):
+            return
+        super().put_nowait(item)
 
 
 class AsyncChanges:
@@ -600,10 +697,14 @@ class AsyncChanges:
     first ``async for`` / ``async with``; ``aclose()`` (or leaving the ``async with``) cancels it on the
     server."""
 
-    def __init__(self, conn: AsyncNativeClient, paths: list[str], start: str) -> None:
+    def __init__(
+        self, conn: AsyncNativeClient, paths: list[str], start: str, buffer: int = DEFAULT_CHANGE_CREDIT
+    ) -> None:
         self._conn = conn
         self._paths = paths
         self._start = start
+        self._window = max(1, min(buffer, 2**32 - 1))
+        self._grants: _Grant | None = None
         self._stream: int | None = None
         self._q: asyncio.Queue[Any] | None = None
         self._ended = False
@@ -625,8 +726,13 @@ class AsyncChanges:
 
     async def _begin(self) -> None:
         if self._stream is None and not self._ended:
+            params = {"path": " ".join(self._paths), "from": self._start}
+            credit = self._conn._credit
+            if credit:
+                params["credit"] = str(self._window)
+                self._grants = _Grant(self._window)
             self._stream, self._q = await self._conn._send(
-                0x06, "", {"path": " ".join(self._paths), "from": self._start}, b""
+                0x06, "", params, b"", self._window + 8 if credit else CHANGE_BUFFER_WITHOUT_CREDIT
             )
             if self._conn._change_started:
                 try:
@@ -655,8 +761,14 @@ class AsyncChanges:
         if isinstance(r, _Closed):
             self._finish()
             raise _lost(r, False)
+        if r is _OVERFLOW:
+            self._conn._cancel(self._stream)
+            self._finish()
+            raise _overflow(CHANGE_BUFFER_WITHOUT_CREDIT)
         o, _, b, d = r
         if o == _CHANGE:
+            if self._grants is not None and (n := self._grants.took()):
+                self._conn._grant(self._stream, n)
             return Change(b, d)
         if o == _STARTED:
             return await self.__anext__()
@@ -693,12 +805,17 @@ class ReconnectingAsyncNativeClient:
     network), as ``ReconnectingNativeClient`` does for blocking code (OliviaDB/oliviadb#105). It makes
     a connection when the first request needs one and again whenever the connection has ended, until
     ``aclose()``; after failed connects the next waits a little longer (``asyncio.sleep``: 50 ms,
-    doubling, at most 2 s).
+    doubling, at most 1 s).
 
     What is sent again after a connection ended is decided by what could have happened to the
     request: one that never left is sent on a new connection, and so is a read that got no answer; a
     write that was sent and got no answer is never sent again and raises ``OutcomeUnknownError``: read
     before you write again. A refusal by the server is not sent again."""
+
+    #: How long, and for how many rounds of the nodes, a request is tried again.
+    retry_for: float = RETRY_FOR
+    retries: int = 3
+    _nodes: int = 1
 
     def __init__(self, connector: Callable[[], Awaitable[AsyncNativeClient]]) -> None:
         """``connector`` makes a connection: ``lambda: AsyncNativeClient.connect_tcp(host, port,
@@ -711,17 +828,18 @@ class ReconnectingAsyncNativeClient:
         self._cur: AsyncNativeClient | None = None
         self._closed = False
         self._timeout: float | bool | None = False  # False: the connection's own default
+        self._advance: Callable[[], None] = lambda: None
 
     @staticmethod
     def _tries(
-        connect: Callable[[str, int], Awaitable[AsyncNativeClient]], nodes: Sequence[str]
+        connect: Callable[[str, int], Awaitable[AsyncNativeClient]], nodes: Sequence[str], good: list[int]
     ) -> Callable[[], Awaitable[AsyncNativeClient]]:
         if not nodes:
             raise ValueError("no nodes")
-        good = [0]
 
         async def run() -> AsyncNativeClient:
             last: BaseException | None = None
+            final: BaseException | None = None  # spec 2.1: stays the answer after one pass
             for k in range(len(nodes)):
                 i = (good[0] + k) % len(nodes)
                 host, _, port = nodes[i].rpartition(":")
@@ -729,20 +847,48 @@ class ReconnectingAsyncNativeClient:
                     c = await connect(host, int(port))
                 except (OSError, OliviaDbError) as e:
                     last = e
+                    if getattr(e, "retryable", None) is False:
+                        final = e
                     continue
                 good[0] = i
                 return c
             assert last is not None
-            raise last
+            raise final or last
 
         return run
 
     @classmethod
+    def _over(
+        cls,
+        connect: Callable[[str, int], Awaitable[AsyncNativeClient]],
+        nodes: Sequence[str],
+        retry_for: float,
+        retries: int,
+    ) -> ReconnectingAsyncNativeClient:
+        good = [0]
+        c = cls(cls._tries(connect, nodes, good))
+
+        def advance() -> None:
+            good[0] = (good[0] + 1) % len(nodes)
+
+        c._advance, c._nodes, c.retry_for, c.retries = advance, len(nodes), retry_for, retries
+        return c
+
+    @classmethod
     def tcp(
-        cls, nodes: Sequence[str], scheme: str, credential: str, *, timeout: float | None = CONNECT_TIMEOUT
+        cls,
+        nodes: Sequence[str],
+        scheme: str,
+        credential: str,
+        *,
+        timeout: float | None = CONNECT_TIMEOUT,
+        retry_for: float = RETRY_FOR,
+        retries: int = 3,
     ) -> ReconnectingAsyncNativeClient:
         """``nodes`` (``host:port`` each) tried in order, the one that answered last first."""
-        return cls(cls._tries(lambda h, p: AsyncNativeClient.connect_tcp(h, p, scheme, credential, timeout), nodes))
+        return cls._over(
+            lambda h, p: AsyncNativeClient.connect_tcp(h, p, scheme, credential, timeout), nodes, retry_for, retries
+        )
 
     @classmethod
     def tls(
@@ -755,15 +901,19 @@ class ReconnectingAsyncNativeClient:
         ca_file: str | None = None,
         server_name: str | None = None,
         timeout: float | None = CONNECT_TIMEOUT,
+        retry_for: float = RETRY_FOR,
+        retries: int = 3,
     ) -> ReconnectingAsyncNativeClient:
         """:meth:`tcp` over TLS (:meth:`AsyncNativeClient.connect_tls`)."""
-        return cls(
-            cls._tries(
-                lambda h, p: AsyncNativeClient.connect_tls(
-                    h, p, scheme, credential, context, ca_file=ca_file, server_name=server_name, timeout=timeout
-                ),
-                nodes,
-            )
+        # A CA file that cannot be read is said now, not as a node that is unavailable.
+        ctx = context or client_context(ca_file)
+        return cls._over(
+            lambda h, p: AsyncNativeClient.connect_tls(
+                h, p, scheme, credential, ctx, server_name=server_name, timeout=timeout
+            ),
+            nodes,
+            retry_for,
+            retries,
         )
 
     @property
@@ -805,16 +955,16 @@ class ReconnectingAsyncNativeClient:
     async def connection(self) -> AsyncNativeClient:
         """The connection requests go through now, made when there is none or it has ended."""
         if self._closed:
-            raise _unavailable("the client is closed")
+            raise _closed("the client is closed")
         if self._cur is not None and not self._cur.closed:
             return self._cur
         async with self._connect_lock:
             if self._closed:
-                raise _unavailable("the client is closed")
+                raise _closed("the client is closed")
             if self._cur is not None and not self._cur.closed:
                 return self._cur  # another task connected while this one waited
             if self._failures:
-                await asyncio.sleep(min(0.05 * (1 << min(self._failures - 1, 6)), 2.0))
+                await asyncio.sleep(min(0.05 * (1 << min(self._failures - 1, 6)), 1.0))
             try:
                 c = (await self._connector()).observe(*self._observe)
             except (OSError, OliviaDbError) as e:
@@ -829,40 +979,44 @@ class ReconnectingAsyncNativeClient:
                 c.timeout(self._timeout)
             if self._closed:
                 await c.aclose()
-                raise _unavailable("the client is closed")
+                raise _closed("the client is closed")
             self._cur = c
             return c
 
     async def _call(self, f: Callable[[AsyncNativeClient], Awaitable[_T]], keyed: bool = False) -> _T:
-        c = await self.connection()
-        try:
-            return await f(c)
-        except OliviaDbError as e:
-            from . import OutcomeUnknownError
+        """As ``ReconnectingNativeClient._call``."""
+        from . import ConnectionClosedError, OutcomeUnknownError, UnavailableError
 
-            if isinstance(e, OutcomeUnknownError) and keyed and not self._closed:
-                # As ReconnectingNativeClient._call (OliviaDB/oliviadb#659).
-                from . import UnavailableError as _Unavail
-
-                try:
-                    return await f(await self.connection())
-                except _Unavail as e1:
-                    raise _outcome_unknown(
-                        f"the first copy got no answer and sending it again failed ({e1.detail})"
-                    ) from e
-
-            # As ReconnectingNativeClient._call: only an Unavailable the client marked retryable is
-            # sent again, and a connection that is still open is not replaced.
-            from . import UnavailableError
-
-            if not isinstance(e, UnavailableError) or self._closed or e.problem.get("retryable") is not True:
-                raise
-            if e.answered:
+        deadline = time.monotonic() + self.retry_for
+        budget = self.retries * self._nodes
+        attempt = 0
+        unknown: OliviaDbError | None = None
+        while True:
+            c: AsyncNativeClient | None = None
+            try:
+                c = await self.connection()
+                return await f(c)
+            except OutcomeUnknownError as e:
+                if not keyed or self._closed:
+                    raise
+                unknown = unknown or e
+                last: OliviaDbError = e
+            except UnavailableError as e:
+                if self._closed or not (e.problem.get("retryable") is True or isinstance(e, ConnectionClosedError)):
+                    if unknown is not None and not e.answered:
+                        raise _outcome_unknown(f"the first copy got no answer, then {e.detail}") from unknown
+                    raise
+                last = e
+            attempt += 1
+            if attempt > budget and time.monotonic() >= deadline:
+                if unknown is not None:
+                    raise _outcome_unknown(f"the first copy got no answer, then {last.detail}") from unknown
+                raise last
+            if c is not None:
                 if self._cur is c:
                     self._cur = None
-            elif not c.closed:
-                raise
-            return await f(await self.connection())
+                    self._advance()
+                await asyncio.sleep(min(0.05 * (1 << min(attempt - 1, 6)), 1.0))
 
     async def get(self, path: str, params: Mapping[str, str] | None = None) -> Rows:
         return await self._call(lambda c: c.get(path, params))
@@ -881,11 +1035,25 @@ class ReconnectingAsyncNativeClient:
     async def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return await self._call(lambda c: c.txn(body), keyed=bool(body.get("idempotency_key")))
 
+    async def outcome(self, txn_id: str) -> Any:
+        return await self._call(lambda c: c.outcome(txn_id), keyed=True)
+
     async def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return await self._call(lambda c: c.batch_get(body))
 
-    async def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
-        return await self._call(lambda c: c.write(method, path, body))
+    async def vector_search(self, index: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        return await self._call(lambda c: c.vector_search(index, body))
+
+    async def write(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any],
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> tuple[int, Any]:
+        keyed = idempotency_key is not None
+        return await self._call(lambda c: c.write(method, path, body, idempotency_key, txn_id), keyed=keyed)
 
     async def proposal(
         self, method: str, path: str = "", params: Mapping[str, str] | None = None, body: Any = None
@@ -895,9 +1063,9 @@ class ReconnectingAsyncNativeClient:
     async def _json(self, route: int, path: str, params: Mapping[str, str], body: Any) -> tuple[int, Any]:
         return await self._call(lambda c: c._json(route, path, params, body))
 
-    def changes(self, paths: list[str], start: str = "now") -> AsyncChanges:
+    def changes(self, paths: list[str], start: str = "now", buffer: int = DEFAULT_CHANGE_CREDIT) -> AsyncChanges:
         """The change stream on one connection: it does not resume on another after a restart."""
-        return _ReconnectingChanges(self, paths, start)
+        return _ReconnectingChanges(self, paths, start, buffer)
 
     def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
         c = self._cur
@@ -919,7 +1087,11 @@ class ReconnectingAsyncNativeClient:
 class _ReconnectingChanges(AsyncChanges):
     """An :class:`AsyncChanges` whose connection is the reconnecting client's current one."""
 
-    def __init__(self, owner: ReconnectingAsyncNativeClient, paths: list[str], start: str) -> None:
+    def __init__(
+        self, owner: ReconnectingAsyncNativeClient, paths: list[str], start: str, buffer: int = DEFAULT_CHANGE_CREDIT
+    ) -> None:
+        self._window = max(1, min(buffer, 2**32 - 1))
+        self._grants = None
         self._owner = owner
         self._paths = paths
         self._start = start
@@ -1039,8 +1211,21 @@ class SyncBridge:
     def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         return self._run(self.client.batch_get(body))
 
-    def write(self, method: str, path: str, body: Mapping[str, Any]) -> tuple[int, Any]:
-        return self._run(self.client.write(method, path, body))
+    def vector_search(self, index: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        return self._run(self.client.vector_search(index, body))
+
+    def outcome(self, txn_id: str) -> Any:
+        return self._run(self.client.outcome(txn_id))
+
+    def write(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any],
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> tuple[int, Any]:
+        return self._run(self.client.write(method, path, body, idempotency_key, txn_id))
 
     def proposal(
         self, method: str, path: str = "", params: Mapping[str, str] | None = None, body: Any = None
@@ -1053,8 +1238,8 @@ class SyncBridge:
     def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
         return self.client.layout_fields(layout)
 
-    def changes(self, paths: list[str], start: str = "now") -> _BridgeChanges:
-        inner = self.client.changes(paths, start)
+    def changes(self, paths: list[str], start: str = "now", buffer: int = DEFAULT_CHANGE_CREDIT) -> _BridgeChanges:
+        inner = self.client.changes(paths, start, buffer)
         # Opened here, as the blocking client opens its stream: the call returns after STARTED.
         self._run(inner._begin())
         return _BridgeChanges(self, inner)

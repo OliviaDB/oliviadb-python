@@ -7,7 +7,8 @@
 The core's GitHub Release vX.Y.Z (with gh; or the archives and SHA256SUMS already in DIR)
 gives, per platform, oliviadb-vX.Y.Z-<target>.tar.gz; each archive is checked against
 SHA256SUMS, its library goes to oliviadb-dli/src/oliviadb_dli/lib/, its LICENSE.md and
-THIRD_PARTY.md to oliviadb-dli/LICENSE-native.md and THIRD_PARTY-native.md, and a wheel is
+licence list for the library and Rust's notices to oliviadb-dli/LICENSE-native.md,
+THIRD_PARTY-native.md and RUST-STD-native.html, and a wheel is
 built and tagged for the library: manylinux_2_<N> from the newest GLIBC_2.<N> symbol version
 the ELF file needs, macosx_<major>_<minor> from the Mach-O file's minimum OS version. Also the
 sdist (without a library). Stops when any platform is missing.
@@ -82,7 +83,7 @@ def platform_tag(lib: pathlib.Path, arch: str) -> str:
 
 def clean() -> None:
     shutil.rmtree(LIBDIR, ignore_errors=True)
-    for f in ("LICENSE-native.md", "THIRD_PARTY-native.md"):
+    for f in ("LICENSE-native.md", "THIRD_PARTY-native.md", "RUST-STD-native.html"):
         (PKG / f).unlink(missing_ok=True)
     shutil.rmtree(PKG / "build", ignore_errors=True)
 
@@ -97,6 +98,7 @@ def wheel(
         shutil.copy(licence, PKG / "LICENSE-native.md")
     if third:
         shutil.copy(third, PKG / "THIRD_PARTY-native.md")
+        shutil.copy(third.parent / "COPYRIGHT-rust-std.html", PKG / "RUST-STD-native.html")
     tag = platform_tag(lib, arch)
     with tempfile.TemporaryDirectory() as t:
         run(["uv", "build", "--wheel", "--out-dir", t, str(PKG)])
@@ -121,9 +123,21 @@ def wheel(
     clean()
 
 
+def _pkg_version(pkg: pathlib.Path) -> str:
+    # A pattern, not tomllib: the tests run these tools on Python 3.10 too.
+    found = re.search(r'^version = "([^"]+)"', (pkg / "pyproject.toml").read_text(), re.M)
+    return found.group(1) if found else ""
+
+
 def main() -> None:
     args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__, file=sys.stderr)
+        sys.exit(0 if args and args[0] in ("-h", "--help") else 2)
     if args[:1] == ["--local"]:
+        if len(args) != 3:
+            print("usage: tools/dli_wheels.py --local LIB OUT_DIR", file=sys.stderr)
+            sys.exit(2)
         lib, out = pathlib.Path(args[1]).resolve(), pathlib.Path(args[2]).resolve()
         out.mkdir(parents=True, exist_ok=True)
         arch = {"aarch64": "aarch64", "arm64": "arm64", "x86_64": "x86_64"}[
@@ -135,7 +149,15 @@ def main() -> None:
             arch = "aarch64"
         wheel(lib, arch, None, None, out)
         return
+    if len(args) < 2 or args[0].startswith("-") or ("--archives" in args and args.index("--archives") + 1 >= len(args)):
+        print("usage: tools/dli_wheels.py X.Y.Z OUT_DIR [--archives DIR]", file=sys.stderr)
+        sys.exit(2)
     version, out = args[0], pathlib.Path(args[1]).resolve()
+    pkg_ver = _pkg_version(PKG)
+    if version != pkg_ver:
+        sys.exit(
+            f"dli_wheels: requested core version {version} does not match {PKG.name}/pyproject.toml version {pkg_ver}"
+        )
     tag = f"v{version}"
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as t:
@@ -177,6 +199,22 @@ def main() -> None:
                         archive,
                     ]
                 )
+                # What the core's release workflow built on that tag (GitHub artifact attestation),
+                # not only what SHA256SUMS of the same release says.
+                run(
+                    [
+                        "gh",
+                        "attestation",
+                        "verify",
+                        str(work / archive),
+                        "--repo",
+                        "OliviaDB/oliviadb",
+                        "--signer-workflow",
+                        "OliviaDB/oliviadb/.github/workflows/release.yml",
+                        "--source-ref",
+                        f"refs/tags/{tag}",
+                    ]
+                )
             data = (src / archive).read_bytes()
             if sums.get(archive) != hashlib.sha256(data).hexdigest():
                 sys.exit(f"dli_wheels: {archive} does not match SHA256SUMS")
@@ -186,7 +224,7 @@ def main() -> None:
             d = x / f"oliviadb-{tag}-{target}"
             if not (d / libname).is_file():
                 sys.exit(f"dli_wheels: {archive} has no {libname}")
-            wheel(d / libname, arch, d / "LICENSE.md", d / "THIRD_PARTY.md", out)
+            wheel(d / libname, arch, d / "LICENSE.md", d / "THIRD_PARTY_LICENSES-dli-lib.txt", out)
     run(["uv", "build", "--sdist", "--out-dir", str(out), str(PKG)])
 
 

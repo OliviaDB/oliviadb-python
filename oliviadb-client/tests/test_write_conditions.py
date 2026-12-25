@@ -277,12 +277,16 @@ class RefusalTest(unittest.TestCase):
         self.assertEqual(runs, [1])
 
     def test_run_txn_still_runs_again_after_a_lost_update(self) -> None:
+        from test_txn_reads import DEL, GET, Fake
+
         runs: list[int] = []
-        n = FakeNative(fail=[problem(412, "precondition-failed", reason="changed", since="1")])
+        lost = {"type": "https://olivia-db.com/problems/precondition-failed", "reason": "changed", "op_index": 0}
+        n = Fake((412, lost), (200, {"version": 9, "results": []}))
 
         def f(t: Txn) -> None:
             runs.append(t.attempt)
-            t.update(ACC, Patch(set={"balance": Decimal(str(len(runs)) + ".00")}))
+            t.read(GET)  # the version the refused condition states
+            t.delete(DEL)
 
         Db(n).run_txn(f)
         self.assertEqual(runs, [1, 2])

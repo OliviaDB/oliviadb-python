@@ -39,11 +39,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any, Generic, Literal, TypeVar, cast, overload
 
-from . import ConditionFailedError, OliviaDbError, _Batch, dsl
+from . import ConditionFailedError, InvalidRequestError, NotFoundError, OliviaDbError, _Batch, dsl
 from .dsl import (
     AsOf,
     Batch,
@@ -75,6 +75,7 @@ from .dsl import (
     Ref,
     Scored,
     Searchable,
+    Snapshot,
     SumField,
     T,
     Treeable,
@@ -82,11 +83,13 @@ from .dsl import (
     Unique,
     Updatable,
     W,
+    Watchable,
     Written,
     _AConn,
     _insert_op,
     change_of,
 )
+from .native import DEFAULT_CHANGE_CREDIT
 from .native_async import AsyncNativeClient, CallToken, ReconnectingAsyncNativeClient, SyncBridge
 
 __all__ = ["AsyncDb", "AsyncWatchStream"]
@@ -96,37 +99,106 @@ _List = list  # ``list`` is a method of AsyncDb inside the class body
 
 
 class AsyncWatchStream(Generic[_T]):
-    """A change stream opened by :meth:`AsyncDb.watch_started`: ``async for change in stream``;
-    ``start_position`` is where the server fixed the start (``None``: it did not say)."""
+    """A change stream of :meth:`AsyncDb.watch_stream` or :meth:`AsyncDb.watch_started`: ``async for
+    change in stream``; ``await stream.aclose()`` ends it, and so does leaving ``async with``. It behaves
+    as :class:`~oliviadb.dsl.WatchStream` (flow control, ``position``, resumption, ``PositionExpired``)."""
 
-    def __init__(self, inner: Any, sync: Any, types: Any, layouts: Any) -> None:
-        self._inner = inner
+    def __init__(self, sync: Any = None, native: Any = None, types: Any = None, layouts: Any = None) -> None:
+        #: A blocking stream read on a thread, or an asyncio native source (``_AsyncNativeSource``).
         self._sync = sync
+        self._native = native
         self._types = types
         self._layouts = layouts
-        self.start_position: str | None = (inner if inner is not None else sync).start_position
+        self.start_position: str | None = (sync if sync is not None else native).start_position
+        #: The resumption of the native source (a blocking stream keeps its own).
+        self._state = dsl._Resume(self.start_position)
+        self._closed = False
 
     @property
     def start_confirmed(self) -> bool:
         return self.start_position is not None
 
+    @property
+    def position(self) -> str | None:
+        """The position after the last change taken (before the first, the start)."""
+        if self._sync is not None:
+            return cast("str | None", self._sync.position)
+        return self._state.position
+
     def __aiter__(self) -> AsyncWatchStream[_T]:
         return self
 
-    async def __anext__(self) -> Change[Any]:
+    async def __aenter__(self) -> AsyncWatchStream[_T]:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        """Leaving ``async with`` ends the stream, as ``aclose()`` does (OliviaDB/oliviadb#354)."""
+        await self.aclose()
+
+    async def __anext__(self) -> Change[_T]:
         if self._sync is not None:
-            c = await asyncio.to_thread(next, self._sync, _END)
+            try:
+                c = await asyncio.to_thread(next, self._sync, _END)
+            except asyncio.CancelledError:
+                self._sync.close()  # ends the wait of the thread and the stream
+                raise
             if c is _END:
                 raise StopAsyncIteration
-            return cast("Change[Any]", c)
-        return change_of((await self._inner.__anext__()).to_json(), self._types, self._layouts)
+            return cast("Change[_T]", c)
+        while not self._closed:
+            try:
+                record = await self._native.next_record(cast(str, self._state.position))
+            except asyncio.CancelledError:
+                await self.aclose()
+                raise
+            except OliviaDbError as e:
+                if self._closed:
+                    break
+                try:
+                    wait = self._state.cut_off(e)
+                except OliviaDbError:
+                    await self.aclose()
+                    raise
+                await self._native.drop()
+                await asyncio.sleep(wait)
+                continue
+            self._state.took(record)
+            return change_of(record, self._types, self._layouts)
+        raise StopAsyncIteration
 
     async def aclose(self) -> None:
+        self._closed = True
         if self._sync is not None:
-            with suppress(ValueError):
-                await asyncio.to_thread(self._sync.close)
+            self._sync.close()
         else:
-            await self._inner.aclose()
+            await self._native.drop()
+
+
+class _AsyncNativeSource:
+    """A change stream of an asyncio native client, opened again after it is cut off."""
+
+    def __init__(self, client: Any, names: list[str], buffer: int) -> None:
+        self._client, self._names, self._buffer = client, names, buffer
+        self._changes: Any = None
+        self.start_position: str | None = None
+
+    async def open(self, start: str) -> None:
+        changes = self._client.changes(self._names, start, self._buffer)
+        try:
+            self.start_position = await changes.started()
+        except OliviaDbError as e:
+            raise dsl._named(e, start) from e
+        self._changes = changes
+
+    async def next_record(self, position: str) -> Any:
+        if self._changes is None:
+            await self.open(position)
+        return (await self._changes.__anext__()).to_json()
+
+    async def drop(self) -> None:
+        changes, self._changes = self._changes, None
+        if changes is not None:
+            await changes.aclose()
 
 
 _END: Any = object()
@@ -137,6 +209,20 @@ def _no_blocking_next() -> Any:
         "Page.following() is blocking: from async code read the next page with "
         "`await adb.list(..., after=page.next)` or `adb.list_all`"
     )
+
+
+class AsyncWalk(Generic[M]):
+    """The iteration of ``AsyncDb.list_all`` (``async for``): ``one_state`` as ``dsl.Walk``."""
+
+    def __init__(self, items: Callable[[AsyncWalk[M]], AsyncIterator[M]]) -> None:
+        self.one_state = True
+        self._items = items(self)
+
+    def __aiter__(self) -> AsyncWalk[M]:
+        return self
+
+    async def __anext__(self) -> M:
+        return await self._items.__anext__()
 
 
 class AsyncDb:
@@ -224,6 +310,7 @@ class AsyncDb:
         where: W | None = None,
         order: Order | None = None,
         from_: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> Page[M]: ...
     @overload
     async def list(
@@ -238,6 +325,7 @@ class AsyncDb:
         where: None = None,
         order: Order | None = None,
         from_: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> Page[M]: ...
     async def list(self, c: Listable[M, Any], **kw: Any) -> Page[M]:
         page = cast("Page[M]", await self._call("list", c, **kw))
@@ -273,6 +361,7 @@ class AsyncDb:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> int: ...
     @overload
     async def count(
@@ -285,6 +374,7 @@ class AsyncDb:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> int: ...
     async def count(self, c: Listable[M, Any], **kw: Any) -> int:
         return cast(int, await self._call("count", c, **kw))
@@ -301,19 +391,30 @@ class AsyncDb:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> _List[Group]:
         """``Db.group_by`` as a coroutine."""
         return cast(
             "_List[Group]",
             await self._call(
-                "group_by", c, fields, sum=sum, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix
+                "group_by",
+                c,
+                fields,
+                sum=sum,
+                where=where,
+                limit=limit,
+                as_of=as_of,
+                after=after,
+                to=to,
+                prefix=prefix,
+                snapshot=snapshot,
             ),
         )
 
     async def sum(
         self,
         c: Listable[M, Any],
-        field: SumField[M, Any],
+        field: SumField[M, T],
         *,
         where: Any = None,
         limit: int | None = None,
@@ -321,9 +422,22 @@ class AsyncDb:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
-    ) -> Any:
-        return await self._call(
-            "sum", c, field, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix
+        snapshot: Snapshot | None = None,
+    ) -> T | None:
+        return cast(
+            "T | None",
+            await self._call(
+                "sum",
+                c,
+                field,
+                where=where,
+                limit=limit,
+                as_of=as_of,
+                after=after,
+                to=to,
+                prefix=prefix,
+                snapshot=snapshot,
+            ),
         )
 
     async def min(
@@ -337,10 +451,22 @@ class AsyncDb:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> T | None:
         return cast(
             "T | None",
-            await self._call("min", c, field, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix),
+            await self._call(
+                "min",
+                c,
+                field,
+                where=where,
+                limit=limit,
+                as_of=as_of,
+                after=after,
+                to=to,
+                prefix=prefix,
+                snapshot=snapshot,
+            ),
         )
 
     async def max(
@@ -354,10 +480,22 @@ class AsyncDb:
         after: Any = None,
         to: Any = None,
         prefix: Any = None,
+        snapshot: Snapshot | None = None,
     ) -> T | None:
         return cast(
             "T | None",
-            await self._call("max", c, field, where=where, limit=limit, as_of=as_of, after=after, to=to, prefix=prefix),
+            await self._call(
+                "max",
+                c,
+                field,
+                where=where,
+                limit=limit,
+                as_of=as_of,
+                after=after,
+                to=to,
+                prefix=prefix,
+                snapshot=snapshot,
+            ),
         )
 
     async def lookup_page(
@@ -391,26 +529,34 @@ class AsyncDb:
     async def list_untyped(self, p: Path, **kw: Any) -> Page[Node]:
         return cast("Page[Node]", await self._call("list_untyped", p, **kw))
 
-    async def list_all(self, c: Listable[M, Any], **kw: Any) -> AsyncIterator[M]:
+    def list_all(self, c: Listable[M, Any], **kw: Any) -> AsyncWalk[M]:
+        """``async for node in adb.list_all(path)``; ``one_state`` as ``Db.list_all``."""
+        return AsyncWalk(lambda walk: self._walk(walk, c, kw))
+
+    async def _walk(self, walk: AsyncWalk[M], c: Listable[M, Any], kw: dict[str, Any]) -> AsyncIterator[M]:
         """``async for node in adb.list_all(path)``: every node of a listing as one snapshot (a page
         is one request; over a blocking client one hop to a thread)."""
         if self._aconn is not None:
             as_of = kw.pop("as_of", None)
             snapshot = kw.pop("snapshot", True)
-            pin = snapshot and as_of is None  # the first page's version, unless the profile refuses it
-            soft = False
+            required = snapshot == "required"
+            pin = snapshot is not False and as_of is None  # the first page's version, unless the profile refuses it
+            soft = started = False
             after = kw.pop("after", None)
             seen = str(after) if after is not None and type(after).__name__ == "_Next" else None
             while True:
                 try:
                     page = await self.list(c, after=after, as_of=as_of, **kw)
+                    if started and as_of is None:
+                        walk.one_state = False
                 except OliviaDbError as e:
                     # A profile without ``as_of allowed`` refuses the pinned continuation (403): read it
                     # again, and the following pages, without (OliviaDB/oliviadb#252).
-                    if not (soft and as_of is not None and e.refuses_as_of):
+                    if required or not (soft and as_of is not None and e.refuses_as_of):
                         raise
                     as_of, pin, soft = None, False, False
                     page = await self.list(c, after=after, as_of=None, **kw)
+                    walk.one_state = False
                 if as_of is None and pin:
                     as_of, soft = page.version, True
                 for node in page.nodes:
@@ -423,55 +569,54 @@ class AsyncDb:
                     )
                 seen = str(page.next)
                 after = page.next
+                started = True
         pages = self.db.list_pages(c, **kw)
         while True:
             page = await asyncio.to_thread(next, pages, _END)
             if page is _END:
                 return
+            walk.one_state = walk.one_state and page.one_state
             for node in page.nodes:
                 yield node
 
-    async def watch_started(self, *paths: Any, from_: str = "now") -> AsyncWatchStream[Any]:
+    async def watch_started(
+        self,
+        *paths: Watchable[_T],
+        from_: str = "now",
+        buffer: int = DEFAULT_CHANGE_CREDIT,
+        poll: float = dsl.DEFAULT_POLL,
+    ) -> AsyncWatchStream[_T]:
         """``stream = await adb.watch_started(path)``: ``Db.watch_started`` as a coroutine. It returns
         when the server has fixed the stream's start (a write made after it returns is on the stream);
-        ``stream.start_position`` is that position, ``None`` against a server older than 0.6 (OliviaDB/oliviadb#379).
-        ``async for change in stream``; ``await stream.aclose()`` ends it."""
+        ``stream.start_position`` is that position, ``None`` against a server older than 0.6 over the
+        native protocol (OliviaDB/oliviadb#379). ``async for change in stream``; ``await
+        stream.aclose()`` ends it, and so does leaving ``async with await adb.watch_started(path) as
+        stream:``. Over the asyncio native client the stream holds no thread."""
         if self._aconn is not None:
             dsl._watchable(paths)
             types = {k: m for p in paths for k, m in p.watch_types().items()}
-            inner = self._aconn.client.changes([p.path.text for p in paths], from_)
-            await inner.started()
-            return AsyncWatchStream(inner, None, types, self.db._layout_fields)
-        stream = await asyncio.to_thread(self.db.watch_started, *paths, from_=from_)
-        return AsyncWatchStream(None, stream, {}, None)
+            source = _AsyncNativeSource(self._aconn.client, [p.path.text for p in paths], buffer)
+            await source.open(from_)
+            return AsyncWatchStream(native=source, types=types, layouts=self.db._layout_fields)
+        stream = await asyncio.to_thread(self.db.watch_started, *paths, from_=from_, buffer=buffer, poll=poll)
+        return AsyncWatchStream(sync=stream)
 
-    async def watch_stream(self, *paths: Any, from_: str = "now") -> AsyncIterator[Change[Any]]:
-        """``async for change in adb.watch_stream(path)``: the changes as they come over the native
-        protocol, until the loop leaves the ``async for`` (the stream is then cancelled)."""
-        if self._aconn is not None:
-            types = {k: m for p in paths for k, m in p.watch_types().items()}
-            stream = self._aconn.client.changes([p.path.text for p in paths], from_)
-            try:
-                async for c in stream:
-                    yield change_of(c.to_json(), types, self.db._layout_fields)
-            finally:
-                await stream.aclose()
-            return
-        it = self.db.watch_stream(*paths, from_=from_)
+    async def watch_stream(
+        self,
+        *paths: Watchable[_T],
+        from_: str = "now",
+        buffer: int = DEFAULT_CHANGE_CREDIT,
+        poll: float = dsl.DEFAULT_POLL,
+    ) -> AsyncIterator[Change[_T]]:
+        """``async for change in adb.watch_stream(path)``: :meth:`watch_started` as an async
+        generator; leaving the loop ends the stream."""
+        stream = await self.watch_started(*paths, from_=from_, buffer=buffer, poll=poll)
         try:
-            while True:
-                c = await asyncio.to_thread(next, it, _END)
-                if c is _END:
-                    return
+            async for c in stream:
                 yield c
         finally:
-            # Closing the generator cancels the stream; it may be waiting in a thread for a record
-            # (``next`` is then still running): ``close`` raises ValueError for it, and the stream
-            # is cancelled by the client's own close at the end of that wait.
-            with suppress(ValueError):
-                await asyncio.to_thread(it.close)
+            await stream.aclose()
 
-    # writes
     async def insert(self, c: Insertable[M, N], new: N, **kw: Any) -> Written:
         return cast(Written, await self._call("insert", c, new, **kw))
 
@@ -524,8 +669,8 @@ class AsyncDb:
         await asyncio.gather(*(work() for _ in range(max(1, min(concurrency, len(starts))))))
         return InsertedMany([o or ItemOutcome(False, False, None) for o in results])
 
-    async def put(self, c: Puttable[M, N], new: N) -> Written:
-        return cast(Written, await self._call("put", c, new))
+    async def put(self, c: Puttable[M, N], new: N, **kw: Any) -> Written:
+        return cast(Written, await self._call("put", c, new, **kw))
 
     async def update(self, p: Updatable[M, P], patch: P, **kw: Any) -> Written:
         """As ``Db.update``, with ``where``, ``after``, ``if_version``, ``scope`` and ``returning``."""
@@ -554,6 +699,8 @@ class AsyncDb:
         last: OliviaDbError | None = None
         failed_ops: _List[dsl.Json] | None = None
         for attempt in range(1, n + 2):
+            if attempt > 1:
+                await asyncio.sleep(dsl._rerun_pause(attempt - 1))
             t = Txn(self.db)
             t.idempotency_key = idempotency_key
             t._async = self
@@ -569,6 +716,7 @@ class AsyncDb:
                     or e.status != 412
                     or e.problem.get("field") is not None
                     or isinstance(e, ConditionFailedError)  # the condition would fail again
+                    or not t._may_run_again(e)  # a version the caller gave stays stale
                 ):
                     raise
                 last = e
@@ -578,12 +726,30 @@ class AsyncDb:
         assert last is not None
         raise last
 
+    async def txn_result(self, key: str) -> Written | None:
+        """As ``Db.txn_result``."""
+        if self._aconn is None:
+            return await self._run(self.db.txn_result, key)
+        if dsl.check_idempotency_key(key) is None:
+            raise ValueError("idempotency_key must be a string of 1 to 255 characters")
+        try:
+            return dsl._written(await self._aconn.txn({"idempotency_key": key, "lookup": True}))
+        except NotFoundError:
+            return None
+        except InvalidRequestError as e:
+            raise dsl._lookup_refused(e) from e
+
+    async def outcome(self, txn_id: str) -> Any:
+        """``Db.outcome``, awaited."""
+        return cast(Any, await self._call("outcome", txn_id))
+
     @asynccontextmanager
-    async def txn(self, *, idempotency_key: str | None = None) -> AsyncIterator[Txn]:
+    async def txn(self, *, idempotency_key: str | None = None, txn_id: str | None = None) -> AsyncIterator[Txn]:
         """``async with adb.txn() as t``: operations collected in memory, committed (awaited) at the
         end of the block, none when it raises. ``idempotency_key``: as ``Db.txn``."""
         t = Txn(self.db)
         t.idempotency_key = dsl.check_idempotency_key(idempotency_key)
+        t.txn_id = txn_id
         t._async = self
         try:
             yield t

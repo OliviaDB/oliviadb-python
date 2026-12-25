@@ -29,6 +29,7 @@ import json
 import os
 import pathlib
 import sys
+import weakref
 from collections.abc import Iterable, Sequence
 from typing import Any, ClassVar
 
@@ -82,7 +83,24 @@ class LostError(DliError):
 
 
 class LockWaitError(DliError):
-    """The call needs a lock another program holds (-3); nothing was done, call again later."""
+    """The call needs a lock another program holds (-3); nothing was done, call again later.
+
+    holders names who blocks the call, as of when it was refused (Program.waiting_for() asks
+    again later): each entry is the owner given to System.schedule, or else the Program."""
+
+    def __init__(self, message: str, holders: list[Any] | None = None, unknown: str = "") -> None:
+        super().__init__(message)
+        self._holders = holders
+        self._unknown = unknown
+
+    @property
+    def holders(self) -> list[Any]:
+        """Empty: nothing blocks the call any more, make it again. Raises LibraryError when the
+        holders are not known (client mode, or a library older than C ABI 23), never an empty
+        list for that."""
+        if self._holders is None:
+            raise LibraryError(self._unknown or "who holds the lock is not known")
+        return list(self._holders)
 
 
 class ArgumentError(DliError):
@@ -298,6 +316,13 @@ class Library:
         if self._reads:
             self._dll.oliviadb_call_reads.restype = ctypes.c_int
             self._dll.oliviadb_call_reads.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ReadCall), ctypes.c_size_t]
+        # C ABI 23 (who blocks a call that waits): absent from older libraries.
+        self._waiting = hasattr(self._dll, "oliviadb_waiting_for")
+        if self._waiting:
+            self._dll.oliviadb_program_id.restype = ctypes.c_uint64
+            self._dll.oliviadb_program_id.argtypes = [ctypes.c_void_p]
+            self._dll.oliviadb_waiting_for.restype = ctypes.c_int
+            self._dll.oliviadb_waiting_for.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int]
         v = self.abi_version()
         if v < MIN_ABI_VERSION:
             raise LoadError(f"{path} has C ABI version {v}; this package needs {MIN_ABI_VERSION} or later")
@@ -314,8 +339,12 @@ class Library:
         found = ctypes.util.find_library("oliviadb_dli")
         if not found:
             raise LoadError(
-                f"no {library_file_name()}: this installation carries none for {sys.platform}; "
-                "set OLIVIADB_DLI_LIB to the file"
+                f"no {library_file_name()}: this installation carries none for {sys.platform}. Wheels with "
+                "the library exist for Linux x86_64 and aarch64 with glibc 2.28 or later and for macOS arm64 "
+                "and x86_64, none for musl (Alpine): there use a glibc-based image (Debian, Ubuntu, UBI), or "
+                "run the OliviaDB server (container image ghcr.io/oliviadb/oliviadb) and reach it with a "
+                "network client. Elsewhere build it (cargo build --release -p oliviadb-dli-lib) and set "
+                "OLIVIADB_DLI_LIB to the file"
             )
         return cls(found)
 
@@ -387,6 +416,9 @@ class System:
     def __init__(self, lib: Library, handle: int) -> None:
         self._lib = lib
         self._h: int | None = handle
+        # The programs by their library id (C ABI 23), for waiting_for. Weak: a program the host
+        # drops is still backed out by its __del__.
+        self._programs: weakref.WeakValueDictionary[int, Program] = weakref.WeakValueDictionary()
 
     def _handle(self) -> int:
         if self._h is None:
@@ -513,12 +545,17 @@ class System:
             raise self._lib._error(f"export_records {dbd}")
         return out
 
-    def schedule(self, psb: str, runtime: Runtime) -> Program:
-        """Schedule a program with PSB psb; end it with terminate (commit) or abort (backout)."""
+    def schedule(self, psb: str, runtime: Runtime, owner: object = None) -> Program:
+        """Schedule a program with PSB psb; end it with terminate (commit) or abort (backout).
+        owner is whatever the host knows the program by: LockWaitError.holders and
+        Program.waiting_for() answer with it."""
         h = self._lib._dll.oliviadb_schedule(self._handle(), _name(psb), int(runtime))
         if not h:
             raise self._lib._error(f"schedule {psb}")
-        return Program(self, h, Runtime(runtime))
+        program = Program(self, h, Runtime(runtime), owner)
+        if program.id is not None:
+            self._programs[program.id] = program
+        return program
 
     def close(self) -> None:
         if self._h is not None:
@@ -589,10 +626,15 @@ class Program:
     two threads at once, as one IMS region runs one program. A call that needs a lock another
     program holds raises ``LockWaitError`` (nothing was done): make it again."""
 
-    def __init__(self, system: System, handle: int, runtime: Runtime) -> None:
+    def __init__(self, system: System, handle: int, runtime: Runtime, owner: object = None) -> None:
         self._system = system
         self._dll = system._lib._dll
         self._h: int | None = handle
+        #: What the host gave System.schedule to know this program by.
+        self.owner = owner
+        #: The library's number of this program, not reused within the process; None with a
+        #: library older than C ABI 23.
+        self.id: int | None = int(self._dll.oliviadb_program_id(handle)) if system._lib._waiting else None
         self.runtime = runtime
 
     def _handle(self) -> int:
@@ -652,7 +694,7 @@ class Program:
         if rc == -2:
             raise AbendError(self.abend_code())
         if rc == -3:
-            raise LockWaitError("the call waits for a lock another program holds")
+            raise self._lock_wait()
         if rc == -5:
             raise LostError(str(self._system._lib._error("call")))
         return Status._of(rc)
@@ -685,7 +727,7 @@ class Program:
         if rc == -2:
             raise AbendError(self.abend_code())
         if rc == -3:
-            raise LockWaitError("the call waits for a lock another program holds")
+            raise self._lock_wait()
         if rc == -5:
             raise LostError(str(self._system._lib._error(what)))
         if rc < 0:
@@ -805,6 +847,40 @@ class Program:
         if n < 0:
             raise lib._error("call layout")
         return n
+
+    def waiting_for(self) -> list[Any]:
+        """Who blocks this program's call that raised LockWaitError, as of now: the programs
+        that hold a lock it needs and the programs queued before it, each as its owner (else
+        the Program). Empty when nothing blocks it any more (make the call again) or its last
+        call did not wait. Raises LibraryError with a library older than C ABI 23, and in client
+        mode, where a call waits in the server and never raises LockWaitError. Call it from the
+        thread that uses the program, or while no thread is in one of its calls."""
+        h = self._handle()
+        if not self._system._lib._waiting:
+            raise LibraryError(f"{self._system._lib.path} cannot say who holds a lock: it needs C ABI 23")
+        cap = 8
+        while True:
+            ids = (ctypes.c_uint64 * cap)()
+            n = int(self._dll.oliviadb_waiting_for(h, ids, cap))
+            if n < 0:
+                raise self._system._lib._error("waiting_for")
+            if n <= cap:
+                break
+            cap = n
+        out: list[Any] = []
+        for i in ids[:n]:
+            # A program that ended since the library answered holds nothing any more.
+            holder = self._system._programs.get(i)
+            if holder is not None and holder._h is not None:
+                out.append(holder.owner if holder.owner is not None else holder)
+        return out
+
+    def _lock_wait(self) -> LockWaitError:
+        message = "the call waits for a lock another program holds"
+        try:
+            return LockWaitError(message, self.waiting_for())
+        except LibraryError as e:
+            return LockWaitError(message, unknown=str(e))
 
     def abend_code(self) -> str:
         c = self._dll.oliviadb_abend_code(self._handle())

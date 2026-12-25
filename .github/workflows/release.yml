@@ -11,14 +11,16 @@ on:
     tags: ["v*.*.*"]
   # One PyPI project of a release that is already out, built from the tag (a project the tag's
   # release left out: langchain-oliviadb of 0.6.0). The GitHub Release is not touched.
+  # Run it on the tag ("Use workflow from"): it is refused on a branch.
   workflow_dispatch:
     inputs:
-      tag:
-        description: "The release tag, vX.Y.Z"
-        required: true
       project:
         description: "The PyPI project, as in the pypi job's list (e.g. langchain-oliviadb)"
         required: true
+      check_only:
+        description: "Only ask PyPI whether the project's trusted publisher accepts this workflow"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -27,7 +29,22 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       actions: read
+      contents: read
     steps:
+      - name: A release runs on a tag of a commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$GITHUB_REF" in
+          refs/tags/v[0-9]*.[0-9]*.[0-9]*) ;;
+          *) echo "::error::a release runs on a tag vX.Y.Z, not on $GITHUB_REF"; exit 1 ;;
+          esac
+          # GitHub REST, "Compare two commits": identical or behind means main holds the commit.
+          on=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          case "$on" in
+          identical | behind) ;;
+          *) echo "::error::$GITHUB_SHA is not on main (compared with main: $on)"; exit 1 ;;
+          esac
       - name: The ci run of this commit on main succeeded
         if: ${{ github.event_name == 'push' }}
         env:
@@ -44,24 +61,73 @@ jobs:
           done
           echo "::error::no finished ci run of $GITHUB_SHA on main after three hours"; exit 1
 
-  build:
+  # Before anything is built or published: PyPI accepts the publisher of every project that will
+  # be published. A missing one stops the release here, not in the middle.
+  publishers:
     needs: ci-green
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {project: oliviadb, environment: pypi, publish: true}
+          - {project: oliviadb-agent-framework, environment: pypi-agent-framework, publish: true}
+          - {project: oliviadb-dli, environment: pypi-dli, publish: true}
+          - {project: oliviadb-embedded, environment: pypi-embedded, publish: true}
+          - {project: oliviadb-crewai, environment: pypi-crewai, publish: true}
+          - {project: oliviadb-google-adk, environment: pypi-google-adk, publish: true}
+          - {project: langchain-oliviadb, environment: pypi-langchain, publish: true}
+          - {project: oliviadb-langgraph, environment: pypi-langgraph, publish: true}
+          - {project: oliviadb-llamaindex, environment: pypi-llamaindex, publish: true}
+          - {project: oliviadb-openai-agents, environment: pypi-openai-agents, publish: true}
+          - {project: oliviadb-pydantic-ai, environment: pypi-pydantic-ai, publish: true}
+          - {project: oliviadb-haystack, environment: pypi-haystack, publish: true}
+          - {project: oliviadb-strands, environment: pypi-strands, publish: true}
+          - {project: oliviadb-claude-agent-sdk, environment: pypi-claude-agent-sdk, publish: true}
+          - {project: oliviadb-agno, environment: pypi-agno, publish: true}
+          - {project: oliviadb-ag2, environment: pypi-ag2, publish: true}
+          - {project: oliviadb-mem0, environment: pypi-mem0, publish: true}
+          - {project: oliviadb-memori, environment: pypi-memori, publish: true}
+    runs-on: ubuntu-24.04
+    environment: ${{ vars.OLIVIADB_PYPI_PUBLISH == 'true' && matrix.publish && (github.event_name == 'push' || matrix.project == inputs.project) && matrix.environment || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: vars.OLIVIADB_PYPI_PUBLISH == 'true' && matrix.publish && (github.event_name == 'push' || matrix.project == inputs.project)
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: sh tools/pypi_publisher_check.sh "$PROJECT"
+
+  build:
+    needs: publishers
+    if: ${{ !inputs.check_only }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Build
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           v="${TAG#v}"
           for d in oliviadb-client adapters/agent-framework adapters/crewai adapters/google-adk \
-                   adapters/langchain adapters/langgraph adapters/llamaindex adapters/openai-agents; do
+                   adapters/langchain adapters/langgraph adapters/llamaindex adapters/openai-agents \
+                   adapters/pydantic-ai \
+                   adapters/haystack \
+                   adapters/strands \
+                   adapters/claude-agent-sdk \
+                   adapters/agno \
+                   adapters/ag2 \
+                   adapters/mem0 \
+                   adapters/memori; do
             have=$(sed -n 's/^version = "\(.*\)"/\1/p' "$d/pyproject.toml")
             [ "$have" = "$v" ] || { echo "::error::$d/pyproject.toml has version $have, the tag says $v"; exit 1; }
             uv build --out-dir dist "$d"
@@ -69,7 +135,7 @@ jobs:
       - name: The DL/I binding's wheels, with the core release's library
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           v="${TAG#v}"
           have=$(sed -n 's/^version = "\(.*\)"/\1/p' oliviadb-dli/pyproject.toml)
@@ -80,7 +146,7 @@ jobs:
       - name: The embedded engine's wheels, with the core release's library
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           if [ ! -f oliviadb-embedded/pyproject.toml ]; then
             echo "$TAG has no oliviadb-embedded: nothing to build"
@@ -117,11 +183,11 @@ jobs:
         with:
           path: .
           format: spdx-json
-          output-file: oliviadb-python-${{ inputs.tag || github.ref_name }}.spdx.json
+          output-file: oliviadb-python-${{ github.ref_name }}.spdx.json
           upload-artifact: false
       - name: Checksums and notes
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           mv "oliviadb-python-$TAG.spdx.json" dist/
           (cd dist && sha256sum ./* > SHA256SUMS)
@@ -131,7 +197,7 @@ jobs:
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: gh release create "$TAG" dist/* --title "OliviaDB for Python $TAG" --notes-file notes.md --verify-tag
 
   # Each PyPI project is published from its own environment (pypi for the client,
@@ -157,6 +223,14 @@ jobs:
           - {project: oliviadb-langgraph, environment: pypi-langgraph, publish: true}
           - {project: oliviadb-llamaindex, environment: pypi-llamaindex, publish: true}
           - {project: oliviadb-openai-agents, environment: pypi-openai-agents, publish: true}
+          - {project: oliviadb-pydantic-ai, environment: pypi-pydantic-ai, publish: true}
+          - {project: oliviadb-haystack, environment: pypi-haystack, publish: true}
+          - {project: oliviadb-strands, environment: pypi-strands, publish: true}
+          - {project: oliviadb-claude-agent-sdk, environment: pypi-claude-agent-sdk, publish: true}
+          - {project: oliviadb-agno, environment: pypi-agno, publish: true}
+          - {project: oliviadb-ag2, environment: pypi-ag2, publish: true}
+          - {project: oliviadb-mem0, environment: pypi-mem0, publish: true}
+          - {project: oliviadb-memori, environment: pypi-memori, publish: true}
     runs-on: ubuntu-24.04
     environment: ${{ matrix.publish && (github.event_name == 'push' || matrix.project == inputs.project) && matrix.environment || '' }}
     permissions:
