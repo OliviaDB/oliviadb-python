@@ -113,9 +113,12 @@ class OliviaDBSession:
         return [i["value"] for i in reversed(list(newest))]
 
     async def get_items(self, limit: int | None = None) -> list[Any]:
+        """Return stored session items in chronological order (optionally only the newest ``limit``)."""
         return await asyncio.to_thread(self._get, limit)
 
     async def add_items(self, items: list[Any]) -> None:
+        """Append ``items`` to the session, rolling back appended keys on failure."""
+
         def add():
             self._adopt()
             # A batch that fails part way leaves nothing behind (SQLiteSession writes a batch in one
@@ -134,6 +137,8 @@ class OliviaDBSession:
         await asyncio.to_thread(add)
 
     async def pop_item(self) -> Any | None:
+        """Atomically remove and return the newest session item, or ``None`` if empty."""
+
         def pop():
             self._adopt()
             # Two workers popping at once must not both get the newest item: the delete says
@@ -148,6 +153,8 @@ class OliviaDBSession:
         return await asyncio.to_thread(pop)
 
     async def clear_session(self) -> None:
+        """Delete all stored items in this session."""
+
         def clear():
             self._adopt()
             self.c.state_clear(self.ns)

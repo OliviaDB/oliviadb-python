@@ -28,6 +28,7 @@ ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certifica
 `oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`):
 
 ```python
+import asyncio
 import os
 
 from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
@@ -37,18 +38,25 @@ from oliviadb_claude_agent_sdk import OliviaDBSessionStore
 client = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="oliviadb-ca.pem")
 store = OliviaDBSessionStore(client)
 
-session_id = None
-async for message in query(prompt="List the Python files under src/", options=ClaudeAgentOptions(session_store=store)):
-    if isinstance(message, ResultMessage):
-        session_id = message.session_id
 
-# Later, on another host (the working directory must match: it is part of the project key):
-async for message in query(
-    prompt="Summarise what those files do", options=ClaudeAgentOptions(session_store=store, resume=session_id)
-):
-    ...
+async def main():
+    session_id = None
+    options = ClaudeAgentOptions(session_store=store)
+    async for message in query(prompt="List the Python files under src/", options=options):
+        if isinstance(message, ResultMessage):
+            session_id = message.session_id
+
+    # Later, on another host (the working directory must match: it is part of the project key):
+    resumed = ClaudeAgentOptions(session_store=store, resume=session_id)
+    async for message in query(prompt="Summarise what those files do", options=resumed):
+        if isinstance(message, ResultMessage):
+            print(message.result)
+
+
+asyncio.run(main())
 ```
 
+The example calls Claude: it needs a logged-in Claude Code or `ANTHROPIC_API_KEY`.
 `examples/sessions.py` runs without an Anthropic key: it writes a transcript and reads it back with
 the SDK's store helpers (`list_sessions_from_store`, `get_session_messages_from_store`,
 `rename_session_via_store`, `fork_session_via_store`, `delete_session_via_store`).

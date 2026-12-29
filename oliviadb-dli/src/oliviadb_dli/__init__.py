@@ -28,6 +28,7 @@ import enum
 import json
 import os
 import pathlib
+import re
 import sys
 import weakref
 from collections.abc import Iterable, Sequence
@@ -38,6 +39,7 @@ __all__ = [
     "AbendError",
     "ArgumentError",
     "DliError",
+    "ForbiddenError",
     "Library",
     "LibraryError",
     "LoadError",
@@ -47,6 +49,7 @@ __all__ = [
     "Runtime",
     "Ssa",
     "Status",
+    "StoreDamagedError",
     "System",
     "library_file_name",
 ]
@@ -64,7 +67,44 @@ class LoadError(DliError):
 
 
 class LibraryError(DliError):
-    """A call of the library failed (its oliviadb_last_error text; a DL/I call's -1)."""
+    """A call of the library failed (its oliviadb_last_error text; a DL/I call's -1). ``status`` is the
+    HTTP status a DL/I server refused with (client mode), else None."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class StoreDamagedError(LibraryError):
+    """The store's directory is damaged or incomplete (``corruption:`` in the library's text, which
+    names the directory or file): nothing was changed. Do not try again; restore the store.
+    ``path`` is the directory or file the text names, else None."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        found = re.search(r"corruption: (.*?): ", message)
+        self.path: str | None = found.group(1) if found and re.search(r"[/\\]", found.group(1)) else None
+
+
+class ForbiddenError(LibraryError):
+    """A DL/I server refused with 403: the key or token may not do this. ``scope`` is the scope the
+    server says is missing (``oliviadb.read``, ``oliviadb.write``), else None."""
+
+    def __init__(self, message: str, status: int | None = 403, scope: str | None = None) -> None:
+        super().__init__(message, status)
+        self.scope = scope
+
+
+def _library_error(message: str) -> LibraryError:
+    """The class of a library error, by the parts of its text the server and the engine write."""
+    if "corruption: " in message:
+        return StoreDamagedError(message)
+    found = re.search(r" \((\d{3})\)$", message)
+    status = int(found.group(1)) if found else None
+    if status == 403:
+        scope = re.search(r"\((oliviadb\.[a-z_]+)\)", message)
+        return ForbiddenError(message, status, scope.group(1) if scope else None)
+    return LibraryError(message, status)
 
 
 class AbendError(DliError):
@@ -129,6 +169,13 @@ class Status:
 
     @property
     def blank(self) -> bool:
+        """``True`` when the status code is two blanks (``"  "``), indicating a successful DL/I call.
+
+        >>> Status("  ").blank
+        True
+        >>> Status("GE").blank
+        False
+        """
         return self.code == "  "
 
     def __eq__(self, other: object) -> bool:
@@ -323,6 +370,11 @@ class Library:
             self._dll.oliviadb_program_id.argtypes = [ctypes.c_void_p]
             self._dll.oliviadb_waiting_for.restype = ctypes.c_int
             self._dll.oliviadb_waiting_for.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int]
+        # C ABI 24 (the commit point of one program): absent from older libraries.
+        self._program_outcome = hasattr(self._dll, "oliviadb_program_outcome")
+        if self._program_outcome:
+            self._dll.oliviadb_program_outcome.restype = ctypes.c_int
+            self._dll.oliviadb_program_outcome.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
         v = self.abi_version()
         if v < MIN_ABI_VERSION:
             raise LoadError(f"{path} has C ABI version {v}; this package needs {MIN_ABI_VERSION} or later")
@@ -349,12 +401,13 @@ class Library:
         return cls(found)
 
     def abi_version(self) -> int:
+        """Return the C ABI version reported by the loaded ``liboliviadb_dli`` shared library."""
         return int(self._dll.oliviadb_abi_version())
 
     def _error(self, what: str) -> LibraryError:
         m = self._dll.oliviadb_last_error()
         text = m.decode(errors="replace") if m else ""
-        return LibraryError(f"{what}: {text}" if text else what)
+        return _library_error(f"{what}: {text}" if text else what)
 
     def connect(
         self,
@@ -434,8 +487,9 @@ class System:
         return bool(self._lib._client and self._lib._dll.oliviadb_is_remote(self._handle()) == 1)
 
     def outcome(self) -> bool:
-        """Client mode, after LostError: connect again (the same session) and say whether the
-        last commit point asked for committed."""
+        """Client mode, after LostError: whether the last commit point asked for committed. With
+        several programs ask ``Program.outcome()``: since C ABI 24 this one raises LibraryError
+        rather than choose between two programs' commit points."""
         if not self._lib._client:
             raise LoadError("client mode needs C ABI 14")
         rc = int(self._lib._dll.oliviadb_outcome(self._handle()))
@@ -558,6 +612,7 @@ class System:
         return program
 
     def close(self) -> None:
+        """Close the DL/I system handle and release its store or network connection. Safe to call twice."""
         if self._h is not None:
             self._lib._dll.oliviadb_close(self._h)
             self._h = None
@@ -591,30 +646,43 @@ class Pcb:
 
     @property
     def dbd_name(self) -> bytes:
+        """DBD name (bytes 1-8 of the DB PCB mask). Raises :class:`ArgumentError` on an I/O PCB."""
         return self._db()[0:8]
 
     @property
     def level(self) -> bytes:
+        """Segment hierarchy level number (bytes 9-10 of the DB PCB mask). Raises :class:`ArgumentError`
+        on an I/O PCB."""
         return self._db()[8:10]
 
     @property
     def processing_options(self) -> bytes:
+        """Processing options (``PROCOPT``, bytes 13-16 of the DB PCB mask). Raises :class:`ArgumentError`
+        on an I/O PCB."""
         return self._db()[12:16]
 
     @property
     def segment_name(self) -> bytes:
+        """Name of the last retrieved segment (bytes 21-28 of the DB PCB mask). Raises
+        :class:`ArgumentError` on an I/O PCB."""
         return self._db()[20:28]
 
     @property
     def key_feedback_len(self) -> int:
+        """Length in bytes of the current key feedback area (bytes 29-32 of the DB PCB mask).
+        Raises :class:`ArgumentError` on an I/O PCB."""
         return int.from_bytes(self._db()[28:32], self._order)
 
     @property
     def sensitive_segments(self) -> int:
+        """Number of sensitive segments defined for this PCB (bytes 33-36 of the DB PCB mask).
+        Raises :class:`ArgumentError` on an I/O PCB."""
         return int.from_bytes(self._db()[32:36], self._order)
 
     @property
     def key_feedback(self) -> bytes:
+        """Concatenated key feedback bytes from the root to the current segment (bytes 37+).
+        Raises :class:`ArgumentError` on an I/O PCB."""
         n = min(self.key_feedback_len, max(len(self.bytes) - 36, 0))
         return self._db()[36 : 36 + n]
 
@@ -848,6 +916,22 @@ class Program:
             raise lib._error("call layout")
         return n
 
+    def outcome(self) -> bool:
+        """Client mode: whether this program's last commit point committed, False also when it
+        asked for none. Ask after LostError from a call, sync or terminate of this program; it
+        answers for this program alone, also after the program has ended. Needs C ABI 24."""
+        lib = self._system._lib
+        if not lib._program_outcome or self.id is None:
+            raise LoadError(f"{lib.path} has C ABI version {lib.abi_version()}; Program.outcome needs 24")
+        rc = int(self._dll.oliviadb_program_outcome(self._system._handle(), self.id))
+        if rc == 1:
+            return True
+        if rc == 0:
+            return False
+        if rc == -5:
+            raise LostError(str(lib._error("outcome")))
+        raise lib._error("outcome")
+
     def waiting_for(self) -> list[Any]:
         """Who blocks this program's call that raised LockWaitError, as of now: the programs
         that hold a lock it needs and the programs queued before it, each as its owner (else
@@ -883,6 +967,7 @@ class Program:
             return LockWaitError(message, unknown=str(e))
 
     def abend_code(self) -> str:
+        """Return the abend code recorded for the last call on this program, or ``""`` when none."""
         c = self._dll.oliviadb_abend_code(self._handle())
         return c.decode(errors="replace") if c else ""
 
@@ -948,19 +1033,25 @@ class Ssa:
         self._quals: list[tuple[bytes, str, str, bytes]] = []
 
     def command_codes(self, codes: str) -> Ssa:
+        """Append SSA command codes (uppercase ASCII letters A-Z and ``-``, such as ``"D"`` or ``"L"``).
+        Returns ``self`` for chaining."""
         self._codes += codes
         return self
 
     def qual(self, field: str, op: str, value: bytes) -> Ssa:
+        """Add the first qualification statement ``(field op value)``. Returns ``self``."""
         return self._push(b"", field, op, value)
 
     def and_(self, field: str, op: str, value: bytes) -> Ssa:
+        """Append a dependent-AND (``*``) qualification statement. Returns ``self``."""
         return self._push(b"*", field, op, value)
 
     def or_(self, field: str, op: str, value: bytes) -> Ssa:
+        """Append an OR (``+``) qualification statement. Returns ``self``."""
         return self._push(b"+", field, op, value)
 
     def independent_and(self, field: str, op: str, value: bytes) -> Ssa:
+        """Append an independent-AND (``#``) qualification statement. Returns ``self``."""
         return self._push(b"#", field, op, value)
 
     def _push(self, join: bytes, field: str, op: str, value: bytes) -> Ssa:
@@ -975,6 +1066,14 @@ class Ssa:
         return name.ljust(8).encode()
 
     def build(self) -> bytes:
+        """Encode the SSA to its wire byte string.
+
+        Raises :class:`ArgumentError` if a segment or field name, command code, operator, or
+        qualification order is invalid.
+
+        >>> Ssa("CUST").qual("CUSTID", "=", b"C001").build()
+        b'CUST    (CUSTID   =C001)'
+        """
         out = bytearray(self._name8(self._segment, "segment name"))
         if self._codes:
             if not all(c.isascii() and (c.isupper() or c == "-") for c in self._codes):

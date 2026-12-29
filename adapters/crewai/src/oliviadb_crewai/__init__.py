@@ -46,6 +46,10 @@ def _parts(scope: str | None) -> list[str]:
 
 
 class OliviaDBStorage:
+    """CrewAI ``StorageBackend`` storing ``MemoryRecord`` entries and embeddings in OliviaDB agent
+    state under ``root`` (default ``("crewai", "memory")``). Enforces a single embedding dimension
+    across the root (raises ``ValueError`` on mismatch)."""
+
     def __init__(self, client: OliviaDbClient, *, root: Sequence[str] = ("crewai", "memory")):
         self.c = client
         self.root = list(root)
@@ -117,11 +121,15 @@ class OliviaDBStorage:
     # ---- StorageBackend -----------------------------------------------------------
 
     def save(self, records: list[MemoryRecord]) -> None:
+        """Store ``records`` under their scope namespaces. Raises ``ValueError`` on invalid scope or
+        embedding dimension mismatch."""
         self._check_dimension({len(r.embedding) for r in records if r.embedding}, write=True)
         for r in records:
             self.c.state_put(self._ns(r.scope), r.id, self._doc(r), index=["content"], vector=r.embedding)
 
     def update(self, record: MemoryRecord) -> None:
+        """Replace ``record`` (moving it if its scope changed). Raises ``ValueError`` on dimension
+        mismatch."""
         self._check_dimension({len(record.embedding)} if record.embedding else set(), write=True)
         for ns in self._where(record.id):
             if ns != self._ns(record.scope):
@@ -132,6 +140,7 @@ class OliviaDBStorage:
         return [i["namespace"] for i in self._all(None) if i["key"] == record_id]
 
     def get_record(self, record_id: str) -> MemoryRecord | None:
+        """Return the ``MemoryRecord`` with id ``record_id``, or ``None`` if absent."""
         for i in self._all(None):
             if i["key"] == record_id:
                 return self._rec(i)
@@ -146,6 +155,9 @@ class OliviaDBStorage:
         limit: int = 10,
         min_score: float = 0.0,
     ) -> list[tuple[MemoryRecord, float]]:
+        """Vector-search records under ``scope_prefix``, returning up to ``limit`` (default ``10``)
+        ``(record, score)`` pairs with ``score >= min_score`` (default ``0.0``). Raises ``ValueError``
+        on malformed scope or embedding dimension mismatch."""
         prefix = self._prefix(scope_prefix)  # refuses a malformed scope before any request
         self._check_dimension({len(query_embedding)} if query_embedding else set(), write=False)
         want = limit * 3 if (categories or metadata_filter) else limit
@@ -170,6 +182,7 @@ class OliviaDBStorage:
         older_than: datetime | None = None,
         metadata_filter: dict[str, Any] | None = None,
     ) -> int:
+        """Delete matching records under ``scope_prefix`` and return the number deleted."""
         n = 0
         for i in self._all(scope_prefix):
             if self._keep(self._rec(i), categories, metadata_filter, older_than, record_ids):
@@ -178,10 +191,13 @@ class OliviaDBStorage:
         return n
 
     def list_records(self, scope_prefix: str | None = None, limit: int = 200, offset: int = 0) -> list[MemoryRecord]:
+        """List records under ``scope_prefix``, newest first, sliced by ``offset`` and ``limit``
+        (default ``200``)."""
         recs = sorted((self._rec(i) for i in self._all(scope_prefix)), key=lambda r: r.created_at, reverse=True)
         return recs[offset : offset + limit]
 
     def list_scopes(self, parent: str = "/") -> list[str]:
+        """Return sorted immediate child scope paths beneath ``parent`` (default ``"/"``)."""
         base = _parts(parent)
         kids = set()
         for ns in self.c.iter_state_namespaces(prefix=self._prefix(parent)):
@@ -191,6 +207,7 @@ class OliviaDBStorage:
         return sorted(kids)
 
     def get_scope_info(self, scope: str) -> ScopeInfo:
+        """Return record count, categories, timestamp bounds, and child scopes for ``scope``."""
         recs = [self._rec(i) for i in self._all(scope)]
         times = [r.created_at for r in recs]
         return ScopeInfo(
@@ -203,12 +220,15 @@ class OliviaDBStorage:
         )
 
     def list_categories(self, scope_prefix: str | None = None) -> dict[str, int]:
+        """Return a mapping of category name to record count under ``scope_prefix``."""
         return dict(Counter(c for i in self._all(scope_prefix) for c in self._rec(i).categories))
 
     def count(self, scope_prefix: str | None = None) -> int:
+        """Return the number of stored records under ``scope_prefix``."""
         return len(self._all(scope_prefix))
 
     def reset(self, scope_prefix: str | None = None) -> None:
+        """Delete all records under ``scope_prefix`` (clears the stored vector dimension at root)."""
         if not _parts(scope_prefix):
             self._dim = None
         self.c.state_delete(self._prefix(scope_prefix), None, True)
@@ -216,6 +236,7 @@ class OliviaDBStorage:
     # ---- async variants ---------------------------------------------------------------
 
     async def asave(self, records: list[MemoryRecord]) -> None:
+        """Async equivalent of :meth:`save`."""
         await asyncio.to_thread(self.save, records)
 
     async def asearch(
@@ -227,6 +248,7 @@ class OliviaDBStorage:
         limit: int = 10,
         min_score: float = 0.0,
     ) -> list[tuple[MemoryRecord, float]]:
+        """Async equivalent of :meth:`search`."""
         return await asyncio.to_thread(
             self.search, query_embedding, scope_prefix, categories, metadata_filter, limit, min_score
         )
@@ -239,4 +261,5 @@ class OliviaDBStorage:
         older_than: datetime | None = None,
         metadata_filter: dict[str, Any] | None = None,
     ) -> int:
+        """Async equivalent of :meth:`delete`."""
         return await asyncio.to_thread(self.delete, scope_prefix, categories, record_ids, older_than, metadata_filter)

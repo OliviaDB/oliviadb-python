@@ -314,9 +314,11 @@ class OliviaDBKnowledgeStore:
     # -- the protocol, async
 
     async def read(self, path: str) -> str | None:
+        """Read the UTF-8 text stored at ``path``, or return ``None`` if absent."""
         return await asyncio.to_thread(self._read, path)
 
     async def write(self, path: str, content: str) -> None:
+        """Store ``content`` at ``path``, replacing any existing value and advancing its version."""
         await asyncio.to_thread(self._write, path, content)
 
     async def write_scoped(self, path: str, content: str, *, scope: KnowledgeMutationScope) -> None:
@@ -324,9 +326,11 @@ class OliviaDBKnowledgeStore:
         await self.write(scope.check_path(path), content)
 
     async def list(self, path: str = "/") -> list[str]:
+        """List immediate child names under directory ``path`` (default ``"/"``)."""
         return await asyncio.to_thread(self._children, _segments(path))
 
     async def delete(self, path: str) -> None:
+        """Delete the entry or subtree at ``path``."""
         await asyncio.to_thread(self._delete, path)
 
     async def delete_scoped(self, path: str, *, scope: KnowledgeMutationScope) -> None:
@@ -334,18 +338,23 @@ class OliviaDBKnowledgeStore:
         await self.delete(scope.check_path(path, recursive=True))
 
     async def exists(self, path: str) -> bool:
+        """Return ``True`` if a file or directory exists at ``path``."""
         return await asyncio.to_thread(self._exists, path)
 
     async def append(self, path: str, content: str) -> int:
+        """Append ``content`` to the file at ``path`` and return its new byte length."""
         return await asyncio.to_thread(self._append, path, content)
 
     async def read_range(self, path: str, start: int, end: int | None = None) -> str:
+        """Read a slice ``[start:end]`` of the text stored at ``path``."""
         return await asyncio.to_thread(self._read_range, path, start, end)
 
     async def list_versions_under(self, prefix: str) -> dict[str, int]:
+        """Return a mapping from path to current integer version for every entry under ``prefix``."""
         return await asyncio.to_thread(self._versions, prefix)
 
     async def on_change(self, path: str, callback: ChangeCallback) -> ChangeSubscription:
+        """Poll ``path`` for version changes and invoke ``callback``; returns a subscription handle."""
         watcher = PollingChangeWatcher(backend=self, prefix=path, callback=callback, interval_s=self._poll_interval_s)
         await watcher.start()
         return watcher
@@ -441,17 +450,21 @@ class OliviaDBStorage:
         self.c.state_clear(self._ns(stream_id, old))
 
     async def save_event(self, event: BaseEvent, context: Context) -> None:
+        """Append ``event`` to the active epoch of ``context.stream.id``."""
         stream_id = str(context.stream.id)
         await asyncio.to_thread(lambda: self._put(self._ns(stream_id, self._epoch(stream_id)), [event]))
 
     async def get_history(self, stream_id: StreamId) -> Iterable[BaseEvent]:
+        """Return all stored events for ``stream_id`` in write order."""
         return await asyncio.to_thread(self._get, str(stream_id))
 
     async def set_history(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
+        """Atomically replace the history of ``stream_id`` with ``events`` via a new epoch."""
         listed = list(events)
         await asyncio.to_thread(self._set, str(stream_id), listed)
 
     async def drop_history(self, stream_id: StreamId) -> None:
+        """Delete the stored history and epoch pointer for ``stream_id``."""
         await asyncio.to_thread(self._drop, str(stream_id))
 
     async def close(self) -> None:

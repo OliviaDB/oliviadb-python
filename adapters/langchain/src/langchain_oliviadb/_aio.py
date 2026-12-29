@@ -112,7 +112,7 @@ class _StateOps:
         key: str,
         value: Any,
         ttl_ms: int | None = None,
-        expected_version: int | None = None,
+        expected_revision: int | None = None,
         index: Any = None,
         vector: list[float] | None = None,
         visibility: str | None = None,
@@ -124,7 +124,7 @@ class _StateOps:
                 "key": key,
                 "value": value,
                 "ttl_ms": ttl_ms,
-                "expected_version": expected_version,
+                "expected_version": expected_revision,  # the name every server release reads
                 "index": index,
                 "vector": vector,
                 "visibility": visibility,

@@ -454,6 +454,20 @@ class V2LiveStreams(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_changes_of_the_async_handle_of_api_2(self) -> None:
+        async def run(adb: v2.AsyncDb, a: int) -> None:
+            async with await adb.changes(Shelves(), buffer=4, poll=0.02) as stream:
+                for i in range(a, a + 10):
+                    await asyncio.to_thread(self.put, i)
+                self.assertEqual([(await anext(stream)).path for _ in range(10)], shelf_paths(a, a + 10))
+
+        async def main() -> None:
+            await run(v2.AsyncDb(self.client), 0)
+            async with await AsyncNativeClient.connect_tcp("127.0.0.1", self.native_port, "token", "sdk-key") as native:
+                await run(v2.AsyncDb(native), 10)
+
+        asyncio.run(main())
+
 
 if __name__ == "__main__":
     unittest.main()

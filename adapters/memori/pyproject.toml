@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-memori"
-version = "0.7.0"
+version = "0.7.1"
 description = "Memori bring-your-own-database storage backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,7 +22,12 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against memori 3.3.6 (requirements-test.txt).
-dependencies = ["oliviadb>=0.7.0", "memori>=3.3.6,<3.4"]
+dependencies = ["oliviadb>=0.7.1", "memori>=3.3.6,<3.4"]
+
+# For the tests, where the framework's newest release does not bring it (the nightly run on the
+# newest releases; the pinned run takes requirements-test.in): openai drives the stand-in model of the tests.
+[project.optional-dependencies]
+test = ["openai"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

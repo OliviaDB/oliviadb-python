@@ -26,11 +26,21 @@ store, beside other programs and network clients, isolated from them by the serv
 system = Library.load().connect("dli.example.com:7655", key=api_key, ca_file="ca.pem")
 system.load_library("dli")  # checked against the server's library
 prog = system.schedule("PARTPSB", Runtime.ASCII_BE)
-# calls as above; a lost connection raises LostError, then system.outcome() for the last commit point
+# calls as above; a lost connection raises LostError, then prog.outcome() for that program's
+# last commit point (system.outcome() raises rather than choose between several programs)
 ```
 
 `Library.open` binds to a server too when `OLIVIADB_DLI_SERVER` is set (`unix:/path` for a socket
 on the server's host). See <https://docs.olivia-db.com/> ("DL/I programs").
+
+## Errors
+
+A refusal of the library is `LibraryError`; its `status` is the HTTP status a DL/I server refused
+with, else `None`. Two have a class of their own: `StoreDamagedError` (the store's directory is
+damaged or incomplete: restore it, do not try again; `path` is the directory or file the library names) and `ForbiddenError` (403), whose `scope` is the
+missing one, `oliviadb.read` or `oliviadb.write`. A database mapped with `map_database` whose directory holds a store's files but no `CURRENT` is refused by the
+mapping (a library of 0.7.1 or later; an earlier one refuses the first `schedule` that uses it). A
+mapped directory that does not exist is a new, empty database: check the path before you map it.
 
 ## Who holds the lock
 

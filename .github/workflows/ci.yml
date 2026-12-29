@@ -37,18 +37,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # liboliviadb_dli of the core's main, from its native image: main of this repository uses
+      # liboliviadb_dli and liboliviadb_embedded_ffi of the core's main, from its native image: main of this repository uses
       # the C ABI of the core's main (15 and 16 here), which the latest GitHub Release can lag
       # behind (tools/dli-lib.sh would take that one).
-      - name: DL/I library from the core's native image
+      - name: DL/I and embedded libraries from the core's native image
         run: |
           id=$(docker create "$OLIVIADB_NATIVE_IMAGE" /none)
           docker cp "$id:/oliviadb" "$RUNNER_TEMP/native"
           docker rm "$id" >/dev/null
           echo "OLIVIADB_DLI_LIB=$RUNNER_TEMP/native/lib/liboliviadb_dli.so" >> "$GITHUB_ENV"
+          echo "OLIVIADB_EMBEDDED_LIB=$RUNNER_TEMP/native/lib/liboliviadb_embedded_ffi.so" >> "$GITHUB_ENV"
       - run: ./check.sh
         env:
-          # tools/dli-lib.sh and tools/embedded-lib.sh download the core release's libraries with gh.
+          # tools/dli-lib.sh and tools/embedded-lib.sh download the core release's libraries with gh when none is set.
           GH_TOKEN: ${{ github.token }}
 
   client:
@@ -77,6 +78,30 @@ jobs:
         run: |
           . tools/test-server.sh
           cd oliviadb-client && python -m unittest discover -s tests -v
+
+  readme-examples:
+    # The first example of each adapter README, after its own install line, in a clean
+    # environment, against the server and a local stand-in for the model (no key).
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: . tools/test-server.sh && python3 tools/readme_examples.py
 
   typos:
     runs-on: ubuntu-24.04

@@ -36,10 +36,16 @@ CHECKED = Checked(PATH, SHELF)
 class Fake:
     """Each read finds the node one version newer: somebody else keeps writing it."""
 
+    #: What a 0.7 server lists (``GET /v1/capabilities``), as far as these tests care.
+    capabilities: frozenset[str] = frozenset({"txn.idempotency", "txn.idempotency-lookup"})
+
     def __init__(self, *answers: tuple[int, Any]) -> None:
         self.answers = list(answers)
         self.txns: list[Any] = []
         self.version = 6
+
+    def features(self) -> frozenset[str]:
+        return self.capabilities
 
     def get(self, path: str, params: Any) -> Rows:
         self.version += 1
@@ -119,11 +125,17 @@ class TxnReadsTest(unittest.TestCase):
                 Db(n).run_txn(f)
             self.assertEqual(runs, [1])
 
-    def test_a_server_that_does_not_know_the_lookup_is_not_supported(self) -> None:
-        # What a 0.6.5 server answers to a request without ``ops``.
-        old = (422, {"type": "https://olivia-db.com/problems/invalid-request", "detail": "ops: an array"})
-        with self.assertRaises(NotSupportedError):
-            Db(Fake(old)).txn_result("k")
+    def test_a_server_without_the_lookup_is_not_supported_whatever_it_answers(self) -> None:
+        # OliviaDB/oliviadb#1193. What a 0.6.13 and a 0.6.5 server answer (0.6.13 recorded from the
+        # release binary), and what each lists: no ``txn.idempotency-lookup``.
+        for detail in ('unknown member "lookup" of a transaction (it takes: ops, idempotency_key)', "ops: an array"):
+            old = Fake((422, {"type": "https://olivia-db.com/problems/invalid-request", "detail": detail}))
+            old.capabilities = frozenset({"txn.idempotency", "txn.returning"})
+            with self.assertRaises(NotSupportedError) as not_there:
+                Db(old).txn_result("k")
+            self.assertIn("txn.idempotency-lookup", str(not_there.exception))
+
+    def test_a_refusal_of_a_server_with_the_lookup_stands(self) -> None:
         other = (422, {"detail": "idempotency_key: profile p does not declare `idempotency keep <duration>`"})
         with self.assertRaises(InvalidRequestError) as e:
             Db(Fake(other)).txn_result("k")

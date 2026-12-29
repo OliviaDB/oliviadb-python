@@ -21,10 +21,12 @@ ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certifica
 `oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`):
 
 ```python
+import asyncio
 import os
 
 from google.adk.agents import Agent
 from google.adk.runners import Runner
+from google.genai import types
 from oliviadb import OliviaDbClient
 from oliviadb_google_adk import OliviaDBMemoryService, OliviaDBSessionService
 
@@ -35,7 +37,23 @@ runner = Runner(
     session_service=OliviaDBSessionService(client, root=("google-adk", "concierge")),
     memory_service=OliviaDBMemoryService(client, root=("google-adk", "concierge")),
 )
+
+
+async def main():
+    who = {"app_name": "concierge", "user_id": "ann", "session_id": "stay-1"}
+    if not await runner.session_service.get_session(**who):
+        await runner.session_service.create_session(**who)
+    question = types.Content(role="user", parts=[types.Part(text="Where is my order?")])
+    async for event in runner.run_async(user_id="ann", session_id="stay-1", new_message=question):
+        if event.is_final_response():
+            print(event.content.parts[0].text)
+
+
+asyncio.run(main())
 ```
+
+Set `ADK_MODEL` to a model ADK knows (for example `gemini-2.5-flash`, which reads
+`GOOGLE_API_KEY`).
 
 ## Ids
 

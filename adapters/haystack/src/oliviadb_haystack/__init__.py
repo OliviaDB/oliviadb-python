@@ -164,6 +164,7 @@ class OliviaDBDocumentStore:
 
     @property
     def client(self) -> OliviaDbClient:
+        """The :class:`~oliviadb.OliviaDbClient` used for requests (lazily created from ``url``)."""
         if self._client is None:
             assert self._url is not None
             self._client = OliviaDbClient(self._url, api_key=self._api_key.resolve_value(), ca_file=self._ca_file)
@@ -172,6 +173,8 @@ class OliviaDBDocumentStore:
     # ---- serialization ------------------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize store parameters (requires ``url`` initialization; raises ``ValueError`` if
+        constructed directly with a ``client``)."""
         if self._url is None:
             raise ValueError("a store made with a client object cannot be serialized: give url and api_key")
         return default_to_dict(
@@ -186,6 +189,7 @@ class OliviaDBDocumentStore:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OliviaDBDocumentStore:
+        """Reconstruct a document store from the dictionary produced by :meth:`to_dict`."""
         deserialize_secrets_inplace(data["init_parameters"], keys=["api_key"])
         return default_from_dict(cls, data)
 
@@ -223,15 +227,19 @@ class OliviaDBDocumentStore:
                 yield d
 
     def count_documents(self) -> int:
+        """Return the total number of stored documents in this index."""
         return sum(1 for _ in self.client.iter_state_list(self.ns, page=_PAGE))
 
     def filter_documents(self, filters: dict[str, Any] | None = None) -> list[Document]:
+        """Return all stored documents matching Haystack ``filters`` in write order."""
         return list(self._matching(filters))
 
     def count_documents_by_filter(self, filters: dict[str, Any]) -> int:
+        """Count stored documents matching Haystack ``filters``."""
         return sum(1 for _ in self._matching(filters))
 
     def count_unique_metadata_by_filter(self, filters: dict[str, Any], metadata_fields: list[str]) -> dict[str, int]:
+        """Count distinct values per field in ``metadata_fields`` across documents matching ``filters``."""
         seen: dict[str, set[str]] = {f: set() for f in metadata_fields}
         for d in self._matching(filters):
             for f in metadata_fields:
@@ -241,6 +249,7 @@ class OliviaDBDocumentStore:
         return {f: len(s) for f, s in seen.items()}
 
     def get_metadata_fields_info(self) -> dict[str, dict[str, str]]:
+        """Infer a map of metadata field names to their Haystack type descriptors."""
         info: dict[str, dict[str, str]] = {}
         for d in self._documents():
             for k, v in d.meta.items():
@@ -248,6 +257,8 @@ class OliviaDBDocumentStore:
         return info
 
     def get_metadata_field_min_max(self, metadata_field: str) -> dict[str, Any]:
+        """Return ``{"min": ..., "max": ...}`` for ``metadata_field``, or ``None`` bounds if absent.
+        Raises ``ValueError`` when stored values are not mutually comparable."""
         p = _meta_path(metadata_field)
         values = [d.meta[p] for d in self._documents() if p in d.meta and d.meta[p] is not None]
         if not values:
@@ -265,6 +276,8 @@ class OliviaDBDocumentStore:
         size: int = 10,
         filters: dict[str, Any] | None = None,
     ) -> tuple[list[Any], int]:
+        """Return ``(page, total_count)`` of distinct values of ``metadata_field``, optionally
+        filtered by ``filters`` and substring ``search_term`` (slice ``[from_:from_+size]``)."""
         p = _meta_path(metadata_field)
         unique: dict[str, Any] = {}
         for d in self._matching(filters):
@@ -348,15 +361,18 @@ class OliviaDBDocumentStore:
         return written
 
     def delete_documents(self, document_ids: list[str]) -> None:
+        """Delete documents with ids in ``document_ids`` along with their stored vectors."""
         for i in document_ids:
             self.client.state_delete(self.ns, i)
         self._drop_vectors(document_ids)
 
     def delete_all_documents(self) -> None:
+        """Delete every document and vector stored in this index."""
         self.client.state_clear(self.ns)
         self.client.state_delete(self._vectors, prefix=True)
 
     def delete_by_filter(self, filters: dict[str, Any]) -> int:
+        """Delete all documents matching ``filters`` and return how many were removed."""
         ids = [d.id for d in self._matching(filters)]
         self.delete_documents(ids)
         return len(ids)
@@ -420,6 +436,12 @@ class OliviaDBDocumentStore:
         scale_score: bool = False,
         return_embedding: bool | None = False,
     ) -> list[Document]:
+        """Retrieve up to ``top_k`` (default ``10``) documents nearest to ``query_embedding`` by
+        cosine similarity (scaled to ``[0, 1]`` when ``scale_score=True``).
+
+        Raises ``ValueError`` if ``query_embedding`` is empty and ``DocumentStoreError`` if its
+        dimension does not match any stored embedding dimension.
+        """
         if len(query_embedding) == 0 or not isinstance(query_embedding[0], float):
             raise ValueError("query_embedding should be a non-empty list of floats.")
         dim = len(query_embedding)
@@ -446,6 +468,9 @@ class OliviaDBDocumentStore:
     def bm25_retrieval(
         self, query: str, filters: dict[str, Any] | None = None, top_k: int = 10, scale_score: bool = False
     ) -> list[Document]:
+        """Retrieve up to ``top_k`` (default ``10``) documents matching ``query`` ranked by server
+        BM25 (sigmoid-scaled to ``(0, 1)`` when ``scale_score=True``). Raises ``ValueError`` if
+        ``query`` is empty."""
         if not query:
             raise ValueError("query should be a non-empty string")
         out = []
@@ -469,40 +494,51 @@ class OliviaDBDocumentStore:
     # ---- async forms (the client is synchronous: each runs in a worker thread) -----------------
 
     async def count_documents_async(self) -> int:
+        """Async equivalent of :meth:`count_documents`."""
         return await asyncio.to_thread(self.count_documents)
 
     async def filter_documents_async(self, filters: dict[str, Any] | None = None) -> list[Document]:
+        """Async equivalent of :meth:`filter_documents`."""
         return await asyncio.to_thread(self.filter_documents, filters)
 
     async def write_documents_async(
         self, documents: list[Document], policy: DuplicatePolicy = DuplicatePolicy.NONE
     ) -> int:
+        """Async equivalent of :meth:`write_documents`."""
         return await asyncio.to_thread(self.write_documents, documents, policy)
 
     async def delete_documents_async(self, document_ids: list[str]) -> None:
+        """Async equivalent of :meth:`delete_documents`."""
         await asyncio.to_thread(self.delete_documents, document_ids)
 
     async def delete_all_documents_async(self) -> None:
+        """Async equivalent of :meth:`delete_all_documents`."""
         await asyncio.to_thread(self.delete_all_documents)
 
     async def delete_by_filter_async(self, filters: dict[str, Any]) -> int:
+        """Async equivalent of :meth:`delete_by_filter`."""
         return await asyncio.to_thread(self.delete_by_filter, filters)
 
     async def update_by_filter_async(self, filters: dict[str, Any], meta: dict[str, Any]) -> int:
+        """Async equivalent of :meth:`update_by_filter`."""
         return await asyncio.to_thread(self.update_by_filter, filters, meta)
 
     async def count_documents_by_filter_async(self, filters: dict[str, Any]) -> int:
+        """Async equivalent of :meth:`count_documents_by_filter`."""
         return await asyncio.to_thread(self.count_documents_by_filter, filters)
 
     async def count_unique_metadata_by_filter_async(
         self, filters: dict[str, Any], metadata_fields: list[str]
     ) -> dict[str, int]:
+        """Async equivalent of :meth:`count_unique_metadata_by_filter`."""
         return await asyncio.to_thread(self.count_unique_metadata_by_filter, filters, metadata_fields)
 
     async def get_metadata_fields_info_async(self) -> dict[str, dict[str, str]]:
+        """Async equivalent of :meth:`get_metadata_fields_info`."""
         return await asyncio.to_thread(self.get_metadata_fields_info)
 
     async def get_metadata_field_min_max_async(self, metadata_field: str) -> dict[str, Any]:
+        """Async equivalent of :meth:`get_metadata_field_min_max`."""
         return await asyncio.to_thread(self.get_metadata_field_min_max, metadata_field)
 
     async def get_metadata_field_unique_values_async(
@@ -513,6 +549,7 @@ class OliviaDBDocumentStore:
         size: int = 10,
         filters: dict[str, Any] | None = None,
     ) -> tuple[list[Any], int]:
+        """Async equivalent of :meth:`get_metadata_field_unique_values`."""
         return await asyncio.to_thread(
             self.get_metadata_field_unique_values, metadata_field, search_term, from_, size, filters
         )
@@ -564,6 +601,7 @@ class OliviaDBEmbeddingRetriever:
         self.filter_policy = filter_policy
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize retriever parameters and its document store to a Haystack component dict."""
         return default_to_dict(
             self,
             document_store=self.document_store,
@@ -576,6 +614,7 @@ class OliviaDBEmbeddingRetriever:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OliviaDBEmbeddingRetriever:
+        """Reconstruct an embedding retriever from the dictionary produced by :meth:`to_dict`."""
         init = data.get("init_parameters", {})
         if "filter_policy" in init:
             init["filter_policy"] = FilterPolicy.from_str(init["filter_policy"])
@@ -590,6 +629,7 @@ class OliviaDBEmbeddingRetriever:
         scale_score: bool | None = None,
         return_embedding: bool | None = None,
     ) -> dict[str, list[Document]]:
+        """Run embedding retrieval and return ``{"documents": [...]}``."""
         docs = self.document_store.embedding_retrieval(
             query_embedding=query_embedding,
             filters=apply_filter_policy(self.filter_policy, self.filters, filters),
@@ -608,6 +648,7 @@ class OliviaDBEmbeddingRetriever:
         scale_score: bool | None = None,
         return_embedding: bool | None = None,
     ) -> dict[str, list[Document]]:
+        """Async equivalent of :meth:`run`."""
         return await asyncio.to_thread(self.run, query_embedding, filters, top_k, scale_score, return_embedding)
 
 
@@ -635,6 +676,7 @@ class OliviaDBBM25Retriever:
         self.filter_policy = filter_policy
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize retriever parameters and its document store to a Haystack component dict."""
         return default_to_dict(
             self,
             document_store=self.document_store,
@@ -646,6 +688,7 @@ class OliviaDBBM25Retriever:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OliviaDBBM25Retriever:
+        """Reconstruct a BM25 retriever from the dictionary produced by :meth:`to_dict`."""
         init = data.get("init_parameters", {})
         if "filter_policy" in init:
             init["filter_policy"] = FilterPolicy.from_str(init["filter_policy"])
@@ -659,6 +702,7 @@ class OliviaDBBM25Retriever:
         top_k: int | None = None,
         scale_score: bool | None = None,
     ) -> dict[str, list[Document]]:
+        """Run BM25 retrieval and return ``{"documents": [...]}``."""
         docs = self.document_store.bm25_retrieval(
             query=query,
             filters=apply_filter_policy(self.filter_policy, self.filters, filters),
@@ -675,4 +719,5 @@ class OliviaDBBM25Retriever:
         top_k: int | None = None,
         scale_score: bool | None = None,
     ) -> dict[str, list[Document]]:
+        """Async equivalent of :meth:`run`."""
         return await asyncio.to_thread(self.run, query, filters, top_k, scale_score)

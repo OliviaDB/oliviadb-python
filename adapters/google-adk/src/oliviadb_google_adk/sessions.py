@@ -98,6 +98,9 @@ def _append_lock(session: Session) -> asyncio.Lock:
 
 
 class OliviaDBSessionService(BaseSessionService):
+    """Google ADK ``BaseSessionService`` backed by OliviaDB agent state under ``root`` (default
+    ``("google-adk",)``), with compare-and-set revision checks and idempotent event delivery."""
+
     def __init__(self, client: OliviaDbClient, *, root: Sequence[str] = ("google-adk",)):
         self.c = client
         self.root = list(root)
@@ -356,23 +359,35 @@ class OliviaDBSessionService(BaseSessionService):
     async def create_session(
         self, *, app_name: str, user_id: str, state: dict[str, Any] | None = None, session_id: str | None = None
     ) -> Session:
+        """Create a new session (generating a UUID if ``session_id`` is omitted) and persist its
+        initial app, user, and session state. Raises ``AlreadyExistsError`` on duplicate id."""
         return await asyncio.to_thread(self._create, app_name, user_id, state, session_id)
 
     async def get_session(
         self, *, app_name: str, user_id: str, session_id: str, config: GetSessionConfig | None = None
     ) -> Session | None:
+        """Load a session with its merged app/user state and events, or return ``None`` if absent."""
         return await asyncio.to_thread(self._get, app_name, user_id, session_id, config)
 
     async def list_sessions(self, *, app_name: str, user_id: str | None = None) -> ListSessionsResponse:
+        """List stored sessions for ``app_name`` (filtered to ``user_id`` when given), ordered by
+        ``(last_update_time, user_id, id)``."""
         return await asyncio.to_thread(self._list, app_name, user_id)
 
     async def delete_session(self, *, app_name: str, user_id: str, session_id: str) -> None:
+        """Delete the session document, its event log, and its delivery claim records."""
         await asyncio.to_thread(self._delete, app_name, user_id, session_id)
 
     async def get_user_state(self, *, app_name: str, user_id: str) -> dict[str, Any]:
+        """Return the user-scoped state dictionary for ``(app_name, user_id)``."""
         return await asyncio.to_thread(self._user_state, app_name, user_id)
 
     async def append_event(self, session: Session, event: Event) -> Event:
+        """Append ``event`` to ``session`` atomically with compare-and-set and deduplication.
+
+        Partial events are returned without storage. Raises ``SessionNotFoundError`` if the session
+        was deleted and ``StaleSessionError`` if another writer advanced the session revision.
+        """
         if event.partial:
             return event
         # One Session object takes one append at a time: each append's rollback and revision marker

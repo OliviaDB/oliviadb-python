@@ -77,6 +77,7 @@ class OliviaDBStorage:
         return [*self.root, *(_component(p) for p in parts[:-1])], _component(parts[-1])
 
     async def write(self, key: str, data: bytes) -> None:
+        """Store raw ``data`` bytes at ``key``. Raises ``StorageError`` on invalid key or server error."""
         ns, k = self._where(key)
         try:
             await asyncio.to_thread(
@@ -86,6 +87,8 @@ class OliviaDBStorage:
             raise StorageError(f"write of '{key}' failed: {e}") from e
 
     async def read(self, key: str) -> bytes | None:
+        """Read raw bytes stored at ``key``, or return ``None`` if absent. Raises ``StorageError``
+        on invalid key or server error."""
         ns, k = self._where(key)
         try:
             d = await asyncio.to_thread(self.c.state_get, ns, k)
@@ -94,6 +97,7 @@ class OliviaDBStorage:
         return None if d is None else base64.b64decode(d["value"]["data"])
 
     async def delete(self, key: str) -> None:
+        """Delete the value stored at ``key``. Raises ``StorageError`` on invalid key or server error."""
         ns, k = self._where(key)
         try:
             await asyncio.to_thread(self.c.state_delete, ns, k)
@@ -122,6 +126,7 @@ class OliviaDBStorage:
         return sorted(out)
 
     async def list(self, query: str = "") -> list[str]:
+        """List stored keys matching prefix ``query`` (sorted). Raises ``StorageError`` on failure."""
         try:
             return await asyncio.to_thread(self._list, query)
         except OliviaDbError as e:
@@ -185,6 +190,8 @@ class OliviaDBMemoryStore(MemoryStore):
         self._n = 0
 
     async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
+        """Recall memory entries matching ``query`` within ``budget`` tokens, capped by
+        ``max_search_results`` when set."""
         limit = (options or {}).get("max_search_results") or self.max_search_results
         r = await asyncio.to_thread(
             self.c.recall, query, self.budget, self.thread, thread_only=self.thread_only or None
@@ -205,11 +212,13 @@ class OliviaDBMemoryStore(MemoryStore):
         return await asyncio.to_thread(self.c.remember, self.thread, text, step)
 
     async def add(self, content: str, metadata: Metadata | None = None) -> Any:
+        """Remember ``content`` as an episode in this store's thread. Raises ``ValueError`` if empty."""
         if not content.strip():
             raise ValueError("OliviaDBMemoryStore.add: content must not be empty.")
         return await self._remember(content)
 
     async def add_messages(self, messages: list[Message], context: AddMessagesContext | None = None) -> Any:
+        """Remember text content of ``messages`` as one episode, or return ``None`` if none have text."""
         lines = []
         for m in messages:
             text = " ".join(b["text"] for b in m.get("content", []) if "text" in b)

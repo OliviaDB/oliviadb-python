@@ -19,10 +19,12 @@ Tested with strands-agents 1.70.0.
 Python 3.10 or later. On PyPI from 0.7.0:
 
 ```sh
-pip install oliviadb-strands
+pip install oliviadb-strands "strands-agents[openai]"
 ```
 
-It pulls `oliviadb` and `strands-agents`.
+The adapter pulls `oliviadb` and `strands-agents`; the `openai` extra is for the model of the example
+below, which reads `OPENAI_API_KEY`. Without a `model`, Strands calls Amazon Bedrock with your AWS
+credentials.
 
 ## Example
 
@@ -37,10 +39,12 @@ from oliviadb import OliviaDbClient
 from oliviadb_strands import OliviaDBMemoryStore, OliviaDBStorage
 from strands import Agent
 from strands.memory import MemoryManager
+from strands.models.openai import OpenAIModel
 from strands.session.snapshot_session_manager import SnapshotSessionManager
 
 client = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="oliviadb-ca.pem")
 agent = Agent(
+    model=OpenAIModel(model_id="gpt-4o-mini"),
     session_manager=SnapshotSessionManager("ticket-1", storage=OliviaDBStorage(client)),
     memory_manager=MemoryManager(stores=[OliviaDBMemoryStore(client, name="notes")]),
 )

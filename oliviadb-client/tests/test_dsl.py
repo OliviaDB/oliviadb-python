@@ -106,7 +106,9 @@ class DslTest(unittest.TestCase):
         self.assertEqual(
             Path.root("Customer").key("C1").child("Note").level("").ordinal("02").text, "Customer/C1/Note/~02"
         )
-        self.assertEqual(Twin(ord="0a").suffix() + Twin(at=2).suffix(), "~0a@2")
+        with self.assertWarns(DeprecationWarning):  # sdk-dsl.md 3.11: no positions in typed code
+            by_position = Twin(at=2)
+        self.assertEqual(Twin(ord="0a").suffix() + by_position.suffix(), "~0a@2")
 
     def test_layouts_and_missing_fields(self) -> None:
         v = {

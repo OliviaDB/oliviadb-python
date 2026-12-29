@@ -61,6 +61,12 @@ class BasicScenario(unittest.TestCase):
         with self.lib.connect(addr, key=key, ca_file=ca, server_name="localhost") as sys_:
             self.assertTrue(sys_.is_remote())
             self.scenario(sys_)
+            if self.lib.abi_version() >= 24:
+                # A commit point that changed data, asked about by its program, also once ended.
+                p = sys_.schedule("LOADPSB", dli.Runtime.ASCII_BE)
+                self.assertTrue(p.call(1, "ISRT", bytearray(b"C00009OUTCOME   XXXX"), [dli.Ssa("CUST").build()]).blank)
+                p.terminate()
+                self.assertTrue(p.outcome())
             with self.assertRaisesRegex(dli.LibraryError, "BANKDB"):
                 sys_.define(DBD.replace("BYTES=20", "BYTES=24"))
             with self.assertRaisesRegex(dli.LibraryError, "client mode"):

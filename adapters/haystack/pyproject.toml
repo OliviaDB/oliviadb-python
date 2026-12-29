@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-haystack"
-version = "0.7.0"
+version = "0.7.1"
 description = "Haystack document store and retrievers backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against haystack-ai 3.6.0 (requirements-test.txt).
-dependencies = ["oliviadb>=0.7.0", "haystack-ai>=3.6,<4"]
+dependencies = ["oliviadb>=0.7.1", "haystack-ai>=3.6,<4"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.24"]
