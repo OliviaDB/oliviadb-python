@@ -49,6 +49,12 @@ def oliviadb_server_options() -> dict[str, Any]:
 
 @pytest.fixture(scope="session")
 def oliviadb_container(oliviadb_container_options: dict[str, Any]) -> Iterator[OliviaDbContainer]:
+    """Session-scoped pytest fixture yielding a started :class:`~oliviadb.testing.OliviaDbContainer`.
+
+    Reads the image from ``OLIVIADB_IMAGE`` and skips the test when the variable is unset or
+    ``docker`` is unavailable. Override :func:`oliviadb_container_options` to pass constructor
+    options.
+    """
     image = os.environ.get("OLIVIADB_IMAGE", "")
     if not image:
         pytest.skip("OLIVIADB_IMAGE is not set")
@@ -60,6 +66,11 @@ def oliviadb_container(oliviadb_container_options: dict[str, Any]) -> Iterator[O
 
 @pytest.fixture(scope="session")
 def oliviadb_server(oliviadb_server_options: dict[str, Any]) -> Iterator[OliviaDbServer]:
+    """Session-scoped pytest fixture yielding a started :class:`~oliviadb.testing.OliviaDbServer`.
+
+    Uses ``binary`` from :func:`oliviadb_server_options` or ``OLIVIADB_SERVER_BIN`` and skips the
+    test when neither is configured.
+    """
     if "binary" not in oliviadb_server_options and not os.environ.get("OLIVIADB_SERVER_BIN"):
         pytest.skip("OLIVIADB_SERVER_BIN is not set")
     with OliviaDbServer(**oliviadb_server_options) as server:

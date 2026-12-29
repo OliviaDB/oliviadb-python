@@ -396,14 +396,14 @@ class Backfill(unittest.TestCase):
         )
         gen = str(Path(work.name) / "gen")
         r = subprocess.run(
-            [cli, "codegen", str(v2), "--lang", "python", "--profile", "sdk", "--out", gen],
+            [cli, "codegen", str(v2), "--lang", "python", "--profile", "sdk", "--api", "2", "--out", gen],
             capture_output=True,
             text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         sys.path.insert(0, gen)
         self.addCleanup(sys.path.remove, gen)
-        self.addCleanup(sys.modules.pop, "sdk_sdk", None)
+        self.addCleanup(sys.modules.pop, "sdk_sdk_v2", None)
         spec = importlib.util.spec_from_file_location("backfill", SCHEMA.parents[1] / "examples" / "backfill.py")
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
@@ -417,11 +417,14 @@ class Backfill(unittest.TestCase):
             class Writer(mod.Db):  # type: ignore[misc,name-defined]
                 """Changes s1 after the page that holds it was read."""
 
-                def list_pages(self, *a: Any, **kw: Any) -> Any:
-                    for n, page in enumerate(super().list_pages(*a, **kw)):
-                        if n == 0:
-                            http.request("PATCH", "/v1/aggregates/Shelf/s1", {"fields": {"label": "changed"}})
-                        yield page
+                pages = 0
+
+                def list(self, listing: Any) -> Any:
+                    page = super().list(listing)
+                    if self.pages == 0:
+                        http.request("PATCH", "/v1/aggregates/Shelf/s1", {"fields": {"label": "changed"}})
+                    self.pages += 1
+                    return page
 
             mod.Db = Writer
             self.assertEqual(mod.backfill(http), 5)

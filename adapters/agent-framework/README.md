@@ -9,10 +9,11 @@ memory recalled before a run, as a user message marked as data, and remembered a
 ## Install
 
 ```sh
-pip install oliviadb-agent-framework
+pip install oliviadb-agent-framework agent-framework-openai
 ```
 
-Python 3.11 or later (agent-framework-core needs it); opentelemetry-api below 1.46, whose
+`agent-framework-openai` is the chat client of the example below, which reads `OPENAI_API_KEY`;
+any Agent Framework chat client serves. Python 3.11 or later (agent-framework-core needs it); opentelemetry-api below 1.46, whose
 changed `get_logger` agent-framework-core 1.26 cannot import with.
 
 ## Example
@@ -22,14 +23,16 @@ ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certifica
 `oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`):
 
 ```python
+import asyncio
 import os
 
 from agent_framework import Agent
+from agent_framework.openai import OpenAIChatClient
 from oliviadb import OliviaDbClient
 from oliviadb_agent_framework import OliviaDBHistoryProvider, OliviaDBMemoryProvider
 
 client = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="oliviadb-ca.pem")
-chat_client = ...  # any Agent Framework chat client
+chat_client = OpenAIChatClient(model="gpt-4o-mini")
 agent = Agent(
     chat_client,
     "You are a helpdesk agent.",
@@ -38,6 +41,14 @@ agent = Agent(
         OliviaDBMemoryProvider(client, thread="helpdesk"),
     ],
 )
+
+
+async def main():
+    session = agent.create_session(session_id="ticket-1")
+    print(await agent.run("Where is my order?", session=session))
+
+
+asyncio.run(main())
 ```
 
 **One key for several people shares their memory: each of them can get the facts the others told

@@ -48,6 +48,9 @@ def _live_events(events: list[Event]) -> list[Event]:
 
 
 class OliviaDBMemoryService(BaseMemoryService):
+    """Google ADK ``BaseMemoryService`` storing searchable event memories in OliviaDB agent state
+    under ``[*root, app_name, "memory", user_id, session_id]``."""
+
     def __init__(
         self,
         client: OliviaDbClient,
@@ -118,6 +121,8 @@ class OliviaDBMemoryService(BaseMemoryService):
                 self._put(app, user, where, e.id, e.content, e.author, datetime.fromtimestamp(e.timestamp).isoformat())
 
     async def add_session_to_memory(self, session: Session) -> None:
+        """Index the surviving (non-rewound, non-deleted) events of ``session`` into memory,
+        replacing any previously stored entries for that session."""
         await asyncio.to_thread(
             self._add_events, session.app_name, session.user_id, session.id, _live_events(session.events), True
         )
@@ -131,6 +136,7 @@ class OliviaDBMemoryService(BaseMemoryService):
         session_id: str | None = None,
         custom_metadata: Mapping[str, object] | None = None,
     ) -> None:
+        """Index ``events`` for ``(app_name, user_id)`` without replacing existing session entries."""
         await asyncio.to_thread(self._add_events, app_name, user_id, session_id or "-", list(events), False)
 
     async def add_memory(
@@ -141,6 +147,7 @@ class OliviaDBMemoryService(BaseMemoryService):
         memories: Sequence[MemoryEntry],
         custom_metadata: Mapping[str, object] | None = None,
     ) -> None:
+        """Store explicit ``MemoryEntry`` objects under ``(app_name, user_id)``."""
         import uuid
 
         def go():
@@ -159,6 +166,9 @@ class OliviaDBMemoryService(BaseMemoryService):
         await asyncio.to_thread(go)
 
     async def search_memory(self, *, app_name: str, user_id: str, query: str) -> SearchMemoryResponse:
+        """Search stored memories for ``(app_name, user_id)`` matching ``query`` (up to
+        ``MAX_RESULTS`` hits, default ``10``)."""
+
         def go():
             hits = self.c.state_search(
                 self._p(app_name, "memory", user_id),
@@ -183,6 +193,7 @@ class OliviaDBMemoryService(BaseMemoryService):
         return await asyncio.to_thread(go)
 
     async def delete_memory(self, *, app_name: str, user_id: str, memory_id: str | None = None) -> None:
+        """Delete ``memory_id`` and record a tombstone so re-adding the session does not restore it."""
         if not memory_id:
             return
 

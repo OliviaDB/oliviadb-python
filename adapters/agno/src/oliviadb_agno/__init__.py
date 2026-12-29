@@ -102,12 +102,14 @@ class OliviaDb(JsonDb):
     # -- serialisation of the database itself
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize non-secret configuration fields (including ``root``) to a dictionary."""
         d = super().to_dict()
         d["root"] = self.root
         return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OliviaDb:
+        """Not supported because credentials are not serialized; always raises ``NotImplementedError``."""
         raise NotImplementedError(
             "OliviaDb.from_dict: a database needs its client (credentials are not serialised); "
             "build OliviaDb(client, root=data['root'], ...) from your own configuration"

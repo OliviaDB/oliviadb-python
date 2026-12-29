@@ -190,6 +190,8 @@ class OliviaDBVectorStore(VectorStoreBase):  # type: ignore[misc]
         payloads: list[dict[str, Any]] | None = None,
         ids: list[str] | None = None,
     ) -> None:
+        """Insert ``vectors`` with optional ``payloads`` under ``ids``. Raises ``ValueError`` if
+        ``ids`` is ``None``."""
         if ids is None:
             raise ValueError("insert needs ids")
         ps = payloads if payloads is not None else [{} for _ in vectors]
@@ -218,16 +220,20 @@ class OliviaDBVectorStore(VectorStoreBase):  # type: ignore[misc]
         top_k: int = 5,
         filters: dict[str, Any] | None = None,
     ) -> list[Point]:
+        """Vector-search up to ``top_k`` (default ``5``) points nearest to ``vectors`` matching
+        optional ``filters``."""
         rows = self._find(top_k, vector=[float(x) for x in vectors], filter=server_filter(filters))
         return [self._point(r, score=True) for r in rows]
 
     def keyword_search(self, query: str, top_k: int = 5, filters: dict[str, Any] | None = None) -> list[Point]:
+        """Lexical BM25 search for ``query`` returning up to ``top_k`` (default ``5``) points."""
         if not query.strip():
             return []
         rows = self._find(top_k, query=query, lexical=True, only_matches=True, filter=server_filter(filters))
         return [self._point(r, score=True) for r in rows]
 
     def get(self, vector_id: str) -> Point | None:
+        """Fetch one point by ``vector_id``, or return ``None`` if absent."""
         row = self.c.state_get(self._ns, str(vector_id))
         return None if row is None else self._point(row)
 
@@ -263,6 +269,7 @@ class OliviaDBVectorStore(VectorStoreBase):  # type: ignore[misc]
         raise RuntimeError(f"memory {vector_id!r} is being changed by others: update given up")
 
     def delete(self, vector_id: str) -> None:
+        """Delete the point identified by ``vector_id``."""
         self.c.state_delete(self._ns, str(vector_id))
 
     def list(self, filters: dict[str, Any] | None = None, top_k: int | None = 100) -> _list[_list[Point]]:
@@ -271,15 +278,19 @@ class OliviaDBVectorStore(VectorStoreBase):  # type: ignore[misc]
         return [[self._point(r) for r in rows]]
 
     def list_cols(self) -> _list[str]:
+        """List collection names present under ``root``."""
         return [ns[len(self.root)] for ns in self.c.iter_state_namespaces(prefix=self.root)]
 
     def delete_col(self) -> None:
+        """Delete every point in this collection's namespace."""
         self.c.state_clear(self._ns)
 
     def col_info(self) -> dict[str, Any]:
+        """Return ``{"name": ..., "namespace": ...}`` describing this collection."""
         return {"name": self.collection_name, "namespace": self._ns}
 
     def reset(self) -> None:
+        """Clear all points in this collection (alias of :meth:`delete_col`)."""
         self.delete_col()
 
 

@@ -31,6 +31,8 @@ step "REUSE compliance"
 # At release preparation (a release-* branch): no CHANGELOG entry of the next trunk was carried into the
 # section being released without its change (tools/check_carried_entries.py).
 python3 -m unittest tools/test_check_carried_entries.py
+# The release SBOM describes the built packages (tools/release-sbom.py, OliviaDB/oliviadb#1123).
+python3 -B tools/test_release_sbom.py
 case "$(git rev-parse --abbrev-ref HEAD)" in release-*) git fetch -q origin && python3 tools/check_carried_entries.py ;; esac
 if command -v reuse >/dev/null 2>&1; then reuse lint
 elif command -v uvx >/dev/null 2>&1; then uvx --from 'reuse[charset-normalizer]' reuse lint
@@ -47,7 +49,8 @@ fi
 python3 tools/check_install_docs.py
 python3 tools/check_publish_list.py
 python3 tools/check_large_files.py
-python3 -m unittest tools/test_free_port.py tools/test_spawn_server.py tools/test_adapter_docs.py tools/test_project_urls.py tools/test_release_publishers.py tools/test_check_large_files.py tools/test_release_guard.py
+python3 tools/check_api_docs.py --stats
+python3 -m unittest tools/test_free_port.py tools/test_spawn_server.py tools/test_adapter_docs.py tools/test_project_urls.py tools/test_release_publishers.py tools/test_check_large_files.py tools/test_release_guard.py tools/test_check_api_docs.py
 MYPYPATH=oliviadb-client/src "$VENVS/lint/bin/mypy" --strict oliviadb-client/src/oliviadb oliviadb-dli/src/oliviadb_dli tools/dli_wheels.py tools/embedded_wheels.py oliviadb-client/tests/typecheck_aio.py
 # Everything from here on builds, installs and tests a copy of the tree (the files git knows, and
 # new ones it does not ignore): building writes egg-info, build/ and native libraries into the
@@ -85,6 +88,7 @@ step "embedded library"
 . tools/embedded-lib.sh
 step oliviadb-client
 (cd oliviadb-client && python3 -m unittest discover -s tests -v)
+python3 tools/check_api_docs.py --doctest-live
 step "native example"
 PYTHONPATH=oliviadb-client/src python3 examples/native_shelf.py
 step oliviadb-dli
@@ -100,6 +104,7 @@ rm -rf "$_wheels"
 _py=$(cd "$VENVS/dli/bin" && pwd)/python
 (cd oliviadb-dli/tests && env -u OLIVIADB_DLI_LIB OLIVIADB_REQUIRE_DLI=1 OLIVIADB_REQUIRE_BUNDLED=1 \
   "$_py" -m unittest -v test_basic test_randomizer test_call_layout test_replace test_call_group test_connect_options test_ops_scenarios)
+env -u OLIVIADB_DLI_LIB "$_py" tools/check_api_docs.py --doctest-dli
 # Where no wheel fits pip builds the sdist: that stops and says why (OliviaDB/oliviadb#943).
 env -u SSL_CERT_FILE -u REQUESTS_CA_BUNDLE python3 tools/check_sdist_refuses.py "$VENVS/dli/bin/python" oliviadb-dli oliviadb-embedded
 step oliviadb-embedded
@@ -117,12 +122,13 @@ _py=$(cd "$VENVS/embedded/bin" && pwd)/python
 _t=$(mktemp -d)
 cp oliviadb-client/tests/test_embedded.py "$_t/"
 (cd "$_t" && env -u OLIVIADB_EMBEDDED_LIB "$_py" -c "import oliviadb.embedded as e; p = e.library_path(); assert '_native' in str(p), p; print('embedded library:', p)" &&
-  env -u OLIVIADB_EMBEDDED_LIB OLIVIADB_REQUIRE_EMBEDDED=1 "$_py" -m unittest -v test_embedded)
+  env -u OLIVIADB_EMBEDDED_LIB OLIVIADB_REQUIRE_EMBEDDED=1 "$_py" -m unittest -v test_embedded &&
+  env -u OLIVIADB_EMBEDDED_LIB "$_py" "$_tree/tools/check_api_docs.py" --doctest-embedded)
 rm -rf "$_t"
 step adapters
 python3 adapters/run_tests.py --venvs "$VENVS"
 step "client tests that need pytest and pydantic"
-(cd oliviadb-client && PYTHONPATH=src "$VENVS/langchain/bin/python" -m unittest -v tests.test_constraints tests.test_pytest_plugin)
+(cd oliviadb-client && PYTHONPATH=src "$VENVS/langchain/bin/python" -m unittest -v tests.test_constraints tests.test_model_types tests.test_pytest_plugin)
 step "adapter types"
 for d in adapters/*/src; do
   a=$(basename "$(dirname "$d")")

@@ -38,12 +38,14 @@ import urllib.request
 import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from ._tls import client_context
+from ._token import Token, TokenSource
 from .txnid import CAPABILITY, is_write, new_txn_id, op_paths, txn_route
 
 __all__ = [
+    "UNSET",
     "AuthenticationError",
     "ChangeEvents",
     "ConditionFailedError",
@@ -79,7 +81,22 @@ __all__ = [
     "path_template",
     "txn_route",
 ]
-__version__ = "0.7.0"
+
+
+if TYPE_CHECKING:
+    from .dsl import UNSET
+
+
+def __getattr__(name: str) -> Any:
+    # ``UNSET`` is the generated patches' "leave it" (OliviaDB/oliviadb#329); ``dsl`` imports this module.
+    if name == "UNSET":
+        from .dsl import UNSET
+
+        return UNSET
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__version__ = "0.7.1"
 
 
 @dataclass(frozen=True)
@@ -131,6 +148,7 @@ class RetryEvent:
 
     @property
     def path_template(self) -> str:
+        """The request path with every key replaced by ``{key}`` (safe for metric labels and span names)."""
         return path_template(self.path)
 
 
@@ -154,7 +172,11 @@ def path_template(path: str) -> str:
     """A request path without its keys (OliviaDB/oliviadb#111): in an aggregate path
     (``/v1/aggregates/Customer/C1/Account/A2``, or a native request's ``/Customer/C1``) the type
     names stay and each key becomes ``{key}``; of any other route (``/v1/memory/...``) the first two
-    segments stay and the rest is ``{...}``. The query string is dropped."""
+    segments stay and the rest is ``{...}``. The query string is dropped.
+
+    >>> path_template("/v1/aggregates/Customer/C1/Account/A2?as_of=10")
+    '/v1/aggregates/Customer/{key}/Account/{key}'
+    """
     base = path.split("?", 1)[0]
     parts = [x for x in base.split("/") if x]
     head: list[str] = []
@@ -263,7 +285,8 @@ def _warn_clear_text(host: str) -> None:
         local = ipaddress.ip_address(h).is_loopback
     except ValueError:
         local = h == "localhost" or h.endswith(".localhost")
-    if local or h in _CLEAR_WARNED:
+    # `.invalid` never resolves (RFC 2606): the host of the in-process client, which sends nothing.
+    if local or h in _CLEAR_WARNED or h == "embedded.invalid":
         return
     _CLEAR_WARNED.add(h)
     LOG.warning(
@@ -342,9 +365,8 @@ class OliviaDbError(Exception):
         """The error of an answer, of the subclass its status and type say."""
         kind = str(problem.get("type", ""))
         if kind == "outcome-unknown" or kind.endswith("/outcome-unknown") or status == 504:
-            # A 504 the server marks retryable (REMEMBER's, idempotent) is not an unknown outcome.
-            if problem.get("retryable") is True:
-                return UnavailableError(status, problem)
+            # Even when the server marks 504 retryable (REMEMBER with step_id), the write may
+            # have committed: it stays OutcomeUnknownError with retryable=True (#1230).
             return OutcomeUnknownError(status, problem)
         reason = problem.get("reason")
         short = kind.rsplit("/", 1)[-1]
@@ -484,7 +506,12 @@ class OliviaDbError(Exception):
 
 
 class NotFoundError(OliviaDbError):
-    """404: no such node, index entry or route."""
+    """404: no such node, index entry or route.
+
+    >>> err = OliviaDbError.of(404, {"type": "not-found", "detail": "no such node"})
+    >>> isinstance(err, NotFoundError) and err.status == 404
+    True
+    """
 
 
 class ConflictError(OliviaDbError):
@@ -625,7 +652,12 @@ class ConditionFailedError(IntegrityError, PreconditionFailedError):
 
 class OutcomeUnknownError(OliviaDbError):
     """504, or a write that was sent and whose answer did not come (timeout, connection lost): it may
-    or may not have been applied. Read before sending it again, or ask with :attr:`txn_id`."""
+    or may not have been applied. Read before sending it again, or ask with :attr:`txn_id`.
+
+    >>> err = OliviaDbError.of(504, {"type": "timeout", "detail": "timed out"})
+    >>> isinstance(err, OutcomeUnknownError)
+    True
+    """
 
     @property
     def txn_id(self) -> str | None:
@@ -919,6 +951,32 @@ class Event:
 STARTED_WAIT = 3.0
 
 
+#: The problem of a change stream whose connection ended without the server's word.
+_DROPPED = json.dumps(
+    {
+        "type": "unavailable",
+        "status": 503,
+        "retryable": True,
+        "detail": "the change stream was dropped: open it again from the last position",
+    }
+)
+
+
+def _lines(resp: Any) -> Iterator[bytes]:
+    """The lines of a stream as they come. ``read1`` raises for a connection that ended inside the
+    answer; iterating the response would take it for the end (OliviaDB/oliviadb#1167)."""
+    rest = b""
+    while True:
+        try:
+            chunk = resp.read1(65536)
+        except (OSError, http.client.HTTPException) as e:
+            raise _stream_error(_DROPPED) from e
+        if not chunk:
+            return
+        *whole, rest = (rest + chunk).split(b"\n")
+        yield from whole
+
+
 def _stream_error(data: str) -> OliviaDbError:
     """The problem of an ``error`` event, with which the server ends a stream (it shuts down, or the
     credential no longer authenticates)."""
@@ -932,7 +990,11 @@ class ChangeEvents:
     ``start_position`` is the position the stream starts after, as the server fixed it (the ``started``
     event, spec native-protocol.md 4); ``None`` when the server did not say. ``close()`` ends it. A
     stream the server ends with an ``error`` event (it shuts down, or the credential no longer
-    authenticates) raises that problem; open it again after the last position when it is retryable."""
+    authenticates) raises that problem; open it again after the last position when it is retryable.
+
+    A change stream never ends by itself: a connection that is lost, or closed by anything but
+    ``close()``, raises a retryable ``UnavailableError``. Iteration ends only after ``close()``, or
+    after the problem was raised."""
 
     def __init__(self, resp: Any, wait: float) -> None:
         self.start_position: str | None = None
@@ -969,8 +1031,11 @@ class ChangeEvents:
                     event = line[6:].strip()
                 elif line.startswith("data:"):
                     data.append(line[5:].strip())
-        except Exception:  # a closed or dropped connection ends the stream
+        except Exception:  # a dropped connection: the same as one that ended, below
             pass
+        if not self._closed:
+            # A change stream never ends by itself (OliviaDB/oliviadb#1167).
+            self._q.put(("", "error", _DROPPED))
         self._q.put(None)
 
     @property
@@ -1158,6 +1223,9 @@ class _Stream:
         # Python 3.10 takes read(-1) as "to the end of the connection", not of the answer.
         return cast(bytes, self._resp.read(None if n < 0 else n))
 
+    def read1(self, n: int) -> bytes:
+        return cast(bytes, self._resp.read1(n))
+
     def close(self) -> None:
         self._resp.close()
         if self._conn is not None:
@@ -1198,7 +1266,7 @@ class OliviaDbClient:
         self,
         base_url: str | list[str],
         *,
-        token: str | None = None,
+        token: Token | None = None,
         api_key: str | None = None,
         ca_file: str | None = None,
         timeout: float = 30.0,
@@ -1209,7 +1277,12 @@ class OliviaDbClient:
         on_request: RequestHooks = None,
         on_retry: Callable[[RetryEvent], None] | Sequence[Callable[[RetryEvent], None]] | None = None,
     ):
-        """``base_url``: the server, or the nodes of a high-availability pair (all of them):
+        """``token``: the OAuth token, or a function that gives it (OliviaDB/oliviadb#1153): asked again
+        shortly before the token's ``exp`` and after a 401, once for all threads; a refused request is
+        sent once more if the function then gives another token. A blocking function: under
+        ``AsyncDb`` it runs on the thread of the request.
+
+        ``base_url``: the server, or the nodes of a high-availability pair (all of them):
         a refused connection or a retryable 503 moves the client to the node the answer
         names as primary (``oliviadb-primary``), else to the next one. ``pool_size``: idle
         connections kept per node (0: a connection per request).
@@ -1235,7 +1308,8 @@ class OliviaDbClient:
             if parsed.scheme == "http" and parsed.hostname:
                 _warn_clear_text(parsed.hostname)
         self.cur = 0
-        self.auth = f"Bearer {token}" if token is not None else f"Token {api_key}"
+        self._tokens = TokenSource(token) if callable(token) else None
+        self._credential = f"Bearer {token}" if token is not None else f"Token {api_key}"
         self.timeout = timeout
         self.retries = retries
         self.retry_for = retry_for
@@ -1253,12 +1327,23 @@ class OliviaDbClient:
             None if pool_size <= 0 or _uses_proxy(b) else _Pool(b, pool_size, timeout, self.ctx) for b in self.bases
         ]
 
+    @property
+    def auth(self) -> str:
+        """The ``Authorization`` header of the next request."""
+        return self._credential if self._tokens is None else f"Bearer {self._tokens.get()}"
+
+    @property
+    def _renews_token(self) -> bool:
+        return self._tokens is not None
+
     def add_retry_listener(self, fn: Callable[[RetryEvent], None]) -> OliviaDbClient:
         """Another ``RetryEvent`` hook next to ``on_retry`` (OliviaDB/oliviadb#111)."""
         self.on_retry = _add_listener(self.on_retry, fn)  # type: ignore[arg-type,assignment]
         return self
 
     def remove_retry_listener(self, fn: Callable[[RetryEvent], None]) -> OliviaDbClient:
+        """Remove a retry listener previously added with :meth:`add_retry_listener` (or ``on_retry``).
+        Returns the client."""
         self.on_retry = _remove_listener(self.on_retry, fn)  # type: ignore[arg-type]
         return self
 
@@ -1333,13 +1418,17 @@ class OliviaDbClient:
             has: bool | None = None
             keep = _CAPS_RETRY_AFTER
             try:
-                h = {"Authorization": self.auth, "Accept": "application/json"}
                 wait = min(_CAPS_TIMEOUT, self.timeout)
-                status, _, raw = self._exchange(node, "GET", "/v1/capabilities", None, h, False, True, wait)
+                for last in (False, True):
+                    auth = self.auth
+                    h = {"Authorization": auth, "Accept": "application/json"}
+                    status, _, raw = self._exchange(node, "GET", "/v1/capabilities", None, h, False, True, wait)
+                    if status != 401 or last or not self._renewed(auth):
+                        break
                 if status == 200:
                     features = _object(cast(bytes, raw)).get("features")
                     has = isinstance(features, list) and CAPABILITY in features
-                elif 400 <= status < 500 and status != 429:
+                elif 400 <= status < 500 and status != 429 and not (status == 401 and self._tokens):
                     has = False
                 if has is not None:
                     keep = float("inf")
@@ -1418,7 +1507,8 @@ class OliviaDbClient:
         read = _is_read(method, path)
         again = read or bool(resend)
         data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-        h = {"Authorization": self.auth, "Accept": "application/json"}
+        auth = self.auth
+        h = {"Authorization": auth, "Accept": "application/json"}
         if data is not None:
             h["Content-Type"] = "application/json"
         tp = None if headers and "traceparent" in headers else _traceparent_of(self.traceparent)
@@ -1430,9 +1520,11 @@ class OliviaDbClient:
         # With several nodes every one gets its turn before the retries run out.
         budget = self.retries * len(self.bases)
         deadline = time.monotonic() + self.retry_for
-        # A write that was sent once and got no answer may have been applied (and is sent again under
-        # its key): whatever then ends the retries is an unknown outcome, not "not done" (#659).
-        maybe_applied = False
+        # A write that was sent once and got no answer or 504 outcome-unknown may have been applied
+        # (and is sent again under its key): whatever then ends the retries is an unknown outcome,
+        # not "not done" (#659, #1230).
+        first_unknown: str | None = None
+        renewed = False  # a 401 was followed by another token once
         #: The nodes whose connection failed in this request, and the failure that the same request
         #: would meet again (a certificate): after one, each other node is tried once (spec 2.1).
         failed_at: set[int] = set()
@@ -1443,6 +1535,8 @@ class OliviaDbClient:
             return attempt < budget or time.monotonic() < deadline
 
         while True:
+            if self._tokens is not None and attempt:
+                h["Authorization"] = auth = self.auth
             sent_data, sent_h = data, h
             if txn is not None:
                 # Per node: a node without the capability never gets the handle (spec 4.15).
@@ -1473,6 +1567,22 @@ class OliviaDbClient:
                 if 300 <= status < 400:
                     problem = _redirected(status, rh.get("Location"))
                 err = OliviaDbError.of(status, problem)
+                # A 401 is answered before any work: the same request goes again with a new token.
+                try:
+                    other = status == 401 and not renewed and self._renewed(auth)
+                except Exception as e:
+                    if first_unknown is not None:  # the first copy may have been applied
+                        raise _outcome_unknown(
+                            f"{method} {path_template(path)}: {first_unknown}, then no token ({e})"
+                        ) from e
+                    raise
+                if other:
+                    renewed = True
+                    h["Authorization"] = auth = self.auth
+                    _call_hooks(self.on_retry, RetryEvent("http", method, path, attempt + 1, err, 0.0))
+                    continue
+                if isinstance(err, OutcomeUnknownError) and not read and first_unknown is None:
+                    first_unknown = f"the first copy answered {status} ({err.detail})"
                 pool = self._pools[self.cur]
                 if pool is not None and _not_serving(status, problem):
                     # A load balancer picks the node per connection: the next try opens a new one.
@@ -1502,9 +1612,13 @@ class OliviaDbClient:
                     if wait:
                         time.sleep(wait)
                     continue
-                if maybe_applied and isinstance(err, UnavailableError):
+                if (
+                    first_unknown is not None
+                    and not isinstance(err, OutcomeUnknownError)
+                    and (isinstance(err, (UnavailableError, AuthenticationError)) or err.retryable)
+                ):
                     raise _outcome_unknown(
-                        f"{method} {path_template(path)}: the first copy got no answer, then {err.detail}"
+                        f"{method} {path_template(path)}: {first_unknown}, then {err.detail}"
                     ) from err
                 raise err from None
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
@@ -1513,8 +1627,8 @@ class OliviaDbClient:
                 where = f"{method} {path_template(path)}: {_address(self.bases[self.cur])}"
                 if sent and not again:
                     raise _outcome_unknown(f"{where}: no answer ({e})") from e
-                if sent and not read:
-                    maybe_applied = True
+                if sent and not read and first_unknown is None:
+                    first_unknown = "the first copy got no answer"
                 # A node that is down, or a read that got no answer: the next node, or the same
                 # one after a pause (one address may stand for a pair, or a server that restarts).
                 final = _final_failure(e)
@@ -1522,8 +1636,8 @@ class OliviaDbClient:
                 if final:
                     final_error = where, e
                 if len(failed_at) >= len(self.bases) if final_error else not may_retry():
-                    if maybe_applied:
-                        raise _outcome_unknown(f"{where}: no answer ({e})") from e
+                    if first_unknown is not None:
+                        raise _outcome_unknown(f"{where}: {first_unknown}, then {e}") from e
                     at, cause = final_error or (where, e)
                     tls = _is_tls_failure(cause)
                     raise _unavailable(f"{at}: {cause}", tls=tls, retryable=final_error is None) from cause
@@ -1534,6 +1648,13 @@ class OliviaDbClient:
                 _call_hooks(self.on_retry, RetryEvent("http", method, path, attempt, e, wait))
                 if wait:
                     time.sleep(wait)
+
+    def _renewed(self, refused: str) -> bool:
+        """After a 401 to a request that carried ``refused``: whether there is another token now."""
+        if self._tokens is None:
+            return False
+        self._tokens.rejected(refused.removeprefix("Bearer "))
+        return self.auth != refused
 
     def _exchange(
         self,
@@ -1700,7 +1821,20 @@ class OliviaDbClient:
     ) -> dict[str, Any]:
         """Write an episode and its facts; idempotent per step_id (the ``Idempotency-Key``): sent
         again after a lost answer, the server replays the first call's result. Without a step_id
-        it would write twice, so it is not sent again."""
+        it would write twice, so it is not sent again.
+
+        >>> import os
+        >>> with OliviaDbClient(
+        ...     os.environ["OLIVIADB_SERVER_URL"],
+        ...     api_key=os.environ["OLIVIADB_API_KEY"],
+        ...     timeout=10.0,
+        ...     retries=2,
+        ... ) as c:
+        ...     w = c.remember("doctest-thread", "Customer prefers email", step_id="doc-mem-1")
+        ...     r = c.recall("email preference", thread="doctest-thread")
+        ...     isinstance(w, dict) and "text" in r and "items" in r
+        True
+        """
         return self._post(
             "/v1/memory/remember",
             {
@@ -1747,11 +1881,22 @@ class OliviaDbClient:
         )
 
     def expand(self, pack: str, ref: str) -> dict[str, Any]:
+        """Expand one item reference from a previous :meth:`recall` pack (``POST /v1/memory/expand``).
+
+        Returns the full episode or fact behind ``ref``. Raises :class:`NotFoundError` (404) when
+        ``pack`` or ``ref`` is unknown.
+        """
         return self._post("/v1/memory/expand", {"pack": pack, "ref": ref})
 
     def feedback(
         self, pack: str, used_refs: list[str] | None = None, answer: str | None = None, outcome: str | None = None
     ) -> dict[str, Any]:
+        """Record which recalled items were used and the call's outcome (``POST /v1/memory/feedback``).
+
+        ``pack`` is the pack id returned by :meth:`recall`; ``used_refs``, ``answer`` and ``outcome``
+        are optional and omitted when ``None``. Raises :class:`OliviaDbError` when the server refuses
+        the request.
+        """
         return self._post(
             "/v1/memory/feedback", {"pack": pack, "used_refs": used_refs, "answer": answer, "outcome": outcome}
         )
@@ -1759,6 +1904,12 @@ class OliviaDbClient:
     def assert_fact(
         self, entity: str, attr: str, value: str, evidence: str | None = None, expected_version: int | str | None = None
     ) -> dict[str, Any]:
+        """Assert a fact ``(entity, attr, value)`` in agent memory (``POST /v1/memory/facts``).
+
+        ``evidence`` attaches supporting text. ``expected_version`` guards against concurrent changes
+        to the scope's history (412 :class:`PreconditionFailedError` on mismatch). Needs the
+        ``memory`` key scope.
+        """
         return self._post(
             "/v1/memory/facts",
             {
@@ -1771,12 +1922,26 @@ class OliviaDbClient:
         )
 
     def retract(self, fact_id: int | str, reason: str | None = None) -> dict[str, Any]:
+        """Retract a previously asserted fact by id (``POST /v1/memory/facts/retract``).
+
+        ``fact_id`` accepts an integer or decimal string. Needs the ``memory`` key scope; raises
+        :class:`NotFoundError` (404) when the fact does not exist.
+        """
         return self._post("/v1/memory/facts/retract", {"fact_id": fact_id, "reason": reason})
 
     def consolidate(self, cool_after_days: int | None = None) -> dict[str, Any]:
+        """Consolidate older episodes into digests (``POST /v1/memory/consolidate``).
+
+        ``cool_after_days`` overrides the server's default age threshold in days when given. Needs
+        the ``memory`` key scope.
+        """
         return self._post("/v1/memory/consolidate", {"cool_after_days": cool_after_days})
 
     def export_subject(self, entity: str) -> dict[str, Any]:
+        """Export every episode and fact stored for ``entity`` (``POST /v1/admin/subjects/export``).
+
+        Requires the ``admin`` key scope; raises :class:`ForbiddenError` (403) without it.
+        """
         return self._post("/v1/admin/subjects/export", {"entity": entity})
 
     def erase_subject(self, entity: str, request_state: str | None = None) -> dict[str, Any]:
@@ -1824,9 +1989,13 @@ class OliviaDbClient:
         return self._request("GET", "/v1/path?" + urllib.parse.urlencode({"p": p}))[1]
 
     def catalog(self) -> dict[str, Any]:
+        """Return the server's data catalog (``GET /v1/data/catalog``): collections and node types
+        readable by this key."""
         return self._request("GET", "/v1/data/catalog")[1]
 
     def data_recall(self, query: str, budget: int = 1000, collection: str | None = None) -> dict[str, Any]:
+        """Recall ranked snippets from layer-1 data within a token ``budget`` (default ``1000``;
+        ``POST /v1/data/recall``). ``collection`` restricts the search to one collection when set."""
         return self._post("/v1/data/recall", {"query": query, "budget": budget, "collection": collection})
 
     # ---- agent state (namespaced documents) ------------------------------------------
@@ -1859,7 +2028,8 @@ class OliviaDbClient:
                 "key": key,
                 "value": value,
                 "ttl_ms": ttl_ms,
-                "expected_revision": expected_revision if expected_revision is not None else expected_version,
+                # The wire name every server release reads: an old one ignores the newer name.
+                "expected_version": expected_revision if expected_revision is not None else expected_version,
                 "index": index,
                 "vector": vector,
                 "visibility": visibility,
@@ -1904,6 +2074,19 @@ class OliviaDbClient:
         return self._post("/v1/state/append", {"namespace": _levels(namespace), "value": value, "ttl_ms": ttl_ms})
 
     def state_get(self, namespace: list[str], key: str) -> dict[str, Any] | None:
+        """Read one agent-state document at ``(namespace, key)`` (``POST /v1/state/get``).
+
+        Returns the document dictionary, or ``None`` when no document exists (404). Other HTTP
+        errors are raised as :class:`OliviaDbError`.
+
+        >>> import os
+        >>> with OliviaDbClient(os.environ["OLIVIADB_SERVER_URL"], api_key=os.environ["OLIVIADB_API_KEY"]) as c:
+        ...     _ = c.state_put(["doctest", "client"], "k1", {"n": 1})
+        ...     doc = c.state_get(["doctest", "client"], "k1")
+        ...     _ = c.state_delete(["doctest", "client"], "k1")
+        ...     doc["value"]["n"]
+        1
+        """
         try:
             return self._post("/v1/state/get", {"namespace": _levels(namespace), "key": key})
         except OliviaDbError as e:
@@ -1932,9 +2115,17 @@ class OliviaDbClient:
                 self._no_get_many = True
         return [self.state_get(namespace, k) for k in keys]
 
-    def state_delete(self, namespace: list[str], key: str | None = None, prefix: bool = False) -> int:
-        r = self._post("/v1/state/delete", {"namespace": _levels(namespace), "key": key, "prefix": prefix or None})
-        return int(r["deleted"])
+    def state_delete(
+        self, namespace: list[str], key: str | None = None, prefix: bool = False, visibility: str | None = None
+    ) -> int:
+        """Delete one document (``key``), or with ``prefix`` every document under the namespace path;
+        returns how many were deleted. ``visibility`` (``"private"`` or ``"tenant"``) says which of
+        your two documents of one key to delete; without it the private one goes first. A server
+        before 0.7.1 refuses it with a 422 and deletes nothing."""
+        body: dict[str, Any] = {"namespace": _levels(namespace), "key": key, "prefix": prefix or None}
+        if visibility is not None:
+            body["visibility"] = visibility
+        return int(self._post("/v1/state/delete", body)["deleted"])
 
     def state_clear(self, namespace: list[str]) -> int:
         """Delete every document of this namespace and of no other: ``state_delete(..., prefix=True)``
@@ -1955,7 +2146,16 @@ class OliviaDbClient:
     ) -> list[dict[str, Any]]:
         """One page of a namespace's documents in key order (``reverse``: newest keys first).
         ``after`` is the ``next`` of the previous page (:meth:`state_list_page`) or a key.
-        To read a whole namespace use :meth:`iter_state_list`."""
+        To read a whole namespace use :meth:`iter_state_list`.
+
+        >>> import os
+        >>> with OliviaDbClient(os.environ["OLIVIADB_SERVER_URL"], api_key=os.environ["OLIVIADB_API_KEY"]) as c:
+        ...     _ = c.state_put(["doctest", "list"], "a", {"v": 1})
+        ...     items = c.state_list(["doctest", "list"])
+        ...     _ = c.state_delete(["doctest", "list"], "a")
+        ...     any(item["key"] == "a" for item in items)
+        True
+        """
         return cast("list[dict[str, Any]]", self.state_list_page(namespace, after, limit, reverse)["items"])
 
     def state_list_page(
@@ -2109,6 +2309,10 @@ class OliviaDbClient:
         return str(self._post("/v1/watches", {"entities": entities, "paths": paths})["id"])
 
     def watch_read(self, watch_id: str) -> dict[str, Any]:
+        """Poll pending events of a watch created with :meth:`watch` (``GET /v1/watches/{id}``).
+
+        Raises :class:`NotFoundError` (404) when ``watch_id`` is unknown or expired.
+        """
         return self._request("GET", f"/v1/watches/{urllib.parse.quote(watch_id)}")[1]
 
     def change_stream(self, paths: list[str], start: str = "now", wait: float = STARTED_WAIT) -> ChangeEvents:
@@ -2117,7 +2321,14 @@ class OliviaDbClient:
         made after this returns is on the stream; ``start_position`` is that start. A server older
         than 0.6 sends no such event and nothing until the first change: after ``wait`` seconds the
         stream is returned with ``start_position`` ``None`` (``start_confirmed`` false) and a write made
-        right after may fall before the start."""
+        right after may fall before the start.
+
+        >>> import os
+        >>> with OliviaDbClient(os.environ["OLIVIADB_SERVER_URL"], api_key=os.environ["OLIVIADB_API_KEY"]) as c:
+        ...     with c.change_stream(["Shelf/*"]) as stream:
+        ...         stream.start_confirmed
+        True
+        """
         q = urllib.parse.urlencode([("path", p) for p in paths] + [("from", start)])
         resp = self._request("GET", f"/v1/changes?{q}", headers={"Accept": "text/event-stream"}, stream=True)
         return ChangeEvents(resp, wait)
@@ -2125,8 +2336,9 @@ class OliviaDbClient:
     def events(self, watch_id: str, last_event_id: str | None = None) -> Generator[Event, None, None]:
         """Server-sent events of a watch, as they come (a blocking generator: ``close()`` it to
         end the stream). It waits for the next event without a time limit and does not connect
-        again after a dropped connection: call ``events`` again with ``last_event_id`` set to the
-        id of the last event you handled."""
+        again after a dropped connection, which raises a retryable ``UnavailableError``: call
+        ``events`` again with ``last_event_id`` set to the id of the last event you handled. The
+        iteration ends by itself only when the server no longer has the watch."""
         h = {"Accept": "text/event-stream"}
         if last_event_id is not None:
             h["Last-Event-ID"] = last_event_id
@@ -2135,7 +2347,7 @@ class OliviaDbClient:
             eid: str | None = None
             event = "message"
             data: list[str] = []
-            for raw in resp:
+            for raw in _lines(resp):
                 line = raw.decode().rstrip("\r\n")
                 if not line:
                     if data:

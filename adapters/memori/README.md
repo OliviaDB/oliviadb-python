@@ -12,10 +12,10 @@
 Python 3.10 or later. On PyPI from 0.7.0:
 
 ```sh
-pip install oliviadb-memori
+pip install oliviadb-memori openai
 ```
 
-It pulls `oliviadb` and `memori`.
+The adapter pulls `oliviadb` and `memori`; `openai` is for the model client of the example below.
 
 ## Example
 

@@ -8,6 +8,246 @@ server releases).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
+`oliviadb-embedded` and `oliviadb-dli` of this release carry the 0.7.1 core: see the
+[release notes](https://docs.olivia-db.com/latest/release-notes/)
+and [upgrading to 0.7.1](https://docs.olivia-db.com/latest/upgrade-0.7.1/).
+
+### Fixed
+
+- Every read of a reference to a node whose key holds `:` (`urn:isbn:1`, a time) failed with
+  "key text has the raw character ':'", and so did the replay of a keyed `run_txn` that wrote such
+  a key. Key text now keeps `:` as the server writes it; `%3A`, which earlier clients wrote, is
+  still read, and text you stored compares unequal to the new form. Refs OliviaDB/oliviadb#344
+- A 504 the server marks retryable (`remember` with `step_id`) is now `OutcomeUnknownError` with
+  `retryable` true; it was `UnavailableError`. Code that catches `UnavailableError` around such a
+  call catches `OutcomeUnknownError` too. Refs OliviaDB/oliviadb#1230.
+- Once a copy of a write was answered 504 `outcome-unknown` or got no answer, retries that
+  subsequently give up on 503/429/401 or transport failures now end as `OutcomeUnknownError` with
+  the last refusal in its text (including `remember` with `step_id`, transactions with an
+  `idempotency_key`, and asynchronous clients). Refs OliviaDB/oliviadb#1230.
+- An operation added after the transaction was sent is refused with `TxnClosedError`, as in API 1
+  (`oliviadb.v2` and `EntityDb`). Refs OliviaDB/oliviadb#107
+- `state_put` of the client and of `oliviadb-langgraph` and `langchain-oliviadb` sends the revision
+  guard as `expected_version`, the name every server release reads; the argument stays
+  `expected_revision`.
+
+### Deprecated
+
+- `oliviadb.dsl.Db` and `oliviadb.aio.AsyncDb` (API 1 entry points) emit a `DeprecationWarning`
+  at the caller's line (kept working through 0.7): use your classes as the model (`EntityDb` /
+  `AsyncEntityDb` in `oliviadb.model`) or `oliviadb codegen --api 2` (`oliviadb.v2.Db` /
+  `oliviadb.v2.AsyncDb`). Refs OliviaDB/oliviadb#975
+- `OliviaDbContainer.add_key(profiles=...)` and `OliviaDbServer(profiles=...)` emit a
+  `DeprecationWarning` at the caller's line naming `scopes=`. Refs OliviaDB/oliviadb#975
+
+### Refused in words: a broken page cursor, an empty key
+
+- `oliviadb.dsl.Db.__init__` and `oliviadb.aio.AsyncDb.__init__` now annotate `client` / `db` with
+  the supported OliviaDB client types (`OliviaDbClient`, `NativeClient`, `ReconnectingNativeClient`,
+  `SyncBridge`, and on `AsyncDb` also `Db`, `AsyncNativeClient`, `ReconnectingAsyncNativeClient`)
+  instead of `Any`, so `mypy --strict` catches passing a URL string or other wrong object.
+  `Db(...)` with a test double now needs a `cast` for type checkers; nothing changes at run time. Refs OliviaDB/oliviadb#362
+
+- A profile's `settings` are checked when the schema is written: a statement the schema language
+  does not have (`txn scope cross max 100` without `records`) is refused by the program that declares
+  it, not by the server at its start.
+- A grant whose path ends wrong for its verb (`update Customer/{id}/Order`, `list Customer/{id}`) is
+  refused when the schema is written, in the words the server uses at its start.
+- A page cursor belongs to its listing. Its text carries a mark (`ol1.`) and a checksum of the listing
+  (parent, node, index and its values, `from` and `to`, order, condition) and of itself. A cursor of
+  another listing, and a text that was cut, changed or made up, is refused before anything is sent:
+  `InvalidCursorError` (also a `V2Error` and a `ValueError`). A web service answers 400. API 2 listings still take the cursors 0.7.0
+  gave out. A 0.7.0 client does not read a new cursor: during a rolling upgrade, send the pages of one
+  walk to one version. The checksum is no signature.
+- A key part that is empty is refused before anything is sent. A read with an empty key was answered
+  as a listing (403 about listing).
+
+### Fixed: the embedded engine ignored the idempotency key of a one-node write
+
+`Db.insert`, `put`, `update` and `delete` with `idempotency_key=` on an embedded database did not send
+the key, so a repeat of the call wrote again (0.7.0 too; a write inside `db.txn` was not affected).
+The key now reaches the engine and a repeat answers the stored result, as over HTTP. A request header
+the engine cannot take is now refused by name instead of being left out.
+
+### Deprecated: a keyed child that says neither unique nor duplicate
+
+0.7 declares such a child `duplicate` and now says so when the schema is emitted; 0.8 will declare it
+`unique`. Write the one you mean (`unique=True` or `duplicate=True`).
+
+A child below a node that is not unique can no longer be sent with an unclear path: inside one
+transaction, inserting it below a node inserted in that transaction is refused with a message that
+says what to do.
+
+### Fixed: a case class declared as a dataclass twice
+
+A `@olv.case` class that also had `@dataclass` was declared with no fields, and its values were not
+stored. It is now refused with a message that says to leave `@dataclass` out.
+
+### Fixed: children that share a key
+
+A node of a child that is not `unique` (the default), or has no key, has an address of its own: it is read, listed,
+looked up, changed and deleted at that address. Before, a hit of an index failed to parse, and reading,
+saving or deleting such a node was refused (422), and so was inserting a child without a key.
+### API 2 `Find.answer` and code-first schema validation
+
+- `oliviadb.v2.Find.answer` reads both the canonical `shape=v2` answer (`items`/`node`) and the
+  deprecated v1 shape (`results`/`root`). Refs OliviaDB/oliviadb#565
+- `oliviadb.schema.Schema.olv()` raises `SchemaError` naming the missing parent when a `@child`
+  class is listed without its parent class, instead of emitting an empty schema. Refs
+  OliviaDB/oliviadb#627
+
+### Fixed: a test server whose port was taken
+
+- `OliviaDbServer` starts again on other ports, up to three times, when a port it chose was taken before the
+  server bound it; with a range of just two ports it fails at once and says so.
+
+### `state_delete` of one visibility
+
+- Deleting a state document takes an optional `visibility` (`private` or `tenant`), for a key that has
+  a document of each. A server before 0.7.1 refuses it with a 422 and deletes nothing. Refs
+  OliviaDB/oliviadb#1195
+
+- `Embedded.client(...)` no longer warns of an unencrypted connection: it sends nothing over a
+  network. Refs OliviaDB/oliviadb#980.
+
+### Adapter README examples run as written
+
+- The install line of each adapter README now brings what its first example needs (the model
+  client of agno, memori, pydantic-ai, strands, ag2 and agent-framework), and the examples of
+  agent-framework, claude-agent-sdk, google-adk and langchain are complete programs. CI installs
+  each adapter into a clean environment and runs the example against a stand-in model.
+  Refs OliviaDB/oliviadb#1187
+
+### A refused resend keeps the outcome unknown
+
+- A transaction under an idempotency key whose first copy got no answer, and whose second copy a
+  reconnecting native client is refused (a 503 that is not retryable, say), raises
+  `OutcomeUnknownError`, not the refusal: the first copy may have been applied.
+  Refs OliviaDB/oliviadb#659
+
+### Typed key bounds
+
+- `after`, `to` and `prefix` of listings, counts and aggregates of `Db` and `AsyncDb` are
+  `KeyBound` (a key part, or a list or tuple of them; `oliviadb.dsl.KeyPart`), so
+  `db.list(c, prefix=3.14)` is a `mypy` error instead of a late failure.
+  Refs OliviaDB/oliviadb#362
+
+### A lost change stream
+
+- A change stream whose connection is lost raises a retryable `UnavailableError` over HTTP
+  (`OliviaDbClient.change_stream`); it ended like a finished loop. Watch events
+  (`OliviaDbClient.events`) raise the same when the connection is cut. Refs OliviaDB/oliviadb#1167
+
+### `txn_result` against an older server
+
+- A server before 0.7 is `NotSupportedError` whatever its refusal says: the client reads the
+  capability `txn.idempotency-lookup` instead of the answer's text. A 0.6.13 server answered a
+  plain 422. `NativeClient.features()` gives the handshake's capabilities. Refs OliviaDB/oliviadb#1193
+
+### Variants in the class model
+
+- The cases of a `variant on` as subclasses: `olv.aggregate(discriminator=)`, `olv.case`,
+  `olv.unknown_case`, `olv.discriminator`, repositories of a case, `change_case`, `OtherCase`.
+  Refs OliviaDB/oliviadb#634
+
+### The release's SBOM
+
+- The SPDX document of a release describes the packages of the release: each with its checksums,
+  the runtime dependencies it declares, and the native libraries it holds with the crates linked
+  into them. It no longer lists what is in the repository checkout (test pins, workflows). Refs
+  OliviaDB/oliviadb#1123
+
+### Generated code newer than the library
+
+- A name of `oliviadb.v2` that the installed library does not have is an `AttributeError` that names
+  the library's version and says what to update. Refs OliviaDB/oliviadb#1140
+
+### Results and change records
+
+- `Twin(at=n)` is deprecated (`DeprecationWarning`): a position names another node after a concurrent insert or delete.
+  Name the child by its ordinal. Refs OliviaDB/oliviadb#352
+- Typed node keys: `result.node_key(Note.Key)` and `change.node_key(Note.Key)`, and `last_step()`
+  of a version 2 transaction for the place of a step's result. Refs OliviaDB/oliviadb#356
+- `outcome` on a result of a version 2 write and on a change record: `inserted`, `updated`,
+  `deleted`, `checked`, `read`, `moved`, `copied`, or the word of a newer server. A change's
+  `replace` is `updated`. `op` is unchanged. Refs OliviaDB/oliviadb#356
+
+### The typed layer of API 2 in async code
+
+- `oliviadb.v2.AsyncDb`: the methods of `v2.Db` under the same names, awaited, `all` as an
+  `async for`, `changes` as the asynchronous stream, and `Txn.read_async`, `peek_async`,
+  `update_checked_async`. A cancelled call sends no further request; a write in flight has an
+  unknown outcome. Refs OliviaDB/oliviadb#354
+- `v2.Db.transaction` and `run_txn` given an `async def` raise `TypeError` instead of dropping it.
+  Refs OliviaDB/oliviadb#354
+
+### Many inserts with the typed layer
+
+- `oliviadb.v2.Db.insert_many` and `insert_many_auto`: rows cut into transactions, an outcome for
+  each row and each transaction, and with `idempotency_key` a repeat that stores every row once.
+  Refs OliviaDB/oliviadb#354
+
+### The model and the key's profile
+
+- `EntityDb.open` refuses a class with a field that the key's profile neither reads nor writes, or
+  cannot hold the mask it shows, naming the fields; a field the answer does not have raises
+  `NotLoaded` and is no longer read as `None` when it is optional. A `NotFoundError` under row
+  rules says so. Refs OliviaDB/oliviadb#626
+- Native clients: `catalog()`, the data catalog over the native protocol (`catalog.native`).
+
+### The commit point of one program
+
+- `oliviadb-dli`: `Program.outcome()` says whether that program's last commit point committed, for
+  a host with several programs on one system bound to a DL/I server (C ABI 24). With such a
+  library `System.outcome()` raises rather than choose between two programs' commit points.
+
+### Added (- `save`, `update` and `delete` of the typed model take `if_version`: the write happens only if the node was not
+  written since a version the caller read earlier, such as the `ETag` of a former request. A node
+  written since it, deleted and made again, or a version older than the server keeps is a
+  concurrent update; a transaction run again keeps the caller's version. The version is that of
+  the read, not a counter of the node: hand it back as it came. Refs OliviaDB/oliviadb#332.
+embedded database on disk)
+
+- `oliviadb.embedded.Embedded.open_at(path, schema, mode=..., durability=...)` opens a database that stays
+  on disk; `db.admin()` erases data subjects, backs up and releases history; `Embedded.restore_backup`.
+  A forked child is refused. `GET /v1/changes` answers a batch in process, and agent memory and state
+  routes answer as on a server. Refs OliviaDB/oliviadb#980
+
+### Documentation (classes as the model)
+
+- The READMEs link the guides for the model. Refs OliviaDB/oliviadb#975.
+
+### Fixed (keywords of `AsyncDb`, `UNSET`)
+
+- `AsyncDb.insert`, `put`, `update`, `delete`, `list_all`, `get_untyped` and `list_untyped` name their
+  keywords: a misspelled one is a type error, not an accepted `**kw: Any`. `from oliviadb import UNSET`
+  works. Refs OliviaDB/oliviadb#362, OliviaDB/oliviadb#329
+
+### Added (typed DL/I errors)
+
+- `oliviadb_dli.StoreDamagedError` and `ForbiddenError` (with `scope`), subclasses of `LibraryError`,
+  which now has `status`; `StoreDamagedError.path` is the directory or file the library names.
+  Refs OliviaDB/oliviadb#1053.
+
+### Added (a token function)
+
+- `token=` of `OliviaDbClient`, and the credential of the native clients, may be a function that gives
+  the token (also an `async def` for the asyncio native clients). It is asked again shortly before
+  the JWT's `exp` and after a 401, once for all threads or tasks; a refused request is sent once more
+  with the new token (a 401 is before any work). `ReconnectingNativeClient.tcp()`/`tls()` and their
+  asyncio forms connect again before `exp`, and `watch_started` streams go on across tokens.
+  Refs OliviaDB/oliviadb#1153.
+
+### Added (the application's classes as the model, preview)
+
+- `oliviadb.model`: `EntityDb` reads and writes the classes marked with `oliviadb.schema` (now also
+  `children`, `version`, `value`, `condition`, and `not_found=`, `already_exists=`, `Index(raises=)`):
+  repositories, tracked objects, `save`/`update`/`delete` guarded by the version read, transactions
+  (`run_txn`), declared refusals as the application's exceptions. Refs OliviaDB/oliviadb#626,
+  OliviaDB/oliviadb#629, OliviaDB/oliviadb#630, OliviaDB/oliviadb#631
+
 ## [0.7.0] - 2026-12-25
 `oliviadb-embedded` and `oliviadb-dli` of this release carry the 0.7.0 core: see the
 [release notes](https://docs.olivia-db.com/latest/release-notes/).

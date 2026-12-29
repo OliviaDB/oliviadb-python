@@ -17,10 +17,11 @@ Tested with ag2 1.4.4 (Python 3.11 or later).
 On PyPI from 0.7.0:
 
 ```sh
-pip install oliviadb-ag2
+pip install oliviadb-ag2 "ag2[openai]"
 ```
 
-It pulls `oliviadb` and `ag2`.
+The adapter pulls `oliviadb` and `ag2`; the `openai` extra is for the model of the example below,
+which reads `OPENAI_API_KEY`.
 
 ## Example
 
@@ -53,7 +54,7 @@ async def main():
 asyncio.run(main())
 ```
 
-The model here is OpenAI's (`pip install ag2[openai]`); `examples/agent.py` runs the same with ag2's scripted test model (no API key).
+`examples/agent.py` runs the same with ag2's scripted test model (no API key).
 
 ## How it is stored
 

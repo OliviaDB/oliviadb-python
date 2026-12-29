@@ -26,13 +26,13 @@ and the caller's profile grants `update Shelf/{id} fields(label, count, title)`
 schema on the import path:
 
 ```sh
-oliviadb codegen shop.olv --lang python --profile sdk --out gen
+oliviadb codegen shop.olv --lang python --profile sdk --api 2 --out gen
 PYTHONPATH=gen python3 -c 'from oliviadb import OliviaDbClient; from backfill import backfill; \
   print(backfill(OliviaDbClient("https://localhost:8443", api_key="...")))'
 ```
 
-The package `codegen` writes is named after the schema and the profile (`schema sdk`,
-`--profile sdk` give `sdk_sdk`); change the import to yours.
+The module `codegen` writes is named after the schema and the profile (`schema sdk`,
+`--profile sdk` give `sdk_sdk_v2`); change the import to yours.
 
 > **Ask your agent:** Adapt the native shelf example to our schema and verify
 > that the client closes its connection when the script ends.

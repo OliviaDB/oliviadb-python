@@ -406,7 +406,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         where = self._p("claims", thread, _ns(ns))
         key = parent or "-"
         try:
-            await io.state_put(where, key, {"id": cid}, index=False, expected_version=0)
+            await io.state_put(where, key, {"id": cid}, index=False, expected_revision=0)
         except OliviaDbError as e:
             if e.status not in (409, 412):
                 raise
@@ -447,7 +447,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
                 # Regular writes are written once (a retried task keeps the first); special
                 # channels (negative index) are replaced.
                 await io.state_put(
-                    where, json.dumps([task_id, i]), rec, index=False, expected_version=0 if i >= 0 else None
+                    where, json.dumps([task_id, i]), rec, index=False, expected_revision=0 if i >= 0 else None
                 )
             except OliviaDbError as e:
                 if e.status != 409:
@@ -589,7 +589,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
                             _seq(e.seq),
                             {"mid": e.message_id, "v": await self._dump(io, e.value, thread, ns, ["e", tid, e.seq])},
                             index=False,
-                            expected_version=0,
+                            expected_revision=0,
                         )
                     except OliviaDbError as err:
                         if err.status == 409:
@@ -773,6 +773,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
     # ---- BaseCheckpointSaver: synchronous --------------------------------------------------------
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """Fetch the checkpoint addressed by ``config`` (or the newest on the thread), or ``None``."""
         return drive(self._get_tuple(self._sync, config))
 
     def list(
@@ -783,6 +784,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        """Yield checkpoints newest-first matching ``config``, ``filter``, ``before``, and ``limit``."""
         it = self._list(self._sync, config, filter, before, limit)
         try:
             while True:
@@ -800,31 +802,40 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        """Store ``checkpoint``, its channel blobs, and ``metadata``; returns the new checkpoint config."""
         return drive(self._put(self._sync, config, checkpoint, metadata, new_versions))
 
     def put_writes(
         self, config: RunnableConfig, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = ""
     ) -> None:
+        """Store intermediate pending ``writes`` associated with ``config`` and ``task_id``."""
         drive(self._put_writes(self._sync, config, writes, task_id, task_path))
 
     def delete_thread(self, thread_id: str) -> None:
+        """Delete all checkpoints, writes, blobs, claims, and transcripts for ``thread_id``."""
         drive(self._delete_thread(self._sync, thread_id))
 
     def delete_for_runs(self, run_ids: Sequence[str]) -> None:
+        """Delete checkpoints and their writes associated with any run id in ``run_ids``."""
         drive(self._delete_for_runs(self._sync, run_ids))
 
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+        """Copy all stored checkpoint state from ``source_thread_id`` to ``target_thread_id``."""
         drive(self._copy_thread(self._sync, source_thread_id, target_thread_id))
 
     def prune(self, thread_ids: Sequence[str], *, strategy: str = "keep_latest") -> None:
+        """Prune checkpoint history for ``thread_ids`` (``"keep_latest"`` or ``"delete"``). Raises
+        ``ValueError`` on an unknown strategy."""
         drive(self._prune(self._sync, thread_ids, strategy))
 
     def get_transcript(self, *, config: RunnableConfig, ref: _TranscriptRef) -> _Transcript:
+        """Read a stored transcript referenced by ``ref`` under ``config``."""
         return drive(self._get_transcript(self._sync, config, ref))
 
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:
+        """Reconstruct delta channel seeds and subsequent writes for ``channels`` up to ``config``."""
         return drive(self._delta_history(self._sync, config, channels))
 
     def get_next_version(self, current: str | int | None, channel: None) -> str | int:  # type: ignore[override]
@@ -842,6 +853,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
     # ---- asynchronous: the same coroutines on the httpx client, no thread per call ------------------
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """Async equivalent of :meth:`get_tuple`."""
         return await self._get_tuple(self._async.get(), config)
 
     async def alist(
@@ -852,6 +864,7 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> AsyncIterator[CheckpointTuple]:
+        """Async equivalent of :meth:`list`."""
         async for t in self._list(self._async.get(), config, filter, before, limit):
             yield t
 
@@ -862,29 +875,37 @@ class OliviaDBSaver(BaseCheckpointSaver[str]):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        """Async equivalent of :meth:`put`."""
         return await self._put(self._async.get(), config, checkpoint, metadata, new_versions)
 
     async def aput_writes(
         self, config: RunnableConfig, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = ""
     ) -> None:
+        """Async equivalent of :meth:`put_writes`."""
         await self._put_writes(self._async.get(), config, writes, task_id, task_path)
 
     async def adelete_thread(self, thread_id: str) -> None:
+        """Async equivalent of :meth:`delete_thread`."""
         await self._delete_thread(self._async.get(), thread_id)
 
     async def adelete_for_runs(self, run_ids: Sequence[str]) -> None:
+        """Async equivalent of :meth:`delete_for_runs`."""
         await self._delete_for_runs(self._async.get(), run_ids)
 
     async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+        """Async equivalent of :meth:`copy_thread`."""
         await self._copy_thread(self._async.get(), source_thread_id, target_thread_id)
 
     async def aprune(self, thread_ids: Sequence[str], *, strategy: str = "keep_latest") -> None:
+        """Async equivalent of :meth:`prune`."""
         await self._prune(self._async.get(), thread_ids, strategy)
 
     async def aget_transcript(self, *, config: RunnableConfig, ref: _TranscriptRef) -> _Transcript:
+        """Async equivalent of :meth:`get_transcript`."""
         return await self._get_transcript(self._async.get(), config, ref)
 
     async def aget_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:
+        """Async equivalent of :meth:`get_delta_channel_history`."""
         return await self._delta_history(self._async.get(), config, channels)

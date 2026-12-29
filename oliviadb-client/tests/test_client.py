@@ -62,6 +62,15 @@ class ClientTest(unittest.TestCase):
         r = self.oliviadb.state_update(ns, "votes", [{"op": "merge", "value": {"closed": True}}])
         self.assertEqual(r["value"], {"yes": 40, "closed": True})
 
+    def test_state_delete_of_one_visibility(self):
+        ns = ["py-visibility", str(os.getpid())]
+        self.oliviadb.state_put(ns, "k", {"of": "me"}, visibility="private")
+        self.oliviadb.state_put(ns, "k", {"of": "all"}, visibility="tenant")
+        self.assertEqual(self.oliviadb.state_delete(ns, "k", visibility="tenant"), 1)
+        kept = self.oliviadb.state_get(ns, "k")
+        assert kept is not None
+        self.assertEqual(kept["value"], {"of": "me"})
+
     def test_errors(self):
         with self.assertRaises(OliviaDbError) as e:
             OliviaDbClient(URL, api_key="wrong").recall("x", 100)

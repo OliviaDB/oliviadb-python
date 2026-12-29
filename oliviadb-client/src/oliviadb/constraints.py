@@ -46,7 +46,12 @@ except ImportError:  # pragma: no cover
 
 @dataclass(frozen=True)
 class Digits:
-    """A ``decimal(p,s)``: at most ``max_digits`` digits, ``decimal_places`` of them after the point."""
+    """A ``decimal(p,s)``: at most ``max_digits`` digits, ``decimal_places`` of them after the point.
+
+    >>> d = Digits(max_digits=12, decimal_places=2)
+    >>> (d.max_digits, d.decimal_places)
+    (12, 2)
+    """
 
     max_digits: int
     decimal_places: int

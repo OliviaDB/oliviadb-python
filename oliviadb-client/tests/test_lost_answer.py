@@ -7,17 +7,22 @@ that failed. A request that never left stays ``UnavailableError``. Handshake byt
 ``native-protocol.md`` section 3; the HTTP side is a socket that reads the request and closes."""
 
 import asyncio
+import json
 import os
 import socket
 import struct
 import sys
 import threading
 import unittest
+from typing import Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from oliviadb import OliviaDbClient, OutcomeUnknownError, UnavailableError
 from oliviadb.native import NativeClient, ReconnectingNativeClient
 from oliviadb.native_async import AsyncNativeClient, ReconnectingAsyncNativeClient
+
+sys.path.insert(0, os.path.dirname(__file__))
+from faultserver import _error, _problem
 
 BODY = {"idempotency_key": "pay-1", "ops": [{"op": "insert", "path": "Note/N1", "fields": {"text": "x"}}]}
 
@@ -58,6 +63,81 @@ class NativeDropper:
         self.requests += 1
         self.lst.close()  # down from now on
         reset(s)
+
+
+class NativeRefuser:
+    """A native server that reads the first copy and resets the connection, then refuses the second
+    copy with a 503 that is not retryable."""
+
+    def __init__(self) -> None:
+        self.lst = socket.socket()
+        self.lst.bind(("127.0.0.1", 0))
+        self.lst.listen(4)
+        self.port = self.lst.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        for copy in (1, 2):
+            s, _ = self.lst.accept()
+            read_frame(s)
+            read_frame(s)
+            ready = b"\x00\x01\x04test" + (64 << 20).to_bytes(4, "big") + b"\x00"
+            s.sendall(frame(0x02, 1, ready) + frame(0x04, 1, b"\x01t\x01p"))
+            request = read_frame(s)
+            if copy == 1:
+                reset(s)
+            else:
+                s.sendall(_error(int.from_bytes(request[2:6], "big"), 503, False, "unavailable"))
+
+
+def http_refuser() -> int:
+    """The HTTP form of NativeRefuser; its port."""
+    lst = socket.socket()
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(4)
+
+    def serve() -> None:
+        for copy in (1, 2):
+            s, _ = lst.accept()
+            s.settimeout(5)
+            data = b""
+            while b'"pay-1"' not in data or not data.endswith(b"}"):
+                data += s.recv(65536)
+            if copy == 1:
+                reset(s)
+                continue
+            body = json.dumps(_problem(503, False, "unavailable")).encode()
+            head = b"HTTP/1.1 503 X\r\nContent-Type: application/problem+json\r\nContent-Length: %d\r\n\r\n"
+            s.sendall(head % len(body) + body)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return int(lst.getsockname()[1])
+
+
+class RefusedResend(unittest.TestCase):
+    """A refusal of the second copy says nothing about the first: the outcome stays unknown."""
+
+    def test_reconnecting_client(self) -> None:
+        d = NativeRefuser()
+        c = ReconnectingNativeClient.tcp([f"127.0.0.1:{d.port}"], "token", "k", timeout=5)
+        with self.assertRaises(OutcomeUnknownError):
+            c.txn(BODY)
+        c.close()
+
+    def test_reconnecting_async_client(self) -> None:
+        async def go() -> None:
+            d = NativeRefuser()
+            c = ReconnectingAsyncNativeClient.tcp([f"127.0.0.1:{d.port}"], "token", "k", timeout=5)
+            with self.assertRaises(OutcomeUnknownError):
+                await c.txn(BODY)
+            await c.aclose()
+
+        asyncio.run(go())
+
+    def test_http_client(self) -> None:
+        c = OliviaDbClient(f"http://127.0.0.1:{http_refuser()}", api_key="k", retry_for=2)
+        with self.assertRaises(OutcomeUnknownError):
+            c._request("POST", "/v1/txn", BODY, resend=True)
 
 
 class LostAnswer(unittest.TestCase):
@@ -165,6 +245,210 @@ class LostAnswer(unittest.TestCase):
         with self.assertRaises(OutcomeUnknownError) as e:
             c._request("POST", "/v1/txn", BODY, resend=True)
         self.assertNotIsInstance(e.exception, UnavailableError)
+
+
+class OutcomeUnknownThenUnavailable(unittest.TestCase):
+    """OliviaDB/oliviadb#1230: once a copy of a write was answered 504 ``outcome-unknown`` (case a)
+    or got no answer (case b), a call that gives up after later 503 refusals ends as
+    ``OutcomeUnknownError`` with the last refusal in its text, including for keyed transactions
+    and asynchronous clients."""
+
+    @staticmethod
+    def _http_stub(mode: str, retryable_504: bool = True) -> tuple[int, Any]:
+        import http.server
+
+        seen = [0]
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def ans(self, s: int, o: dict[str, Any]) -> None:
+                b = json.dumps(o).encode()
+                self.send_response(s)
+                self.send_header("content-type", "application/problem+json")
+                self.send_header("retry-after-ms", "10")
+                self.send_header("content-length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self) -> None:
+                self.ans(200, {"features": [], "limits": {}})
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("content-length", 0)))
+                seen[0] += 1
+                if seen[0] == 1:
+                    if mode == "b":
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    self.ans(
+                        504,
+                        {
+                            "status": 504,
+                            "title": "outcome unknown",
+                            "type": "https://olivia-db.com/problems/outcome-unknown",
+                            "retryable": retryable_504,
+                            "detail": "committed on this node, not confirmed by the standby",
+                        },
+                    )
+                    return
+                self.ans(
+                    503,
+                    {
+                        "status": 503,
+                        "title": "unavailable",
+                        "type": "https://olivia-db.com/problems/unavailable",
+                        "retryable": True,
+                        "detail": "standby behind: durable writes blocked",
+                    },
+                )
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return int(srv.server_address[1]), srv
+
+    @staticmethod
+    def _native_stub(mode: str) -> tuple[int, socket.socket]:
+        lst = socket.socket()
+        lst.bind(("127.0.0.1", 0))
+        lst.listen(8)
+
+        def serve() -> None:
+            seen = 0
+            while True:
+                try:
+                    s, _ = lst.accept()
+                except OSError:
+                    return
+                try:
+                    read_frame(s)
+                    read_frame(s)
+                    ready = b"\x00\x01\x04test" + (64 << 20).to_bytes(4, "big") + b"\x00"
+                    s.sendall(frame(0x02, 1, ready) + frame(0x04, 1, b"\x01t\x01p"))
+                    req = read_frame(s)
+                except OSError:
+                    s.close()
+                    continue
+                seen += 1
+                stream = int.from_bytes(req[2:6], "big")
+                if seen == 1:
+                    if mode == "b":
+                        reset(s)
+                        continue
+                    p = json.dumps(
+                        {
+                            "type": "https://olivia-db.com/problems/outcome-unknown",
+                            "title": "outcome unknown",
+                            "status": 504,
+                            "detail": "committed on this node, not confirmed by the standby",
+                            "retryable": True,
+                        }
+                    ).encode()
+                    n = len(p)
+                    sz = bytes([n & 0x7F | 0x80, n >> 7]) if n >= 128 else bytes([n])
+                    s.sendall(frame(0x14, stream, struct.pack(">H", 504) + sz + p))
+                else:
+                    p = json.dumps(
+                        {
+                            "type": "https://olivia-db.com/problems/unavailable",
+                            "title": "unavailable",
+                            "status": 503,
+                            "detail": "standby behind: durable writes blocked",
+                            "retryable": True,
+                        }
+                    ).encode()
+                    n = len(p)
+                    sz = bytes([n & 0x7F | 0x80, n >> 7]) if n >= 128 else bytes([n])
+                    s.sendall(frame(0x14, stream, struct.pack(">H", 503) + sz + p))
+                s.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return int(lst.getsockname()[1]), lst
+
+    def test_remember_http_both_cases(self) -> None:
+        for mode in ("a", "b"):
+            port, srv = self._http_stub(mode)
+            try:
+                c = OliviaDbClient(f"http://127.0.0.1:{port}", api_key="k", retries=1, retry_for=0.1)
+                try:
+                    with self.assertRaises(OutcomeUnknownError) as ctx:
+                        c.remember(thread="t", text="x", step_id="s1")
+                    self.assertIn("standby behind: durable writes blocked", str(ctx.exception), mode)
+                finally:
+                    c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_keyed_txn_http_and_async_both_cases(self) -> None:
+        from oliviadb.dsl import _Conn
+
+        for mode in ("a", "b"):
+            for retryable_504 in (True, False) if mode == "a" else (True,):
+                port, srv = self._http_stub(mode, retryable_504=retryable_504)
+                try:
+                    c = OliviaDbClient(f"http://127.0.0.1:{port}", api_key="k", retries=1, retry_for=0.05)
+                    try:
+                        with self.assertRaises(OutcomeUnknownError) as ctx:
+                            _Conn(c).txn(BODY)
+                        self.assertIn("standby behind: durable writes blocked", str(ctx.exception))
+                    finally:
+                        c.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                # AsyncDb / asyncio.to_thread path over HTTP
+                port, srv = self._http_stub(mode, retryable_504=retryable_504)
+                try:
+                    c = OliviaDbClient(f"http://127.0.0.1:{port}", api_key="k", retries=1, retry_for=0.05)
+                    try:
+                        with self.assertRaises(OutcomeUnknownError) as ctx:
+                            asyncio.run(asyncio.to_thread(_Conn(c).txn, BODY))
+                        self.assertIn("standby behind: durable writes blocked", str(ctx.exception))
+                    finally:
+                        c.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_keyed_txn_native_sync_and_async_both_cases(self) -> None:
+        for mode in ("a", "b"):
+            port, lst = self._native_stub(mode)
+            try:
+                c = ReconnectingNativeClient.tcp(
+                    [f"127.0.0.1:{port}"], "token", "k", timeout=2, retries=1, retry_for=0.1
+                )
+                try:
+                    with self.assertRaises(OutcomeUnknownError) as ctx:
+                        c.txn(BODY)
+                    self.assertIn("standby behind: durable writes blocked", str(ctx.exception), mode)
+                finally:
+                    c.close()
+            finally:
+                lst.close()
+
+            port, lst = self._native_stub(mode)
+
+            async def go(p: int, m: str) -> None:
+                ac = ReconnectingAsyncNativeClient.tcp(
+                    [f"127.0.0.1:{p}"], "token", "k", timeout=2, retries=1, retry_for=0.1
+                )
+                try:
+                    with self.assertRaises(OutcomeUnknownError) as ctx:
+                        await ac.txn(BODY)
+                    self.assertIn("standby behind: durable writes blocked", str(ctx.exception), m)
+                finally:
+                    await ac.aclose()
+
+            try:
+                asyncio.run(go(port, mode))
+            finally:
+                lst.close()
 
 
 if __name__ == "__main__":

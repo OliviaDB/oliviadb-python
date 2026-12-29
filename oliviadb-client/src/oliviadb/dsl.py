@@ -37,6 +37,7 @@ profile does not grant.
 from __future__ import annotations
 
 import asyncio
+import builtins
 import collections
 import dataclasses
 import datetime as _dt
@@ -50,13 +51,15 @@ import re
 import threading
 import time
 import urllib.parse
+import warnings
 from collections.abc import Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar, cast, overload
 
 from . import (
+    AuthenticationError,
     ConditionFailedError,
     ConnectionClosedError,
     GoneError,
@@ -68,9 +71,14 @@ from . import (
     OutcomeUnknownError,
     PositionExpired,
     UnavailableError,
+    _outcome_unknown,
     _send_batch,
 )
 from .native import DEFAULT_CHANGE_CREDIT, NativeProtocolError
+
+if TYPE_CHECKING:
+    from .native import NativeClient, ReconnectingNativeClient
+    from .native_async import SyncBridge
 
 __all__ = [
     "UNSET",
@@ -94,6 +102,8 @@ __all__ = [
     "Insertable",
     "InsertedMany",
     "ItemOutcome",
+    "KeyBound",
+    "KeyPart",
     "Listable",
     "LookupHit",
     "Many",
@@ -153,6 +163,9 @@ T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True)
 K = TypeVar("K")
 W = TypeVar("W")
+if TYPE_CHECKING:
+    from .model import Outcome
+
 Json = dict[str, Any]
 _List = list
 
@@ -351,10 +364,22 @@ def c_int(v: Any) -> int | None:
 
 
 def c_float(v: Any) -> float | None:
+    """Decode a JSON integer or float as ``float``; returns ``None`` for booleans or other types.
+
+    >>> c_float(3.5)
+    3.5
+    >>> c_float(True) is None
+    True
+    """
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
 def c_bool(v: Any) -> bool | None:
+    """Decode a JSON boolean; returns ``None`` for non-boolean values.
+
+    >>> c_bool(True)
+    True
+    """
     return v if isinstance(v, bool) else None
 
 
@@ -398,6 +423,11 @@ def c_bytes(v: Any) -> bytes | None:
 
 
 def c_ref(v: Any) -> Ref[Any] | None:
+    """Decode a JSON reference string into a :class:`Ref`; returns ``None`` if ``v`` is not a string.
+
+    >>> c_ref("Customer/C1").text
+    'Customer/C1'
+    """
     return Ref(v) if isinstance(v, str) else None
 
 
@@ -872,7 +902,11 @@ def enc(s: str) -> str:
 
 class Path:
     """A path of the network API, built level by level; key parts are percent-encoded and joined by
-    ``,``, a twin's ordinal follows ``~`` (``spec/path-keys.md``)."""
+    ``,``, a twin's ordinal follows ``~`` (``spec/path-keys.md``).
+
+    >>> str(Path.root("Customer").key("C1").child("Account").key("A1"))
+    'Customer/C1/Account/A1'
+    """
 
     __slots__ = ("text",)
 
@@ -881,6 +915,7 @@ class Path:
 
     @staticmethod
     def root(aggregate: str) -> Path:
+        """Start a path at the root aggregate type ``aggregate`` (percent-encoded)."""
         return Path(enc(aggregate))
 
     @staticmethod
@@ -901,13 +936,18 @@ class Path:
 
     def key(self, *parts: Any) -> Path:
         """A node's level: its key parts (each a value of the key part's type)."""
-        return self.level(",".join(enc(key_text(p)) for p in parts))
+        texts = [key_text(p) for p in parts]
+        if "" in texts:
+            detail = f"{self.text}: a key part is not empty"
+            raise InvalidRequestError(400, {"type": "invalid-request", "detail": detail})
+        return self.level(",".join(enc(t) for t in texts))
 
     def ordinal(self, ord: str) -> Path:
         """A twin by its ordinal, on the level just given (or alone for a type without a key)."""
         return Path(f"{self.text}~{enc(ord)}")
 
     def child(self, type_: str) -> Path:
+        """Append a child node type segment ``type_`` (percent-encoded)."""
         return Path(f"{self.text}/{enc(type_)}")
 
     def level(self, encoded: str) -> Path:
@@ -926,12 +966,26 @@ class Path:
 
 @dataclass(frozen=True)
 class Twin:
-    """How a path names a twin: by its ordinal (``ord``, stable) or as the n-th with that key now."""
+    """How a path names a twin: by its ordinal (``ord``, stable).
+
+    ``at`` (the n-th with that key now) is deprecated since 0.7.1: it names another node after a
+    concurrent insert or delete."""
 
     ord: str | None = None
     at: int | None = None
 
+    def __post_init__(self) -> None:
+        if self.at is not None:
+            warnings.warn("Twin(at=) is deprecated: name the twin by ord", DeprecationWarning, stacklevel=3)
+
     def suffix(self) -> str:
+        """Encode this twin selector as a path suffix (``~<ord>`` or deprecated ``@<at>``).
+
+        Raises ``ValueError`` when neither ``ord`` nor ``at`` is set.
+
+        >>> Twin(ord="02").suffix()
+        '~02'
+        """
         if self.ord is not None:
             return f"~{enc(self.ord)}"
         if self.at is not None:
@@ -1003,23 +1057,23 @@ Coll = CollPath
 
 
 class Gettable(NodePath[M]):
-    pass
+    """A node path whose access profile grants ``get``."""
 
 
 class Treeable(Gettable[M]):
-    pass
+    """A node path whose access profile grants reading its subtree (``tree=True``)."""
 
 
 class Deletable(NodePath[M]):
-    pass
+    """A node path whose access profile grants ``delete``."""
 
 
 class Updatable(NodePath[M], Generic[M, P]):
-    pass
+    """A node path whose access profile grants ``update`` with patch type ``P``."""
 
 
 class Listable(CollPath[M, N]):
-    pass
+    """A collection path whose access profile grants ``list``."""
 
 
 class Filterable(Listable[M, N], Generic[M, N, W]):
@@ -1033,7 +1087,7 @@ class Checkable(NodePath[M], Generic[M, W]):
 
 
 class Insertable(CollPath[M, N]):
-    pass
+    """A collection path whose access profile grants ``insert`` of ``N``."""
 
 
 class Puttable(CollPath[M, N]):
@@ -1141,6 +1195,19 @@ class Change(Generic[C]):
     #: delete has ``erased == False``.
     erased: bool = False
 
+    @property
+    def outcome(self) -> Outcome:
+        """What happened to the node, in the words of a write's result (``sdk-dsl.md`` 3.10)."""
+        from .model import outcome_of
+
+        return outcome_of(self.op)
+
+    def node_key(self, key: builtins.type[K]) -> K:
+        """The changed node's typed key, ``key`` a generated key class of API 2 (``sdk-dsl.md`` 3.10)."""
+        from .v2 import node_key_of
+
+        return node_key_of(key, self.path)
+
 
 def change_of(v: Json, types: Mapping[str, Any], layouts: Layouts | None = None) -> Change[Any]:
     """A change record in the HTTP JSON form: each side decoded as a node of the record's type, key
@@ -1197,10 +1264,13 @@ DEFAULT_POLL = 0.5
 class _Resume:
     """Where a change stream is, and what follows when it is cut off (spec ``sdk-dsl.md`` 8)."""
 
-    def __init__(self, start: str | None) -> None:
+    def __init__(self, start: str | None, renews: bool = False) -> None:
         #: The position after the last record taken (before the first, the start).
         self.position = start
         self.failures = 0
+        #: The client has a token function: a stream that ends with 401 is opened again with its token.
+        self.renews = renews
+        self.reauthed = False  # since the last time it was opened
 
     def took(self, record: Json) -> None:
         p = record.get("position")
@@ -1211,7 +1281,11 @@ class _Resume:
     def cut_off(self, e: OliviaDbError) -> float:
         """How long to wait before the stream is opened again from ``position``, or raises the error
         it ends with: the server's ``stream-paused``, ``busy``, ``shutting-down`` and a lost
-        connection (retryable) are resumed, ``RESUME_ATTEMPTS`` times in a row."""
+        connection (retryable) are resumed, ``RESUME_ATTEMPTS`` times in a row; with a token function
+        also the 401 a stream ends with when its token runs out (once: a refused opening is raised)."""
+        if self.renews and not self.reauthed and isinstance(e, AuthenticationError) and self.position is not None:
+            self.reauthed = True
+            return 0.0
         if (
             isinstance(e, UnavailableError)
             and (e.retryable or isinstance(e, ConnectionClosedError))
@@ -1311,6 +1385,7 @@ class WatchStream(Generic[C]):
         types: Mapping[str, Any],
         layouts: Any,
         poll: float = DEFAULT_POLL,
+        renews: bool = False,
     ) -> None:
         self._open = open_source
         try:
@@ -1321,7 +1396,7 @@ class WatchStream(Generic[C]):
         self._layouts = layouts
         self._poll = poll
         self.start_position: str | None = self._source.start_position
-        self._state = _Resume(self.start_position)
+        self._state = _Resume(self.start_position, renews)
         self._closed = threading.Event()
 
     @property
@@ -1342,6 +1417,7 @@ class WatchStream(Generic[C]):
             try:
                 if self._source is None:
                     self._source = self._open(cast(str, self._state.position))
+                    self._state.reauthed = False
                 record = self._source.next_record(self._closed, self._poll)
             except OliviaDbError as e:
                 if self._closed.is_set():
@@ -1500,6 +1576,10 @@ class _AConn:
     def __init__(self, client: Any) -> None:
         self.client = client
 
+    async def features(self) -> Any:
+        """As ``_Conn.features``."""
+        return await self.client.features()
+
     async def read(self, path: Path, params: Mapping[str, str], listing: bool) -> Json:
         return cast(Json, (await self.client.get(path.text, dict(params))).to_json(listing))
 
@@ -1524,17 +1604,29 @@ class _AConn:
 
     async def _resending(self, once: Callable[[], Coroutine[Any, Any, tuple[int, Any]]]) -> Json:
         unknown: OutcomeUnknownError | None = None
+        last_refusal: OliviaDbError | None = None
         for sent in range(KEYED_RESENDS + 1):
             try:
                 return _checked(await once())
             except OutcomeUnknownError as e:
-                unknown = e
-            except UnavailableError:
+                unknown, last_refusal = e, None
+            except AuthenticationError as e:
                 if unknown is None:
                     raise
+                last_refusal = e
+                break
+            except UnavailableError as e:
+                if unknown is None:
+                    raise
+                last_refusal = e
             if sent < KEYED_RESENDS:
                 await asyncio.sleep(0.1 * 2**sent)
         assert unknown is not None
+        if last_refusal is not None:
+            err = _outcome_unknown(f"{unknown.detail}; then {last_refusal.detail}")
+            if unknown.txn_id is not None:
+                err.problem["txn_id"] = unknown.txn_id
+            raise err from unknown
         raise unknown
 
     async def json_read(self, lookup: bool, name: str, params: Mapping[str, str]) -> Json:
@@ -1571,6 +1663,12 @@ class _Conn:
     def __init__(self, c: Any) -> None:
         self.http: OliviaDbClient | None = c if isinstance(c, OliviaDbClient) else None
         self.native: Any = None if self.http is not None else c
+
+    def features(self) -> Any:
+        """The server's capabilities: ``GET /v1/capabilities``, or the list of the handshake."""
+        if self.http is not None:
+            return self.http._request("GET", "/v1/capabilities", resend=True)[1].get("features")
+        return self.native.features()
 
     def read(self, path: Path, params: Mapping[str, str], listing: bool) -> Json:
         if self.http is not None:
@@ -1621,17 +1719,29 @@ class _Conn:
     def _resending(self, once: Callable[[], Json]) -> Json:
         """A request under an idempotency key, sent again while its outcome is unknown."""
         unknown: OutcomeUnknownError | None = None
+        last_refusal: OliviaDbError | None = None
         for sent in range(KEYED_RESENDS + 1):
             try:
                 return once()
             except OutcomeUnknownError as e:
-                unknown = e
-            except UnavailableError:
+                unknown, last_refusal = e, None
+            except AuthenticationError as e:
                 if unknown is None:
                     raise
+                last_refusal = e
+                break
+            except UnavailableError as e:
+                if unknown is None:
+                    raise
+                last_refusal = e
             if sent < KEYED_RESENDS:
                 time.sleep(0.1 * 2**sent)
         assert unknown is not None
+        if last_refusal is not None:
+            err = _outcome_unknown(f"{unknown.detail}; then {last_refusal.detail}")
+            if unknown.txn_id is not None:
+                err.problem["txn_id"] = unknown.txn_id
+            raise err from unknown
         raise unknown
 
     def _txn_once(self, body: Json) -> Json:
@@ -1775,14 +1885,24 @@ class ItemOutcome:
 
 @dataclass(frozen=True)
 class InsertedMany:
+    """Result of :meth:`Db.insert_many` or :meth:`AsyncDb.insert_many`: one :class:`ItemOutcome` per
+    input item, in input order.
+
+    >>> res = InsertedMany([ItemOutcome(True, True, None), ItemOutcome(False, True, ValueError("dup"))])
+    >>> (res.inserted, res.all_inserted)
+    (1, False)
+    """
+
     items: list[ItemOutcome]
 
     @property
     def inserted(self) -> int:
+        """Number of items successfully inserted."""
         return sum(1 for i in self.items if i.inserted)
 
     @property
     def all_inserted(self) -> bool:
+        """``True`` when every item in the batch was inserted without error."""
         return all(i.inserted for i in self.items)
 
 
@@ -1950,7 +2070,11 @@ def check_idempotency_key(key: str | None) -> str | None:
 @dataclass(frozen=True)
 class Cmp(Generic[T]):
     """A comparison of a ``check``: give one or more of ``eq``, ``ne``, ``gt``, ``ge``, ``lt``,
-    ``le`` (all of them must hold)."""
+    ``le`` (all of them must hold).
+
+    >>> Cmp(ge=10, lt=20)
+    Cmp(eq=None, ne=None, gt=None, ge=10, lt=20, le=None)
+    """
 
     eq: T | None = None
     ne: T | None = None
@@ -2053,7 +2177,11 @@ def minus(x: Any, y: Any) -> Operand:
 
 def coalesce(x: Any, y: Any, *more: Any) -> Operand:
     """The first of 2 to 8 operands that is not absent: how a rule gives an absent field a value
-    (``balance >= -coalesce(overdraft, 0)``)."""
+    (``balance >= -coalesce(overdraft, 0)``).
+
+    >>> neg(coalesce(fld("overdraft"), 0)).wire
+    {'neg': {'coalesce': [{'field': 'overdraft'}, 0]}}
+    """
     return Operand({"coalesce": [_operand(v) for v in (x, y, *more)]})
 
 
@@ -2283,6 +2411,12 @@ class _Next(str):
     """A page's ``next``, given back as it came (not encoded again)."""
 
 
+#: A key bound of a listing (``after``, ``to``, ``prefix``): one key part, or a tuple or list of the
+#: parts of a compound key (OliviaDB/oliviadb#362).
+KeyPart = str | int | bool | Decimal | _dt.date | enum.Enum | bytes | Ref[Any]
+KeyBound = KeyPart | Sequence[KeyPart] | None
+
+
 def _cursor(k: Any) -> str:
     if isinstance(k, _Next):
         return str(k)
@@ -2327,9 +2461,9 @@ def _order_text(order: Order | None) -> str | None:
 
 
 def _list_params(
-    after: Any,
-    to: Any,
-    prefix: Any,
+    after: KeyBound,
+    to: KeyBound,
+    prefix: KeyBound,
     limit: int | None,
     as_of: AsOf | None,
     where: Mapping[str, Any] | None = None,
@@ -2362,7 +2496,9 @@ def _page(v: Json, f: Callable[[Json], T]) -> Page[T]:
     return Page([f(n) for n in v.get("nodes") or []], _Next(nxt) if isinstance(nxt, str) else None, _version(v))
 
 
-def _range_params(k: Any, from_: Any, to: Any, prefix: str | None, after: Any, limit: int | None) -> dict[str, str]:
+def _range_params(
+    k: Any, from_: Any, to: KeyBound, prefix: str | None, after: KeyBound, limit: int | None
+) -> dict[str, str]:
     q: dict[str, str] = {}
     if k.key:
         q["key"] = k.key
@@ -2408,7 +2544,12 @@ class Group:
 
 
 def year(f: Field[Any, Any]) -> str:
-    """The key ``year(field)`` of ``Db.group_by``: the field's value cut to the first day of its year, as a date."""
+    """The key ``year(field)`` of ``Db.group_by``: the field's value cut to the first day of its year, as a date.
+
+    >>> f = Field("posted", c_ts)
+    >>> (year(f), month(f), day(f))
+    ('year(posted)', 'month(posted)', 'day(posted)')
+    """
     return f"year({f.name})"
 
 
@@ -2479,6 +2620,13 @@ class Node:
 
     @staticmethod
     def from_json(v: Json) -> Node:
+        """Build an untyped :class:`Node` from a decoded JSON node object returned by the server.
+
+        >>> data = {"type": "Shelf", "path": "Shelf/S1", "key": {"id": "S1"}, "fields": {"label": "A"}, "layout": "L1"}
+        >>> n = Node.from_json(data)
+        >>> (n.type, n.path, n.fields["label"])
+        ('Shelf', 'Shelf/S1', 'A')
+        """
         kids = v.get("children")
         return Node(
             str(v.get("type", "")),
@@ -2503,12 +2651,30 @@ def _rerun_pause(k: int) -> float:
 class Db:
     """A typed database over HTTP (``OliviaDbClient``) or the native protocol (``NativeClient``).
 
+    .. deprecated:: 0.7.1
+        API 1 is deprecated (keeps working through 0.7); use your classes as the model
+        (``oliviadb.model.EntityDb``) or generate with ``oliviadb codegen --api 2``
+        (``oliviadb.v2.Db``).
+
     Thread-safe: create one per process over a shared client and use it from every thread. The
     ``Txn`` that ``txn``'s function receives collects one transaction on the calling thread and is
     sent when the function returns: use it only inside that function. Its lifecycle is its
     client's."""
 
-    def __init__(self, client: Any) -> None:
+    @classmethod
+    def _internal(cls, client: OliviaDbClient | NativeClient | ReconnectingNativeClient | SyncBridge) -> Db:
+        """Internal constructor used by ``AsyncDb`` and ``v2.Db`` without emitting an API 1 warning."""
+        if client is None or isinstance(client, (str, bytes)):
+            raise TypeError(
+                f"Db takes a client, not {type(client).__name__}: Db(OliviaDbClient(url, api_key=key)) "
+                "or Db(NativeClient...)"
+            )
+        inst = cls.__new__(cls)
+        inst._conn = _Conn(client)
+        inst._layouts = {}
+        return inst
+
+    def __init__(self, client: OliviaDbClient | NativeClient | ReconnectingNativeClient | SyncBridge) -> None:
         if client is None or isinstance(client, (str, bytes)):
             # ``Db("https://host:8443")`` failed later with an AttributeError at the first request
             # (OliviaDB/oliviadb#362).
@@ -2516,6 +2682,12 @@ class Db:
                 f"Db takes a client, not {type(client).__name__}: Db(OliviaDbClient(url, api_key=key)) "
                 "or Db(NativeClient...)"
             )
+        warnings.warn(
+            "oliviadb.dsl.Db (API 1) is deprecated (keeps working through 0.7): use your classes as "
+            "the model (oliviadb.model.EntityDb) or oliviadb codegen --api 2 (oliviadb.v2.Db)",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._conn = _Conn(client)
         # Writer layouts read over HTTP (``GET /v1/layouts/{id}``), by id (None: not known).
         self._layouts: dict[str, LayoutFields | None] = {}
@@ -2687,9 +2859,9 @@ class Db:
         self,
         c: Filterable[M, Any, W],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: W | None = None,
@@ -2702,9 +2874,9 @@ class Db:
         self,
         c: Listable[M, Any],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: None = None,
@@ -2717,9 +2889,9 @@ class Db:
         self,
         c: Listable[M, Any],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: Any = None,
@@ -2752,9 +2924,9 @@ class Db:
     def _list_walk(
         self,
         c: Any,
-        after: Any,
-        to: Any,
-        prefix: Any,
+        after: KeyBound,
+        to: KeyBound,
+        prefix: KeyBound,
         limit: Any,
         as_of: Any,
         where: Any,
@@ -2823,9 +2995,9 @@ class Db:
         where: W | None = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> int: ...
     @overload
@@ -2836,9 +3008,9 @@ class Db:
         where: None = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> int: ...
     @_sansio
@@ -2849,9 +3021,9 @@ class Db:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> int:
         """How many nodes of a listing the profile shows (matching ``where``): the counts of
@@ -2889,9 +3061,9 @@ class Db:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> T | None:
         """The exact sum of an integer (``int``) or decimal (``Decimal``) field over a listing,
@@ -2929,9 +3101,9 @@ class Db:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> _List[Group]:
         """The counts (and, with ``sum``, the exact sums) of a listing per distinct value of one to four
@@ -3017,9 +3189,9 @@ class Db:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> T | None:
         """The least value of a field over a listing, ``None`` for no value (see ``sum``)."""
@@ -3034,9 +3206,9 @@ class Db:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> T | None:
         """The greatest value of a field over a listing, ``None`` for no value (see ``sum``)."""
@@ -3050,9 +3222,9 @@ class Db:
         where: Any,
         limit: Any,
         as_of: Any,
-        after: Any,
-        to: Any,
-        prefix: Any,
+        after: KeyBound,
+        to: KeyBound,
+        prefix: KeyBound,
         snapshot: Snapshot | None = None,
     ) -> Any:
         best: Any = None
@@ -3080,10 +3252,10 @@ class Db:
         where: Any,
         limit: Any,
         as_of: Any,
-        after: Any,
+        after: KeyBound,
         fold: Any,
-        to: Any = None,
-        prefix: Any = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> Any:
         """Calls ``fold`` with the non-null ``value`` of each page's aggregate as the page arrives
@@ -3121,9 +3293,9 @@ class Db:
         self,
         c: Listable[M, Any],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: Mapping[str, Any] | None = None,
@@ -3200,9 +3372,9 @@ class Db:
         field: Callable[[M], Ref[T]],
         of: Callable[[Ref[T]], Gettable[T]],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
     ) -> Included[M, T]:
@@ -3236,9 +3408,9 @@ class Db:
         self,
         c: Listable[M, Any],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
         snapshot: bool | Snapshot = True,
@@ -3277,9 +3449,9 @@ class Db:
         k: Many[R],
         *,
         from_: Any = None,
-        to: Any = None,
+        to: KeyBound = None,
         prefix: str | None = None,
-        after: Any = None,
+        after: KeyBound = None,
         limit: int | None = None,
     ) -> Page[LookupHit[R]]:
         """A page of a range of an index (``native-protocol.md`` 4.4): the entries whose first
@@ -3294,7 +3466,7 @@ class Db:
 
     @_sansio
     def lookup_count(  # type: ignore[misc]
-        self, k: Many[R], *, from_: Any = None, to: Any = None, prefix: str | None = None, limit: int | None = None
+        self, k: Many[R], *, from_: Any = None, to: KeyBound = None, prefix: str | None = None, limit: int | None = None
     ) -> int:
         """The entries of an index range the profile shows, as the sum of pages of ``limit`` entries examined."""
         total, after = 0, None
@@ -3551,7 +3723,8 @@ class Db:
                 return _PullSource(http, names, start, buffer)
             return _NativeSource(native, names, start, buffer)
 
-        return WatchStream(open_source, from_, types, self._layout_fields, poll)
+        renews = http is None and getattr(native, "_renews_token", False)
+        return WatchStream(open_source, from_, types, self._layout_fields, poll, renews)
 
     @_sansio
     def get_untyped(self, p: Path, *, tree: bool = False, as_of: AsOf | None = None) -> Node:  # type: ignore[misc]
@@ -3563,7 +3736,7 @@ class Db:
 
     @_sansio
     def list_untyped(  # type: ignore[misc]
-        self, p: Path, *, after: Any = None, limit: int | None = None, as_of: AsOf | None = None
+        self, p: Path, *, after: KeyBound = None, limit: int | None = None, as_of: AsOf | None = None
     ) -> Page[Node]:
         """A page of a listing, by an untyped path."""
         return _page((yield _req("read", p, _list_params(after, None, None, limit, as_of), True)), Node.from_json)
@@ -3591,7 +3764,7 @@ class Db:
         except NotFoundError:
             return None
         except InvalidRequestError as e:
-            raise _lookup_refused(e) from e
+            raise _lookup_refused(e, self._conn.features) from e
 
     @_sansio
     def outcome(self, txn_id: str) -> Json:  # type: ignore[misc]
@@ -3682,12 +3855,25 @@ class Db:
         raise last
 
 
-def _lookup_refused(e: InvalidRequestError) -> InvalidRequestError:
-    """A server before 0.7 does not know ``lookup`` and reads the request as a transaction
-    without operations (422 ``ops: an array``)."""
-    if not str(e.problem.get("detail", "")).startswith("ops:"):
+#: The capability of a server that answers ``txn_result`` (spec ``native-protocol.md`` 5).
+_LOOKUP = "txn.idempotency-lookup"
+
+
+def _lookup_refused(e: InvalidRequestError, features: Callable[[], Any]) -> InvalidRequestError:
+    """A server before 0.7 refuses ``lookup`` in its own words, so the answer is not read: it
+    also lacks the capability ``txn.idempotency-lookup`` (spec ``sdk-dsl.md`` 3).
+    ``features`` asks for the server's capabilities; when it cannot, ``e`` stands."""
+    try:
+        names = features()
+    except OliviaDbError:
         return e
-    what = "txn_result needs a server of 0.7 or later (capability txn.idempotency-lookup)"
+    return _not_supported_lookup(e, names)
+
+
+def _not_supported_lookup(e: InvalidRequestError, names: Any) -> InvalidRequestError:
+    if not isinstance(names, (list, frozenset)) or _LOOKUP in names:
+        return e
+    what = f"txn_result needs a server of 0.7 or later (capability {_LOOKUP})"
     return NotSupportedError(e.status, {**e.problem, "detail": what})
 
 
@@ -3792,6 +3978,11 @@ class Txn:
         self._checked(p, model, version, f)
 
     def insert(self, c: Insertable[M, N], new: N, *, position: Position | None = None) -> None:
+        """Queue an insert of ``new`` into collection ``c`` in this transaction.
+
+        ``position`` orders twins or ordered children when supported by the schema. Raises
+        :class:`TxnClosedError` if the transaction was already committed or rolled back.
+        """
         path, body = _insert_op(c, new, position)
         self._add({"op": "insert", "path": path.text, **body})
 

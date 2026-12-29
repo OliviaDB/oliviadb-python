@@ -29,7 +29,7 @@ A server from the core image, its generated API key and certificate, and the cli
 (standard library only) from PyPI:
 
 ```sh
-docker run -d --name oliviadb-quickstart -p 8443:8443 -v oliviadb-quickstart-data:/data ghcr.io/oliviadb/oliviadb:0.7.0
+docker run -d --name oliviadb-quickstart -p 8443:8443 -v oliviadb-quickstart-data:/data ghcr.io/oliviadb/oliviadb:0.7.1
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb-quickstart:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb-quickstart cat /data/api-key)
@@ -124,59 +124,61 @@ async with await AsyncNativeClient.connect_tls("localhost", 7655, "token", api_k
 
 > **Ask your agent:** "Find the `asyncio.to_thread(client.get, ...)` calls in my service and move them to `AsyncNativeClient`."
 
+## Your classes as the model
+
+Read and write objects of your own classes, with no generated code. Guides: [ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/python/start/), and FastAPI, Django and Flask, on [the model's pages](https://docs.olivia-db.com/latest/sdk2/).
+
 ## Typed models and queries
 
-`oliviadb.dsl` is the runtime of the package `oliviadb codegen --lang python` generates from a
-schema (the specification's `sdk-dsl.md`): the schema's types as frozen dataclasses, paths built
-from keys, and operations that take them, over HTTP or the native protocol. An operation the
-profile does not grant is rejected by mypy.
+`oliviadb codegen --lang python --api 2` writes one module from a schema and a profile: a read
+class, a draft, a patch, a condition and a key for each node type, used with `oliviadb.v2.Db` over
+HTTP or the native protocol. A write takes only the keys the profile grants it on, so mypy rejects
+an operation the profile does not grant.
 
 ```python
 from decimal import Decimal
+
 from oliviadb import OliviaDbClient
-from bank import Account, Customer, Db, Index  # oliviadb codegen bank.olv --lang python --out .
+from oliviadb.v2 import Db, Txn
+
+# oliviadb codegen bank.olv --lang python --profile app --api 2 --out .
+from bank_app_v2 import AccountKey, AccountPatch, CustomerKey, CustomerSubtree, find_account_by_number
 
 db = Db(OliviaDbClient(url, api_key=key))  # or a NativeClient
-c = db.get(Customer.key("42"), tree=True)
-with db.txn() as t:
-    t.update(Customer.key("42").account("1001"), Account.Patch(add_balance=Decimal("-10.00")))
-    t.update(Customer.key("42").account("1002"), Account.Patch(add_balance=Decimal("10.00")))
-owner = db.lookup(Index.card_by_pan("5500000000000004"))  # Customer | None
+customer = CustomerKey(id="42")
+tree = db.get_tree(CustomerSubtree, customer).value  # the customer and everything under it
+
+
+def move(t: Txn) -> None:
+    t.update(AccountPatch(add_balance=Decimal("-10.00")), customer, AccountKey(number="1001"))
+    t.update(AccountPatch(add_balance=Decimal("10.00")), customer, AccountKey(number="1002"))
+
+
+db.run_txn(move)
+hits = db.find(find_account_by_number("1001")).hits  # hits[0].root is the Customer
 ```
 
-### Transactions, async and addresses: what to know
+### Transactions, conditions and errors: what to know
 
-- `db.run_txn(f)` and `await adb.run_txn(f)` run `f` again on a 412, so `f` **may run several
-  times** (`t.attempt` is the number of the run, from 1; `retries=` sets how often, default
-  `dsl.TXN_RETRIES`): do not send mail, write files or count metrics inside it. `with db.txn()`
-  runs its block once and never retries. `t.get` is a plain read of the newest version, not part
-  of the transaction; `t.unchanged_since(path, version)` or `t.update_checked` make the commit
-  depend on it.
-- Conditions stated in the write (a 0.6 server): `update` takes `where=`, `after=`, `if_version=`,
-  `scope=` and `returning=`, `delete` takes `where=`, `if_version=` and `scope=` (also `Txn.update`,
-  `Txn.update_as`, `Txn.delete`, `AsyncDb`): `db.update(account, patch, where=[Named("open",
-  {"status": "open"})], after=[Named("funds", {"balance": Cmp(ge=neg(coalesce(fld("overdraft"),
-  Decimal("0.00"))))})], returning=["balance"])`. `Named`, `fld`, `neg`, `plus`, `minus` and
-  `coalesce` are in `oliviadb.dsl`. A request with a condition, `if_version` or `returning` is one
-  operation of a transaction (the values of `returning` are in `Written.values`). A refusal is a
-  subclass of the error its status gave: `ConditionFailedError` (a condition did not hold;
-  `phase`, `condition_name`, `condition_index`, `op_index`), `StaleRecordError` (`if_version`
-  failed: `since`, `scope`), `DuplicateKeyError`, `UniqueViolationError`, `ReferencedError`,
-  `IdempotencyConflictError`, `NotYetVisibleError`, `GoneError`; `IntegrityError` is the base of
-  the ones about the data. `run_txn` does not run `f` again after a `ConditionFailedError`.
-- `Db.run_txn` and `AsyncDb.run_txn` refuse (`TypeError`, nothing sent) a function that returns
-  a coroutine, such as `lambda t: post(t)` with `async def post`; give the `async def` itself to
-  `AsyncDb.run_txn`. A blocking `t.get` on the event loop's thread raises `RuntimeError`; use
-  `await t.get_async(p)`.
-- A listing's `where` encodes a timestamp and a decimal as a write and `check` do (`...000000Z`
-  UTC, plain decimal notation); a naive `datetime` is refused with `ValueError`.
-- A typed path (`NodePath`, `CollPath`) must name its type: `Path.from_text(text)` of another
-  type or level is refused (`ValueError`). A write (update, delete) cannot address an ordered
-  child by position (`Twin(at=n)`): read the child and use its ordinal (`Twin(ord=...)`).
+- `db.run_txn(f)` runs `f` again on a 412 for a version `f` read with `t.read`, so `f` **may run
+  several times** (`t.attempt` is the number of the run, from 1; `retries=` sets how often): do not
+  send mail, write files or count metrics inside it. `db.transaction(f)` runs `f` once. `t.read`
+  makes the commit depend on the node; `t.peek` is a plain read.
+- Conditions stated in the write (a 0.6 server): `update` takes `where=`, `after=`, `if_version=` and
+  `returning=`; a condition is made with `oliviadb.v2.cond`, with a name the refusal repeats:
+  `db.update(patch, customer, account, after=[cond(AccountCond(balance=Cmp(ge=Decimal("0.00"))), "funds")])`.
+  A refusal is a subclass of the error its
+  status gave: `ConditionFailedError`, `StaleRecordError`, `DuplicateKeyError`,
+  `UniqueViolationError`, `ReferencedError`, `IdempotencyConflictError`, `NotYetVisibleError`,
+  `GoneError`; `IntegrityError` is the base of the ones about the data. `run_txn` does not run `f`
+  again after a `ConditionFailedError`.
+- `oliviadb.v2.AsyncDb` is the same surface for `asyncio`.
 
-A change stream waits for the server's acknowledgement: `NativeClient.changes`, `AsyncNativeClient.changes` and `OliviaDbClient.change_stream` return after it, and the typed `Db.watch_started(*paths)` (also `AsyncDb`) has `start_position` and `start_confirmed`. Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false) and the stream behaves as before; the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
+Listings, totals, includes and watching: [typed clients](https://docs.olivia-db.com/latest/typed-clients/).
 
-`list`, `list_pages` and `list_all` take `order="desc"` and `from_`; `Db.group_by(..)` counts (and, with `sum=`, adds exactly) per value of one to four fields in one read. A server certificate the client does not trust is reported as a request that did not reach the server, and is not retried. Request bodies carry non-ASCII text as UTF-8, not as `\uXXXX` escapes.
+A change stream waits for the server's acknowledgement: `NativeClient.changes`, `AsyncNativeClient.changes` and `OliviaDbClient.change_stream` return after it, and the stream of the typed `db.changes(..)` (also `AsyncDb`) has `start_position` and `start_confirmed`. Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false) and the stream behaves as before; the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
+
+A listing takes `.descending()` and `.from_(..)`; `db.group_by(..)` counts (and, with `sum=`, adds exactly) per value of one to four fields in one read. A server certificate the client does not trust is reported as a request that did not reach the server, and is not retried. Request bodies carry non-ASCII text as UTF-8, not as `\uXXXX` escapes.
 
 ## What is here
 
@@ -199,12 +201,12 @@ release of this client works with.
 
 ```python
 from oliviadb.embedded import Embedded
-from oliviadb.dsl import Db
+from oliviadb.v2 import Db
 
 with Embedded(open("ledger.olv").read()) as store:
     client = store.fresh_tenant("svc")  # a tenant no other client sees
     client.load_ndjson(open("seed.ndjson").read())
-    db = Db(client)  # the generated typed code runs unchanged
+    db = Db(client)  # generated code (--api 2) runs unchanged
 ```
 
 `EmbeddedClient` is an `OliviaDbClient` whose requests go to the library, so a refusal raises the same
@@ -223,12 +225,12 @@ restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a tes
 from oliviadb.testing import OliviaDbContainer
 
 # 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", schema="ledger.olv", keys={"teller": {}}).start()
+db = OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.1", schema="ledger.olv", keys={"teller": {}}).start()
 
-# 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
+# 2. An ephemeral container (server 0.6.0 or newer): the store is a temporary directory, no syncs,
 #    thrown away when the server ends. restart_with is refused.
 fast = OliviaDbContainer(
-    "ghcr.io/oliviadb/oliviadb:0.7.0", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
+    "ghcr.io/oliviadb/oliviadb:0.7.1", schema="ledger.olv", keys={"teller": {}}, ephemeral=True
 ).start()
 ```
 

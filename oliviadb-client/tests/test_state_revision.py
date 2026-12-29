@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """OliviaDB/oliviadb#257: the state document's counter is the ``revision``. ``state_put`` sends
-``expected_revision`` (``expected_version`` is the deprecated name of the same argument)."""
+the guard as ``expected_version``, the name every server release reads."""
 
 from __future__ import annotations
 
@@ -26,13 +26,13 @@ class StateRevisionTest(unittest.TestCase):
         c._post = post  # type: ignore[method-assign]
         return c, sent
 
-    def test_expected_revision_is_sent_and_the_old_name_maps_to_it(self) -> None:
+    def test_the_guard_goes_under_the_name_every_server_reads(self) -> None:
         c, sent = self.client()
         c.state_put(["n"], "k", {}, expected_revision=1)
         with self.assertWarns(DeprecationWarning):
             c.state_put(["n"], "k", {}, expected_version=0)
-        self.assertEqual([b["expected_revision"] for _, b in sent], [1, 0])
-        self.assertTrue(all("expected_version" not in b for _, b in sent))
+        self.assertEqual([b["expected_version"] for _, b in sent], [1, 0])
+        self.assertTrue(all("expected_revision" not in b for _, b in sent))
 
     def test_the_old_name_warns_and_the_new_one_does_not(self) -> None:
         # The release notes and the upgrade page call expected_version deprecated; PEP 702 / the warnings module's

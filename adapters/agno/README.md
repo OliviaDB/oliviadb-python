@@ -14,10 +14,10 @@ tests run each scenario on `JsonDb` and on `OliviaDb` and compare. Tested with a
 Python 3.10 or later. On PyPI from 0.7.0:
 
 ```sh
-pip install oliviadb-agno
+pip install oliviadb-agno openai
 ```
 
-It pulls `oliviadb` and `agno`.
+The adapter pulls `oliviadb` and `agno`; `openai` is for the model of the example below.
 
 ## Example
 

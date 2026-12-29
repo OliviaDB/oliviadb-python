@@ -29,6 +29,12 @@ __all__ = ["OliviaDBHistoryProvider", "OliviaDBMemoryProvider"]
 
 
 class OliviaDBHistoryProvider(HistoryProvider):
+    """``HistoryProvider`` backed by OliviaDB agent state under ``[*root, session_id]``.
+
+    Default ``root`` is ``("agent-framework", "history")`` and default ``source_id`` is
+    ``"oliviadb_history"``.
+    """
+
     DEFAULT_SOURCE_ID = "oliviadb_history"
 
     def __init__(
@@ -49,6 +55,8 @@ class OliviaDBHistoryProvider(HistoryProvider):
     async def get_messages(
         self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[Message]:
+        """Return all stored messages for ``session_id`` in chronological order."""
+
         def go():
             return [Message.from_dict(i["value"]) for i in self.c.iter_state_list(self._ns(session_id))]
 
@@ -57,6 +65,8 @@ class OliviaDBHistoryProvider(HistoryProvider):
     async def save_messages(
         self, session_id: str | None, messages: Sequence[Message], *, state: dict[str, Any] | None = None, **kwargs: Any
     ) -> None:
+        """Append only messages not already present at the tail of ``session_id``'s stored history."""
+
         def go():
             # As the framework's own history providers do: a client that sends the whole
             # transcript with every turn must not have it stored again. The stored tail (at most
@@ -86,6 +96,10 @@ def _as_data(text: str) -> str:
 
 
 class OliviaDBMemoryProvider(ContextProvider):
+    """``ContextProvider`` backed by OliviaDB agent memory (``recall`` before a run, ``remember``
+    after). Default ``budget`` is ``400`` tokens and ``thread_only=True`` isolates threads sharing
+    one API key."""
+
     DEFAULT_SOURCE_ID = "oliviadb_memory"
 
     def __init__(
@@ -112,6 +126,7 @@ class OliviaDBMemoryProvider(ContextProvider):
     async def before_run(
         self, *, agent: Any, session: AgentSession, context: SessionContext, state: dict[str, Any]
     ) -> None:
+        """Recall memory for the input messages within ``budget`` and attach it as a data message."""
         query = " ".join(m.text for m in context.input_messages if m.text)
         if not query:
             return
@@ -125,6 +140,7 @@ class OliviaDBMemoryProvider(ContextProvider):
     async def after_run(
         self, *, agent: Any, session: AgentSession, context: SessionContext, state: dict[str, Any]
     ) -> None:
+        """Remember the turn's input and response messages as one idempotent episode."""
         msgs = list(context.input_messages) + (list(context.response.messages) if context.response else [])
         text = "\n".join(f"{m.role}: {m.text}" for m in msgs if m.text)
         if not text:

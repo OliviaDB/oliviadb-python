@@ -61,13 +61,16 @@ class OliviaDBConnection:
         self.root = list(root)
 
     def ns(self, *parts: object) -> list[str]:
+        """Build a state namespace list beneath ``root`` by appending stringified ``parts``."""
         return [*self.root, *(str(p) for p in parts)]
 
     def get(self, ns: list[str], key: object) -> dict[str, Any] | None:
+        """Read one document value at ``(ns, key)``, or return ``None`` if absent."""
         d = self.client.state_get(ns, str(key))
         return None if d is None else d["value"]
 
     def put(self, ns: list[str], key: object, value: Any) -> None:
+        """Write ``value`` at ``(ns, key)`` without full-text indexing."""
         self.client.state_put(ns, str(key), value, index=False)
 
     def get_or_create(self, ns: list[str], key: object, make: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -109,9 +112,11 @@ class OliviaDBConnection:
         raise RuntimeError(f"{'/'.join(ns)}/{key} is being changed by others: write given up")
 
     def rows(self, ns: list[str]) -> list[dict[str, Any]]:
+        """Return all document values stored in namespace ``ns``."""
         return [d["value"] for d in self.client.iter_state_list(ns)]
 
     def next_id(self, table: str) -> int:
+        """Atomically increment and return the next integer id for ``table``."""
         # The server adds in one transaction of its own, however many writers there are.
         r = self.client.state_update(self.ns("ids"), table, [{"op": "inc", "path": "/n", "by": 1}])
         return int(r["value"]["n"])

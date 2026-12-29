@@ -9,3 +9,5 @@ NIN = "NIN"
 balanse = "balanse"
 # LangChain's async method names (aadd_texts, aadd_messages).
 aadd = "aadd"
+# The generated name of the listing of a type "Shelf": the generator adds an "s".
+shelfs = "shelfs"
