@@ -45,6 +45,7 @@ from typing import Any, TypeVar, cast
 from . import (
     _NO_TXN_ID,
     RETRY_FOR,
+    AuthenticationError,
     ConnectionClosedError,
     NotSupportedError,
     OliviaDbError,
@@ -68,6 +69,7 @@ from . import (
     _warn_clear_text,
 )
 from ._tls import client_context
+from ._token import Token, TokenSource
 from .txnid import CAPABILITY, new_txn_id, op_paths
 
 _T = TypeVar("_T")
@@ -88,6 +90,7 @@ DEFAULT_CHANGE_CREDIT = 256
 CHANGE_BUFFER_WITHOUT_CREDIT = 65_536
 #: The feature a server lists when it does credit.
 _CREDIT_FEATURE = "watch.start-ack"
+_CATALOG_FEATURE = "catalog.native"
 _CREDIT = 0x23
 
 _REQUEST, _DESCRIBE, _ROWS, _JSON, _ERROR, _CHANGE, _END, _UNDESCRIBE, _STARTED = (
@@ -274,6 +277,14 @@ def _type_number(s: str, most: int) -> int:
 
 
 def parse_type(t: str) -> Type:
+    """Parse a native protocol descriptor type expression (such as ``string(40)``, ``decimal(9,2)``,
+    ``int32``, or canonical enum/ref JSON) into a :class:`Type`.
+
+    Raises :class:`NativeProtocolError` on an unrecognized or malformed type string.
+
+    >>> parse_type("decimal(9,2)")
+    Type(kind='decimal', length=0, signed=True, scale=2, members=())
+    """
     bad = NativeProtocolError(f"type {t}")
     try:
         if t.startswith("string("):
@@ -329,6 +340,9 @@ class Field:
 
 @dataclass(frozen=True)
 class KeyPart:
+    """One key part of a native protocol type descriptor: field ``name``, wire ``type``, and
+    whether it is ordered ``descending``."""
+
     name: str
     type: Type
     descending: bool
@@ -1129,7 +1143,7 @@ def find_params(by: Sequence[str], key: Sequence[str], params: Mapping[str, str]
 def _mutating(route: int, params: Mapping[str, str]) -> bool:
     """Whether a request on this route can change data (and so may have been applied when no
     answer came)."""
-    if route in (0x01, 0x02, 0x03, 0x06, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x12, 0x15):
+    if route in (0x01, 0x02, 0x03, 0x06, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x12, 0x15, 0x16):
         return False
     # A transaction under an idempotency key may be sent again (the server answers a repeat with the
     # stored result, OliviaDB/oliviadb#322), but a copy that was sent and got no answer may have been
@@ -1242,6 +1256,7 @@ _ROUTES = {
     0x09: "VECTOR_SEARCH",
     0x0A: "LAYOUT_GET",
     0x12: "BATCH_GET",
+    0x16: "CATALOG",
 }
 
 
@@ -1275,6 +1290,8 @@ class _Link:
         #: From READY: the server does credit for change streams.
         self.credit = False
         self.txn_ids = False  # the server has ``txn.id`` (spec 4.15)
+        self.catalog = False  # the server has ``catalog.native``
+        self.features: frozenset[str] = frozenset()  # READY's ``features``: the server's capabilities
         #: Requests waiting for a stream slot, in the order they came: each has its own condition
         #: on ``slock``, so freeing a slot wakes only the next waiter in line.
         self.waiting: collections.deque[threading.Condition] = collections.deque()
@@ -1406,7 +1423,15 @@ class NativeClient:
     connects again by itself. A read can be sent again; for a write whose answer you did not get,
     read before you write again. A ``Changes`` stream is read by one thread at a time."""
 
-    def __init__(self, sock: socket.socket, scheme: str, credential: str, where: str = "") -> None:
+    def __init__(self, sock: socket.socket, scheme: str, credential: Token, where: str = "") -> None:
+        if callable(credential):  # one connection: asked once
+            try:
+                credential = TokenSource(credential).get()
+            except BaseException:
+                sock.close()
+                raise
+        #: The credential this connection authenticated with.
+        self._token = credential
         # The socket's timeout (set by the connect methods) limits the handshake; the connection is
         # blocking afterwards (a request has its own timeout, ``timeout()``).
         link = _Link(sock)
@@ -1422,7 +1447,7 @@ class NativeClient:
             b"\x00\x01\x00\x01"
             + _varint(2)
             + _lp(b"client")
-            + _lp(b"oliviadb-python 0.7.0")
+            + _lp(b"oliviadb-python 0.7.1")
             # STARTED, the acknowledgement of a change stream with its start (OliviaDB/oliviadb#379).
             + _lp(b"change_started")
             + _lp(b"1")
@@ -1452,6 +1477,8 @@ class NativeClient:
                         if k == "change_started":
                             link.change_started = v == "1"
                         if k == "features":
+                            link.features = frozenset(v.split(","))
+                            link.catalog = _CATALOG_FEATURE in v.split(",")
                             link.credit = _CREDIT_FEATURE in v.split(",")
                             link.txn_ids = CAPABILITY in v.split(",")
         except BaseException as e:
@@ -1492,7 +1519,7 @@ class NativeClient:
 
     @classmethod
     def connect_tcp(
-        cls, host: str, port: int, scheme: str, credential: str, timeout: float | None = CONNECT_TIMEOUT
+        cls, host: str, port: int, scheme: str, credential: Token, timeout: float | None = CONNECT_TIMEOUT
     ) -> NativeClient:
         """Connects over plain TCP (the server serves plain text on loopback only, unless
         configured otherwise) and authenticates with ``scheme`` (``token`` or ``bearer``) and
@@ -1511,7 +1538,7 @@ class NativeClient:
         host: str,
         port: int,
         scheme: str,
-        credential: str,
+        credential: Token,
         context: ssl.SSLContext | None = None,
         *,
         ca_file: str | None = None,
@@ -1525,7 +1552,16 @@ class NativeClient:
         own is used as given, with ALPN set on it. A failed handshake raises
         ``NativeConnectError`` (an ``OliviaDbError`` and a ``ConnectionError``) naming it. The
         connection, the TLS handshake and the native handshake take at most ``timeout`` seconds
-        (default ``CONNECT_TIMEOUT``)."""
+        (default ``CONNECT_TIMEOUT``).
+
+        >>> import os
+        >>> host, port = os.environ["OLIVIADB_NATIVE_ADDR"].rsplit(":", 1)
+        >>> with NativeClient.connect_tls(
+        ...     host, int(port), "token", os.environ["OLIVIADB_API_KEY"], ca_file=os.environ["OLIVIADB_CA_FILE"]
+        ... ) as nc:
+        ...     "aggregates" in nc.catalog()
+        True
+        """
         ctx = context or client_context(ca_file)
         ctx.set_alpn_protocols([_ALPN])
         name = server_name or host
@@ -1546,7 +1582,7 @@ class NativeClient:
         return cls(s, scheme, credential, f"{host}:{port}")
 
     @classmethod
-    def connect_unix(cls, path: str, scheme: str, credential: str) -> NativeClient:
+    def connect_unix(cls, path: str, scheme: str, credential: Token) -> NativeClient:
         """Connects over a Unix socket."""
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -1780,6 +1816,16 @@ class NativeClient:
         """:meth:`oliviadb.OliviaDbClient.outcome` over the native protocol."""
         _require_txn_ids(self._link.txn_ids)
         return self._json(0x04, "", {}, {"lookup": True, "txn_id": txn_id})[1]
+
+    def features(self) -> frozenset[str]:
+        """The server's capabilities, as the handshake listed them (``GET /v1/capabilities``)."""
+        return self._link.features
+
+    def catalog(self) -> dict[str, Any]:
+        """``GET /v1/data/catalog`` (route ``CATALOG``, capability ``catalog.native``): the same document."""
+        if not self._link.catalog:
+            raise OliviaDbError(0, {"detail": "the server lacks catalog.native: read the data catalog over HTTP"})
+        return cast("dict[str, Any]", self._json(0x16, "", {}, None)[1])
 
     def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """``POST /v1/aggregates:batchGet`` (route ``BATCH_GET``): several nodes in one snapshot.
@@ -2175,6 +2221,8 @@ class ReconnectingNativeClient:
     retries: int = 3
     _nodes: int = 1
     _request_timeout: float | bool | None = False  # False: the connection's own default
+    #: The token function of ``tcp()``/``tls()``, if the credential is one.
+    _tokens: TokenSource | None = None
 
     def __init__(self, connector: Callable[[], NativeClient]) -> None:
         """``connector`` makes a connection: ``lambda: NativeClient.connect_tcp(host, port,
@@ -2188,6 +2236,36 @@ class ReconnectingNativeClient:
         self._cur: NativeClient | None = None
         self._closed = False
         self._advance: Callable[[], None] = lambda: None
+        #: Connections replaced because the token ran out, while a request or a stream holds them.
+        self._replaced: weakref.WeakSet[NativeClient] = weakref.WeakSet()
+
+    @property
+    def _renews_token(self) -> bool:
+        return self._tokens is not None
+
+    @classmethod
+    def _with_credential(cls, credential: Token, connect: Callable[[str], NativeClient]) -> ReconnectingNativeClient:
+        """A client whose connector is ``connect`` with the credential, or with the token function's
+        token, asked again when the server refuses it."""
+        if not callable(credential):
+            fixed = credential
+            return cls(lambda: connect(fixed))
+        tokens = TokenSource(credential)
+
+        def renewing() -> NativeClient:
+            token = tokens.get()
+            try:
+                return connect(token)
+            except AuthenticationError:
+                tokens.rejected(token)
+                other = tokens.get()
+                if other == token:
+                    raise
+                return connect(other)
+
+        client = cls(renewing)
+        client._tokens = tokens
+        return client
 
     def timeout(self, seconds: float | None) -> ReconnectingNativeClient:
         """``NativeClient.timeout`` for this connection and every one it makes later."""
@@ -2209,7 +2287,7 @@ class ReconnectingNativeClient:
         cls,
         nodes: Sequence[str],
         scheme: str,
-        credential: str,
+        credential: Token,
         *,
         context: ssl.SSLContext | None = None,
         ca_file: str | None = None,
@@ -2227,7 +2305,7 @@ class ReconnectingNativeClient:
         # A CA file that cannot be read is said now, not as a node that is unavailable.
         context = context or client_context(ca_file)
 
-        def connect() -> NativeClient:
+        def connect(credential: str) -> NativeClient:
             last: BaseException | None = None
             final: BaseException | None = None  # spec 2.1: stays the answer after one pass
             for k in range(len(nodes)):
@@ -2254,14 +2332,14 @@ class ReconnectingNativeClient:
             assert last is not None
             raise final or last
 
-        return cls(connect)._configure(len(nodes), good, retry_for, retries)
+        return cls._with_credential(credential, connect)._configure(len(nodes), good, retry_for, retries)
 
     @classmethod
     def tcp(
         cls,
         nodes: Sequence[str],
         scheme: str,
-        credential: str,
+        credential: Token,
         timeout: float | None = CONNECT_TIMEOUT,
         *,
         retry_for: float = RETRY_FOR,
@@ -2274,7 +2352,7 @@ class ReconnectingNativeClient:
             raise ValueError("no nodes")
         good = [0]
 
-        def connect() -> NativeClient:
+        def connect(credential: str) -> NativeClient:
             last: BaseException | None = None
             final: BaseException | None = None  # spec 2.1: stays the answer after one pass
             for k in range(len(nodes)):
@@ -2292,7 +2370,7 @@ class ReconnectingNativeClient:
             assert last is not None
             raise final or last
 
-        return cls(connect)._configure(len(nodes), good, retry_for, retries)
+        return cls._with_credential(credential, connect)._configure(len(nodes), good, retry_for, retries)
 
     @property
     def closed(self) -> bool:
@@ -2307,14 +2385,20 @@ class ReconnectingNativeClient:
         with self._lock:
             if self._closed:
                 raise _closed("the client is closed")
-            if self._cur is not None and not self._cur.closed:
-                return self._cur
+        token = None if self._tokens is None else self._tokens.get()  # no lock held: it may take long
+
+        def usable(c: NativeClient | None) -> bool:
+            return c is not None and not c.closed and (token is None or c._token == token)
+
+        with self._lock:
+            if usable(self._cur):
+                return cast(NativeClient, self._cur)
         with self._connect_lock:
             with self._lock:
                 if self._closed:
                     raise _closed("the client is closed")
-                if self._cur is not None and not self._cur.closed:
-                    return self._cur  # another thread connected while this one waited
+                if usable(self._cur):
+                    return cast(NativeClient, self._cur)  # another thread connected while this one waited
                 observe = self._observe
                 failures = self._failures
             if failures:
@@ -2334,6 +2418,9 @@ class ReconnectingNativeClient:
                 if self._closed:
                     c.close()
                     raise _closed("the client is closed")
+                if self._cur is not None and not self._cur.closed:
+                    # Not closed here: the requests and streams on it go on until they end.
+                    self._replaced.add(self._cur)
                 self._cur = c
                 if self._request_timeout is not False:
                     c.timeout(self._request_timeout)
@@ -2372,10 +2459,22 @@ class ReconnectingNativeClient:
         deadline = time.monotonic() + self.retry_for
         budget = self.retries * self._nodes
         attempt = 0
-        # A keyed write whose answer was lost: it goes again under its key (the server replays the
-        # stored result when the first copy committed), and whatever then ends the retries without
-        # an answer is an unknown outcome.
+        # A keyed write whose answer was lost or 504 outcome-unknown: it goes again under its key
+        # (the server replays the stored result when the first copy committed), and whatever then
+        # ends the retries without an answer is an unknown outcome with the last refusal in its text.
         unknown: OutcomeUnknownError | None = None
+        renewed = False
+
+        def _still_unknown(first: OutcomeUnknownError, then: OliviaDbError) -> OutcomeUnknownError:
+            if isinstance(then, OutcomeUnknownError):
+                return then
+            if then.detail == first.detail:
+                return first
+            err = _outcome_unknown(f"{first.detail}; then {then.detail}")
+            if first.txn_id is not None:
+                err.problem["txn_id"] = first.txn_id
+            return err
+
         while True:
             c: NativeClient | None = None
             try:
@@ -2385,18 +2484,27 @@ class ReconnectingNativeClient:
                 if not keyed or self._closed:
                     raise
                 unknown, last = unknown or e, cast(OliviaDbError, e)
+            except AuthenticationError as e:
+                # The server did not run the request, and closes the connection: once more with
+                # another token, if the function gives one.
+                if c is not None and not renewed and self._reject(c):
+                    renewed = True
+                    continue
+                if unknown is not None:
+                    raise _still_unknown(unknown, e) from unknown
+                raise
             except UnavailableError as e:
                 # Sent again only where that is safe: a request that never left, a read that got
                 # no answer, or a refusal the server marked retryable.
                 if self._closed or not (e.problem.get("retryable") is True or isinstance(e, ConnectionClosedError)):
-                    if unknown is not None and not e.answered:
-                        raise _outcome_unknown(f"the first copy got no answer, then {e.detail}") from unknown
+                    if unknown is not None:  # a refusal says nothing about the first copy
+                        raise _still_unknown(unknown, e) from unknown
                     raise
                 last = e
             attempt += 1
             if attempt > budget and time.monotonic() >= deadline:
                 if unknown is not None:
-                    raise _outcome_unknown(f"the first copy got no answer, then {last.detail}") from unknown
+                    raise _still_unknown(unknown, last) from unknown
                 raise last
             if c is not None:
                 # Another node, if there is one; the requests in flight on this connection stay on it.
@@ -2407,25 +2515,48 @@ class ReconnectingNativeClient:
                 time.sleep(min(0.05 * (1 << min(attempt - 1, 6)), 1.0))
 
     def get(self, path: str, params: Mapping[str, str] | None = None) -> Rows:
+        """Read a node or listing at ``path`` over the native protocol, reconnecting on retryable
+        transport failures. Delegates to :meth:`NativeClient.get`."""
         return self._call(lambda c: c.get(path, params))
 
     def lookup(self, index: str, params: Mapping[str, str] | None = None) -> Rows:
+        """Query secondary index ``index`` over the native protocol, reconnecting on retryable
+        transport failures. Delegates to :meth:`NativeClient.lookup`."""
         return self._call(lambda c: c.lookup(index, params))
 
     def search(self, aggregate: str, body: Mapping[str, Any]) -> Rows:
+        """Full-text search ``aggregate`` over the native protocol, reconnecting on retryable
+        transport failures. Delegates to :meth:`NativeClient.search`."""
         return self._call(lambda c: c.search(aggregate, body))
 
     def txn(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """Run a transaction over the native protocol.
+
+        Resends on transport failure only when ``body`` carries an ``idempotency_key``; otherwise
+        raises :class:`OutcomeUnknownError` if the connection drops after sending.
+        """
         return self._call(lambda c: c.txn(body), keyed=bool(body.get("idempotency_key")))
 
     def outcome(self, txn_id: str) -> Any:
         """:meth:`oliviadb.OliviaDbClient.outcome` over the native protocol."""
         return self._call(lambda c: c.outcome(txn_id), keyed=True)
 
+    def features(self) -> frozenset[str]:
+        """:meth:`NativeClient.features`."""
+        return self._call(lambda c: c.features())
+
+    def catalog(self) -> dict[str, Any]:
+        """:meth:`NativeClient.catalog`."""
+        return self._call(lambda c: c.catalog())
+
     def batch_get(self, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """Batch-read up to 100 paths over the native protocol, reconnecting on retryable failures.
+        Delegates to :meth:`NativeClient.batch_get`."""
         return self._call(lambda c: c.batch_get(body))
 
     def vector_search(self, index: str, body: Mapping[str, Any]) -> tuple[int, Any]:
+        """Run a vector search against ``index`` over the native protocol, reconnecting on retryable
+        failures. Delegates to :meth:`NativeClient.vector_search`."""
         return self._call(lambda c: c.vector_search(index, body))
 
     def write(
@@ -2436,15 +2567,39 @@ class ReconnectingNativeClient:
         idempotency_key: str | None = None,
         txn_id: str | None = None,
     ) -> tuple[int, Any]:
+        """Send a single-node write (``POST``, ``PUT``, ``PATCH``, or ``DELETE``) over the native
+        protocol. Resends after a lost answer only when ``idempotency_key`` is set."""
         keyed = idempotency_key is not None
         return self._call(lambda c: c.write(method, path, body, idempotency_key, txn_id), keyed=keyed)
 
     def changes(self, paths: list[str], start: str = "now", buffer: int = DEFAULT_CHANGE_CREDIT) -> Changes:
         """The change stream on one connection: it does not resume on another after a restart
         (``Db.watch_started`` does)."""
-        return self.connection().changes(paths, start, buffer)
+        c = self.connection()
+        try:
+            return c.changes(paths, start, buffer)
+        except AuthenticationError:
+            # The token ran out under the connection: opened once more with another one.
+            if not self._reject(c):
+                raise
+            return self.connection().changes(paths, start, buffer)
+
+    def _reject(self, c: NativeClient) -> bool:
+        """After a 401 on ``c``: whether the token function gives another token; ``c`` is then no
+        longer used."""
+        if self._tokens is None:
+            return False
+        self._tokens.rejected(c._token)
+        if self._tokens.get() == c._token:
+            return False
+        with self._lock:
+            if self._cur is c:
+                self._cur = None
+        return True
 
     def layout_fields(self, layout: str) -> tuple[tuple[int, str, str], ...] | None:
+        """Return cached ``(number, name, type)`` field tuples for ``layout`` on the active
+        connection, or ``None`` if not connected or not yet received."""
         c = self._cur
         return c.layout_fields(layout) if c is not None else None
 
@@ -2454,6 +2609,8 @@ class ReconnectingNativeClient:
             self._closed = True
             if self._cur is not None:
                 self._cur.close()
+            for c in list(self._replaced):
+                c.close()
 
     def __enter__(self) -> ReconnectingNativeClient:
         return self

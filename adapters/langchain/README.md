@@ -26,12 +26,20 @@ for typed aggregates; use those through the SDK's typed queries.
 pip install langchain-oliviadb
 ```
 
+A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
+ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certificate in
+`oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`):
+
 ```python
+import os
+
+from langchain_core.embeddings import DeterministicFakeEmbedding
 from oliviadb import OliviaDbClient
 from langchain_oliviadb import OliviaDBChatMessageHistory, OliviaDBVectorStore
 
-oliviadb = OliviaDbClient("https://oliviadb.example:8443", api_key="...")
-store = OliviaDBVectorStore(oliviadb, embeddings)  # any langchain Embeddings
+oliviadb = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="oliviadb-ca.pem")
+embeddings = DeterministicFakeEmbedding(size=64)  # offline; use any langchain Embeddings
+store = OliviaDBVectorStore(oliviadb, embeddings)
 store.add_texts(["peanut allergy"], [{"kind": "health"}])
 store.similarity_search("allergies", k=3, filter={"kind": "health"})
 history = OliviaDBChatMessageHistory(oliviadb, session_id="user-1")

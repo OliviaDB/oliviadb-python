@@ -49,7 +49,12 @@ def _default(o: Any) -> Any:
 
 
 class JsonSerde(JsonPlusSerializer):
+    """Cross-language LangGraph serializer writing UTF-8 JSON (type ``"json"``) and raw ``bytes``
+    so checkpoints are interoperable with ``@olivia-db/langgraph``."""
+
     def dumps_typed(self, obj: Any) -> tuple[str, bytes]:
+        """Serialize ``obj`` as ``("bytes", ...)`` or ``("json", utf8_bytes)``. Raises ``TypeError``
+        for unsupported non-JSON objects."""
         if isinstance(obj, bytes | bytearray):
             return super().dumps_typed(obj)
         # None is the type "json" (the text ``null``), not "null": LangGraph.js reads only "json" and "bytes".

@@ -8,31 +8,65 @@ retry controller, ``Reported``, and the wire forms of generated read, draft and 
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as _dt
 import decimal
 import enum
+import functools
+import inspect
 import json
 import re
 import time
 import urllib.parse
 import warnings
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, Protocol, TypeVar, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    Generic,
+    Literal,
+    NoReturn,
+    ParamSpec,
+    Protocol,
+    TypeVar,
+    cast,
+)
 
-from . import ConditionFailedError, OliviaDbError
+from . import ConditionFailedError, InvalidRequestError, OliviaDbError, OutcomeUnknownError, _send_batch
+from .dsl import TxnClosedError as TxnClosedError  # what a kept ``Txn`` raises, as in ``oliviadb.dsl``
+from .native_async import AsyncNativeClient, CallToken, ReconnectingAsyncNativeClient, SyncBridge
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
 
-    from .dsl import DeclaredCondition, Walk
+    from .aio import AsyncWalk, AsyncWatchStream
+    from .dsl import DeclaredCondition, ItemOutcome, Walk
+    from .model import Outcome
 
 T = TypeVar("T")
+_K = TypeVar("_K")
 E = TypeVar("E")
 
 
 class V2Error(Exception):
-    """A value did not decode, or may not be encoded; the text names the field and why."""
+    """A value did not decode, or may not be encoded; the text names the field and why.
+
+    >>> try:
+    ...     Version.parse("not-a-version")
+    ... except V2Error as e:
+    ...     bool(str(e))
+    True
+    """
+
+
+class InvalidCursorError(InvalidRequestError, V2Error, ValueError):
+    """A page cursor that is not one, or is of another listing: an invalid request (status 400).
+    It is a ``V2Error`` and a ``ValueError``, so handlers of those keep working."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(400, {"type": "invalid-request", "detail": detail})
 
 
 # ---- Version (6.1) ----
@@ -54,6 +88,13 @@ class Version:
         raise TypeError("Version.parse(text) or Version.from_json(value) makes a version")
 
     @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        """A field of a pydantic model may hold a version: pydantic checks only that it is one."""
+        from pydantic_core import core_schema  # type: ignore[import-not-found, unused-ignore]
+
+        return core_schema.union_schema([core_schema.is_instance_schema(cls), core_schema.none_schema()])
+
+    @classmethod
     def _make(cls, bits: int) -> Version:
         v = object.__new__(cls)
         object.__setattr__(v, "_bits", bits)
@@ -61,7 +102,11 @@ class Version:
 
     @classmethod
     def parse(cls, text: str) -> Version:
-        """Canonical unsigned decimal text: digits only, no leading zero (except ``0``), at most 2**64 - 1."""
+        """Canonical unsigned decimal text: digits only, no leading zero (except ``0``), at most 2**64 - 1.
+
+        >>> str(Version.parse("42"))
+        '42'
+        """
         if not isinstance(text, str) or not re.fullmatch(r"0|[1-9][0-9]*", text):
             raise V2Error(f"version {str(text)[:32]!r} is not canonical unsigned decimal text")
         if len(text) > 20 or int(text) > _U64_MAX:
@@ -73,6 +118,11 @@ class Version:
         """A version of a parsed JSON answer: text, or an integer (``json.loads`` keeps integers exact).
 
         A float, a bool and a negative number are refused: they may have been rounded.
+
+        >>> str(Version.from_json(42))
+        '42'
+        >>> str(Version.member({"version": "9007199254740993"}, "version"))
+        '9007199254740993'
         """
         if isinstance(v, str):
             return cls.parse(v)
@@ -156,7 +206,15 @@ def _checked(d: decimal.Decimal) -> decimal.Decimal:
 
 
 def dec_parse(text: str) -> decimal.Decimal:
-    """``[-]digits[.digits]``, at most 63 digits; a float is refused, ``-0.00`` is zero."""
+    """``[-]digits[.digits]``, at most 63 digits; a float is refused, ``-0.00`` is zero.
+
+    >>> dec_parse("12.50")
+    Decimal('12.50')
+    >>> dec_eq(dec_parse("1.5"), dec_parse("1.50"))
+    True
+    >>> dec_rescale(dec_parse("1.005"), 2, "half-up")
+    Decimal('1.01')
+    """
     if not isinstance(text, str):
         raise TypeError("dec_parse takes text: a float may already have been rounded")
     if len(text) > 2 * MAX_DIGITS + 4:
@@ -171,18 +229,38 @@ def dec_parse(text: str) -> decimal.Decimal:
 
 
 def dec_add(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal:
+    """Add two exact decimals, checking OliviaDB's digit limit (raises :class:`V2Error` on overflow).
+
+    >>> dec_add(dec_parse("1.25"), dec_parse("2.75"))
+    Decimal('4.00')
+    """
     return _checked(_ctx().add(a, b))
 
 
 def dec_sub(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal:
+    """Subtract ``b`` from ``a`` with exact decimal arithmetic (raises :class:`V2Error` on overflow).
+
+    >>> dec_sub(dec_parse("5.00"), dec_parse("1.25"))
+    Decimal('3.75')
+    """
     return _checked(_ctx().subtract(a, b))
 
 
 def dec_mul(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal:
+    """Multiply two exact decimals (raises :class:`V2Error` on overflow).
+
+    >>> dec_mul(dec_parse("2.5"), dec_parse("4"))
+    Decimal('10.0')
+    """
     return _checked(_ctx().multiply(a, b))
 
 
 def dec_neg(a: decimal.Decimal) -> decimal.Decimal:
+    """Negate an exact decimal, keeping zero unsigned (``0``, never ``-0``).
+
+    >>> dec_neg(dec_parse("3.50"))
+    Decimal('-3.50')
+    """
     return _checked(_ctx().minus(a)) if not a.is_zero() else a.copy_abs()
 
 
@@ -211,11 +289,20 @@ def dec_eq(a: decimal.Decimal, b: decimal.Decimal) -> bool:
 
 # ---- key text (4.2) ----
 
-_UNRESERVED = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._")
+_UNRESERVED = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._:")
 
 
 def encode_key_part(part: str) -> str:
-    """UTF-8 percent-encoded once, upper-case hex; everything but the unreserved set (``~`` too)."""
+    """UTF-8 percent-encoded once, upper-case hex; everything but ``A-Z a-z 0-9 - . _ :`` (``~`` too),
+    as the server writes the keys of its paths and references.
+
+    >>> encode_key_part("a/b,c")
+    'a%2Fb%2Cc'
+    >>> decode_key_part("a%2Fb%2Cc")
+    'a/b,c'
+    >>> parse_key(encode_key([["A/1", "2"]]))
+    [['A/1', '2']]
+    """
     return "".join(chr(b) if b in _UNRESERVED else f"%{b:02X}" for b in part.encode("utf-8"))
 
 
@@ -230,7 +317,8 @@ def decode_key_part(text: str) -> str:
             if not re.fullmatch(r"[0-9A-Fa-f]{2}", h):
                 raise V2Error(f"key text has a bad percent escape near {text[i : i + 3]!r}")
             v = int(h, 16)
-            if h != h.upper() or v in _UNRESERVED:
+            # "%3A": what clients before 0.7.1 wrote for a colon.
+            if h != h.upper() or (v in _UNRESERVED and v != ord(":")):
                 raise V2Error(f"key text escape %{h} is not canonical (upper-case hex, only for bytes that need it)")
             out.append(v)
             i += 3
@@ -321,19 +409,30 @@ class RetryError(Exception, Generic[E]):
 
 @dataclass
 class RetryStats:
+    """Counters recorded by :func:`retry` and :func:`retry_async`: total ``sends``, ``retries``
+    performed, and total ``waited_s`` in seconds."""
+
     sends: int = 0
     retries: int = 0
     waited_s: float = 0.0
 
 
 class Clock:
+    """Monotonic time and sleep abstraction used by :func:`retry` and :func:`retry_async`.
+
+    Subclass in tests to run retry logic without real wall-clock waits.
+    """
+
     def now(self) -> float:
+        """Current monotonic time in seconds."""
         return time.monotonic()
 
     def sleep(self, s: float) -> None:
+        """Sleep synchronously for ``s`` seconds."""
         time.sleep(s)
 
     async def asleep(self, s: float) -> None:
+        """Sleep asynchronously for ``s`` seconds."""
         await asyncio.sleep(s)
 
 
@@ -461,7 +560,13 @@ def reported_value(r: Reported[T]) -> T | None:
 
 
 class Codec(Generic[T]):
-    """A decoder reads a JSON value, an encoder makes one."""
+    """A decoder reads a JSON value, an encoder makes one.
+
+    >>> int_codec(32, True).decode("42")
+    42
+    >>> int_codec(32, True).encode(42)
+    42
+    """
 
     def __init__(self, name: str, decode: Callable[[Any], T], encode: Callable[[T], Any]) -> None:
         self.name = name
@@ -469,9 +574,11 @@ class Codec(Generic[T]):
         self._encode = encode
 
     def decode(self, v: Any) -> T:
+        """Decode wire JSON value ``v`` into ``T``; raises :class:`V2Error` on invalid input."""
         return self._decode(v)
 
     def encode(self, t: T) -> Any:
+        """Encode ``t`` into its wire JSON representation; raises :class:`V2Error` if out of range."""
         return self._encode(t)
 
 
@@ -531,6 +638,9 @@ def _bytes(v: Any) -> bytes:
 
 
 def int_codec(bits: int, signed: bool) -> Codec[int]:
+    """Build an exact integer :class:`Codec` for ``bits`` width (``signed=True`` for ``iN``,
+    ``False`` for ``uN``). Encodes values with ``abs(t) >= 2**53`` as decimal strings; raises
+    :class:`V2Error` when out of range or when decoding a boolean."""
     lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
     name = f"{'i' if signed else 'u'}{bits}"
 
@@ -583,6 +693,11 @@ class Masked:
     text: str
 
     def display(self) -> str:
+        """Return the masked display string received from the server.
+
+        >>> Masked("***-1234").display()
+        '***-1234'
+        """
         return self.text
 
     def __str__(self) -> str:
@@ -708,23 +823,38 @@ class Find(Generic[T]):
             raise V2Error("find: one value in key for each field in by")
 
     def answer(self, v: Mapping[str, Any]) -> FindAnswer[T]:
-        """Reads the JSON answer of the request."""
+        """Reads the JSON answer of the request, in either the canonical ``shape=v2`` form
+        (``items``/``node``) or the deprecated v1 form (``results``/``root``).
+
+        >>> f = Find("Customer", ("email",), ("ann@example.com",), lambda n: n["key"]["id"])
+        >>> ans = f.answer({
+        ...     "index": "customer_by_email",
+        ...     "items": [{"path": "Customer/C1", "record": "Customer/C1", "node": {"key": {"id": "C1"}}}],
+        ... })
+        >>> (ans.index, ans.hits[0].root)
+        ('customer_by_email', 'C1')
+        """
 
         def text(x: Any, what: str) -> str:
             if not isinstance(x, str):
                 raise V2Error(f"find answer: {what} is missing")
             return x
 
-        results = v.get("results")
-        if not isinstance(results, list):
-            raise V2Error("find answer: results is missing")
+        raw = v.get("results")
+        if isinstance(raw, list):
+            node_key = "root"
+        else:
+            raw = v.get("items")
+            if not isinstance(raw, list):
+                raise V2Error("find answer: results or items is missing")
+            node_key = "node"
         hits = tuple(
             FindHit(
                 text(r.get("path"), "path"),
                 text(r.get("record"), "record"),
-                self.root(r["root"]) if r.get("root") is not None else None,
+                self.root(r[node_key]) if r.get(node_key) is not None else None,
             )
-            for r in results
+            for r in raw
         )
         nxt = v.get("next")
         return FindAnswer(text(v.get("index"), "index"), hits, nxt if isinstance(nxt, str) else None)
@@ -741,6 +871,10 @@ class Find(Generic[T]):
 def _level_text(key: Any) -> str:
     wire = dict(key.to_wire())
     twin = wire.pop("~", None)
+    if "" in wire.values():
+        raise InvalidRequestError(
+            400, {"type": "invalid-request", "detail": f"{type(key).__name__}: a key part is not empty"}
+        )
     text = ",".join(encode_key_part(p if isinstance(p, str) else str(p)) for p in wire.values())
     return text + (f"~{encode_key_part(twin)}" if isinstance(twin, str) else "")
 
@@ -762,7 +896,11 @@ def node_path(*keys: Any) -> str:
 
 @dataclass(frozen=True, kw_only=True)
 class Cmp(Generic[T]):
-    """A comparison in a condition: any of ``eq``, ``ne``, ``gt``, ``ge``, ``lt``, ``le`` (at least one)."""
+    """A comparison in a condition: any of ``eq``, ``ne``, ``gt``, ``ge``, ``lt``, ``le`` (at least one).
+
+    >>> cond_value(Cmp(ge=10, lt=20), int_codec(64, True))
+    {'ge': 10, 'lt': 20}
+    """
 
     eq: T | None = None
     ne: T | None = None
@@ -799,6 +937,11 @@ class Condition:
     name: str | None = None
 
     def wire(self) -> dict[str, Any]:
+        """Serialize this condition to the server's JSON wire dictionary.
+
+        >>> Condition({"count": {"ge": 1}}, name="positive").wire()
+        {'name': 'positive', 'cond': {'count': {'ge': 1}}}
+        """
         d: dict[str, Any] = {"cond": dict(self.cond)}
         if self.name is not None:
             d = {"name": self.name, **d}
@@ -821,6 +964,18 @@ class Result:
     path: str | None
     values: Mapping[str, Any] | None = None
 
+    @property
+    def outcome(self) -> Outcome:
+        """What happened to the node (``sdk-dsl.md`` 3.10)."""
+        from .model import outcome_of
+
+        return outcome_of(self.op)
+
+    def node_key(self, key: type[_K]) -> _K:
+        """The node's key as the generated key class ``key`` (``sdk-dsl.md`` 3.10): its own key parts, also
+        the one the server assigned, and a twin's identity. ``V2Error`` for a node of another type."""
+        return node_key_of(key, self.path)
+
 
 @dataclass(frozen=True)
 class Written:
@@ -833,6 +988,14 @@ class Written:
 
     @staticmethod
     def from_wire(v: Mapping[str, Any]) -> Written:
+        """Decode a commit response dictionary into a :class:`Written`.
+
+        Raises :class:`V2Error` when ``version`` is missing or invalid.
+
+        >>> w = Written.from_wire({"version": "10", "results": [{"op": "insert", "path": "Shelf/S1"}]})
+        >>> (str(w.version), w.results[0].path)
+        ('10', 'Shelf/S1')
+        """
         rs: tuple[Result, ...] = tuple(
             Result(str(r.get("op", "")), r.get("path") if isinstance(r.get("path"), str) else None, r.get("values"))
             for r in (v.get("results") or [])
@@ -941,7 +1104,7 @@ def _key_of_path(key: Any, path: str) -> dict[str, Any]:
         names = tuple(k for k in key.to_wire() if k != "~")
     last = path.rsplit("/", 1)[-1]
     text, _, twin = last.partition("~")
-    parts = [decode_key_part(p) for p in text.split(",")]
+    parts = [decode_key_part(p) for p in text.split(",")] if names or text else []
     if len(parts) != len(names):
         raise V2Error(f"the answer's path {path!r} has {len(parts)} key parts, {len(names)} expected")
     out: dict[str, Any] = dict(zip(names, parts, strict=True))
@@ -950,10 +1113,28 @@ def _key_of_path(key: Any, path: str) -> dict[str, Any]:
     return out
 
 
+def node_key_of(key: type[_K], path: str | None) -> _K:
+    """``key``, a generated key class, read from a node's ``path``, whose types must be the class's."""
+    if not path:
+        raise V2Error("the record has no path, so no key")
+    k: Any = key
+    segments = path.split("/")
+    if len(segments) % 2 or "/".join(segments[0::2]) != k.TPATH:
+        raise V2Error(f"the path {path!r} is not of a {k.TPATH} node")
+    return cast("_K", k.from_wire(_key_of_path(key, path)))
+
+
 def idempotency_key(scope: enum.Enum, value: str) -> str:
     """A key of a transaction that is sent again safely (OliviaDB/oliviadb#322): the operation it is for (an enum
     member, ``LedgerOp.POST``) and the value that tells one such operation from another. The wire key is ``post:r1``
-    in every SDK: the member's name in lower case without underscores, ``:``, the value."""
+    in every SDK: the member's name in lower case without underscores, ``:``, the value.
+
+    >>> import enum
+    >>> class Op(enum.Enum):
+    ...     POST_ENTRY = "post"
+    >>> idempotency_key(Op.POST_ENTRY, "r1")
+    'postentry:r1'
+    """
     return f"{scope.name.replace('_', '').lower()}:{value}"
 
 
@@ -995,15 +1176,26 @@ class Txn:
 
     def __init__(self, db: Db | None = None) -> None:
         self._db = db
+        self._adb: AsyncDb | None = None
         #: The number of the run of the function in ``Db.run_txn`` (1, 2, ... after each 412).
         self.attempt = 1
         #: The (path, version) pairs this run read itself: only such a version makes a run repeatable.
         self._seen: set[tuple[str, str]] = set()
         self._names: set[str] = set()
         self.ops: list[dict[str, Any]] = []
+        self._sealed = False
         self.idempotency_key: str | None = None
         #: The transaction handle the caller gave (``Db.transaction(txn_id=...)``).
         self.txn_id: str | None = None
+
+    def _seal(self) -> None:
+        """No operation is taken from here on: the transaction was sent, or its run has ended."""
+        self._sealed = True
+
+    def _add(self, op: dict[str, Any]) -> None:
+        if self._sealed:
+            raise TxnClosedError()
+        self.ops.append(op)
 
     def peek(self, read: Any, *keys: Any) -> Versioned[Any]:
         """Read a node now, with its version. The read is **not part of the transaction**: the commit does
@@ -1023,15 +1215,39 @@ class Txn:
         self.unchanged_since(*keys, version=v.version)
         return v
 
+    async def peek_async(self, read: Any, *keys: Any) -> Versioned[Any]:
+        """:meth:`peek`, awaited: inside the ``async def`` of :meth:`AsyncDb.transaction`."""
+        if self._adb is None:
+            raise V2Error("this Txn is not of an AsyncDb: use peek")
+        v = await self._adb.get_versioned(read, *keys)
+        self._seen.add((node_path(*keys), str(v.version)))
+        return v
+
+    async def read_async(self, read: Any, *keys: Any) -> Versioned[Any]:
+        """:meth:`read`, awaited."""
+        v = await self.peek_async(read, *keys)
+        self.unchanged_since(*keys, version=v.version)
+        return v
+
+    async def update_checked_async(
+        self,
+        read: Any,
+        f: Callable[[Any], Any],
+        *keys: Unpack[tuple[Unpack[tuple[Any, ...]], CanUpdate]],
+    ) -> None:
+        """:meth:`update_checked`, awaited; ``f`` is a plain function."""
+        v = await self.peek_async(read, *keys)
+        self._checked(f(v.model), v.version, keys)
+
     def unchanged_since(self, *keys: Any, version: Version) -> None:
         """The transaction applies only if the node is as it was at ``version`` (412 otherwise)."""
-        self.ops.append({"op": "unchanged", "path": node_path(*keys), "since": str(version)})
+        self._add({"op": "unchanged", "path": node_path(*keys), "since": str(version)})
 
     def unchanged_since_aggregate(self, *keys: Any, version: Version) -> None:
         """The transaction applies only if the node **and everything under it** is as it was at
         ``version``: a child added, changed or removed since is a change (412). The server refuses it
         under a profile with ``rows`` rules in the aggregate and above 100,000 nodes."""
-        self.ops.append({"op": "unchanged", "path": node_path(*keys), "since": str(version), "scope": "aggregate"})
+        self._add({"op": "unchanged", "path": node_path(*keys), "since": str(version), "scope": "aggregate"})
 
     def update_checked(
         self,
@@ -1043,11 +1259,19 @@ class Txn:
         the node is unchanged since the read (a 412 makes ``Db.run_txn`` run the transaction again).
         ``None`` writes nothing, and the transaction still depends on the read."""
         v = self.peek(read, *keys)
-        patch = f(v.model)
+        self._checked(f(v.model), v.version, keys)
+
+    def _checked(self, patch: Any, version: Version, keys: tuple[Any, ...]) -> None:
         if patch is None:
-            self.unchanged_since(*keys, version=v.version)
+            self.unchanged_since(*keys, version=version)
         else:
-            self.update(patch, *keys, if_version=v.version)
+            self.update(patch, *keys, if_version=version)
+
+    def last_step(self) -> int:
+        """The number of the step just made: the place of its result in ``Written.results``."""
+        if not self.ops:
+            raise V2Error("the transaction has no step yet")
+        return len(self.ops) - 1
 
     def check(self, *keys: Any, where: _Cond) -> None:
         """A precondition on field values: the transaction fails with 412 (and ``Db.run_txn`` does not run it
@@ -1055,7 +1279,7 @@ class Txn:
         cond = where.to_cond()
         if not cond:
             raise V2Error("check: the condition names no field, so it would check nothing")
-        self.ops.append({"op": "check", "path": node_path(*keys), "where": cond})
+        self._add({"op": "check", "path": node_path(*keys), "where": cond})
 
     def update_as(
         self,
@@ -1137,7 +1361,7 @@ class Txn:
             body["returning"] = True
         elif returning:
             body["returning"] = True if returning is True else list(returning)
-        self.ops.append(body)
+        self._add(body)
         return Handle(len(self.ops) - 1, read, keys) if read is not None else None
 
     def update(
@@ -1165,7 +1389,7 @@ class Txn:
         if add:
             body["add"] = add
         path = node_path(*keys)
-        self.ops.append({"op": "update", "path": path, **body, **g, **_require(require, path)})
+        self._add({"op": "update", "path": path, **body, **g, **_require(require, path)})
         return Handle(len(self.ops) - 1, read, keys) if read is not None else None
 
     def delete(
@@ -1177,6 +1401,11 @@ class Txn:
         aggregate: bool = False,
         if_exists: bool = False,
     ) -> None:
+        """Queue a delete of the node addressed by ``keys`` in this transaction.
+
+        Guards (``where``, ``require``, ``if_version``) fail the transaction with 412 when unmet;
+        set ``if_exists=True`` to ignore a missing node instead of failing with 404.
+        """
         op: dict[str, Any] = {
             "op": "delete",
             "path": node_path(*keys),
@@ -1185,7 +1414,7 @@ class Txn:
         op.update(_require(require, op["path"]))
         if if_exists:
             op["if_exists"] = True
-        self.ops.append(op)
+        self._add(op)
 
 
 @dataclass(frozen=True)
@@ -1319,18 +1548,51 @@ class Cursor:
         return self.text
 
     @staticmethod
-    def _of(listing: str, order: str, version: str, after: str) -> Cursor:
-        raw = json.dumps([listing, order, version, after], separators=(",", ":"))
-        return Cursor(raw.encode("utf-8").hex())
+    def _of(listing: Sequence[str | None], state: str, after: str) -> Cursor:
+        """The cursor of the listing ``listing`` names, behind ``after`` of the state ``state`` (or none)."""
+        raw = json.dumps([state, after], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        body = _CURSOR_MARK + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        return Cursor(f"{body}.{_checksum(listing, body)}")
 
-    def _parts(self) -> tuple[str, str, str, str]:
+    def _read(self, listing: Sequence[str | None]) -> tuple[str, str] | None:
+        """``(state, after)``, or None when the text is not a cursor of this listing."""
+        body, dot, checksum = self.text.rpartition(".")
+        if not (dot and body.startswith(_CURSOR_MARK)) or checksum != _checksum(listing, body):
+            return None
+        data = body[len(_CURSOR_MARK) :]
+        try:
+            v = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8"))
+        except ValueError:
+            return None
+        if not (isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) for x in v)):
+            return None
+        return v[0], v[1]
+
+    def _parts_0_7_0(self) -> tuple[str, str, str, str] | None:
+        """``(listing, order, state, after)`` of a cursor of a 0.7.0 client: hex of a JSON array, no checksum."""
         try:
             v = json.loads(bytes.fromhex(self.text).decode("utf-8"))
         except ValueError:
-            v = None
+            return None
         if not (isinstance(v, list) and len(v) == 4 and all(isinstance(x, str) for x in v)):
-            raise V2Error("this text is not a cursor of a listing")
+            return None
         return v[0], v[1], v[2], v[3]
+
+
+_CURSOR_MARK = "ol1."
+_NOT_A_CURSOR = (
+    "this text is not a cursor of this listing: it is of another listing, index, bounds, order or "
+    "condition, or it was changed"
+)
+
+
+def _checksum(listing: Sequence[str | None], body: str) -> str:
+    """FNV-1a, 64 bits, of the listing and the text: one changed byte always changes it. No signature."""
+    h = 0xCBF29CE484222325
+    text = json.dumps(list(listing), separators=(",", ":"), ensure_ascii=False) + "\n" + body
+    for b in text.encode("utf-8"):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
 
 
 def key_bound(wire: Mapping[str, Any], names: Sequence[str]) -> str:
@@ -1361,7 +1623,13 @@ C = TypeVar("C")
 @dataclass(frozen=True)
 class Listing(Generic[T, B, C]):
     """One listing a profile grants, made by the generated ``list_...`` function: the options are methods
-    that each return a new listing; :meth:`Db.list` reads a page, :meth:`Db.all` every item."""
+    that each return a new listing; :meth:`Db.list` reads a page, :meth:`Db.all` every item.
+
+    >>> raw = Listing("Shelf", lambda j: j, value_bound, True)
+    >>> q = raw.from_("A").to("Z").descending().limit(25).as_of(Version.parse("7")).snapshot("required")
+    >>> (q._from, q._to, q._desc, q._limit)
+    ('A', 'Z', True, 25)
+    """
 
     path: str
     read: Callable[[Mapping[str, Any]], Any]
@@ -1379,6 +1647,12 @@ class Listing(Generic[T, B, C]):
     _where: str | None = None
     _as_of: str | None = None
     _snapshot: str | None = None
+
+    def _identity(self) -> tuple[str | None, ...]:
+        """What a cursor is bound to."""
+        order = "desc" if self._desc else "asc"
+        key = None if self.index is None else self.index_key
+        return (self.path, self.index, key, self._from, self._to, order, self._where)
 
     def _bound_text(self, b: B) -> str:
         if self.bound is None:
@@ -1433,7 +1707,13 @@ class Listing(Generic[T, B, C]):
 
 @dataclass(frozen=True)
 class Page(Generic[T]):
-    """One page of a listing."""
+    """One page of a listing.
+
+    >>> raw = Listing("Shelf", lambda j: j, None, True)
+    >>> p = Page(items=["a"], cursor=Cursor("tok"), one_state=True, version=Version.parse("1"), listing=raw)
+    >>> (p.has_more, str(p.cursor))
+    (True, 'tok')
+    """
 
     items: list[T]
     #: Where the listing goes on; None after the last page. A page may hold no item and still have one.
@@ -1445,6 +1725,7 @@ class Page(Generic[T]):
 
     @property
     def has_more(self) -> bool:
+        """``True`` when another page may follow (``cursor is not None``)."""
         return self.cursor is not None
 
 
@@ -1530,6 +1811,7 @@ class Tree(Generic[T]):
 
     @property
     def complete(self) -> bool:
+        """``True`` when no child listing in this tree was truncated by the server."""
         return not self.cuts
 
     def rest(self, listing: Listing[M, B, C]) -> Listing[M, B, C] | None:
@@ -1540,10 +1822,88 @@ class Tree(Generic[T]):
         if after is None or listing.index is not None:
             return None
         version = str(self.version) if listing.state_allowed else ""
-        return listing.after(Cursor._of(listing._id, "asc", version, after))
+        return listing.after(Cursor._of(listing._identity(), version, after))
 
 
 _List = list
+
+
+#: The most bytes of operations one transaction of a keyed ``insert_many`` holds (spec ``sdk-dsl.md`` 3.9).
+LOAD_BYTES = 1048576
+
+LoadState = Literal["committed", "replayed", "refused", "unknown", "not sent"]
+
+
+@dataclass(frozen=True)
+class InsertedPart:
+    """One transaction of ``Db.insert_many``: the rows ``first`` to ``last`` (counted from 0), what became
+    of them, the version they were committed at, and the error of a part that failed."""
+
+    first: int
+    last: int
+    state: LoadState
+    version: Version | None = None
+    error: Exception | None = None
+
+
+@dataclass(frozen=True)
+class InsertedMany:
+    """The answer of ``Db.insert_many``: an outcome per row in the order given, one entry per transaction,
+    and ``advice`` when a keyed load stopped because a transaction was too large."""
+
+    items: list[ItemOutcome]
+    transactions: list[InsertedPart]
+    advice: str | None = None
+
+    @property
+    def inserted(self) -> int:
+        """Number of items successfully inserted across all transactions."""
+        return sum(1 for i in self.items if i.inserted)
+
+    @property
+    def all_inserted(self) -> bool:
+        """``True`` when every item in the batch was inserted without error."""
+        return all(i.inserted for i in self.items)
+
+
+def _cut_keyed(ops: Sequence[Mapping[str, Any]], chunk: int) -> list[tuple[int, int]]:
+    """The transactions of a keyed load, cut by what the client knows before it sends: another root, more
+    than ``chunk`` rows, more than ``LOAD_BYTES`` of compact JSON. A repeat cuts at the same places."""
+    parts: list[tuple[int, int]] = []
+    start, size, root = 0, 0, ""
+    for i, op in enumerate(ops):
+        segments = str(op["path"]).split("/")
+        # A root whose key the server assigns is a record of its own.
+        here = f"+{i}" if segments[1] == "+" else "/".join(segments[:2])
+        n = len(json.dumps(op, separators=(",", ":"), ensure_ascii=False).encode())
+        if i > start and (here != root or i - start >= chunk or size + n > LOAD_BYTES):
+            parts.append((start, i))
+            start, size = i, 0
+        size, root = size + n, here
+    if ops:
+        parts.append((start, len(ops)))
+    return parts
+
+
+def _collect(build: Callable[[Txn], Any], t: Txn) -> None:
+    try:
+        out = build(t)
+        if asyncio.iscoroutine(out):
+            out.close()
+            raise TypeError("an async function collects no operation here: use oliviadb.v2.AsyncDb")
+    finally:
+        t._seal()  # the run is over, however it ended: a kept ``t`` takes no more
+
+
+def _runs_again(e: OliviaDbError, last: OliviaDbError | None, t: Txn) -> bool:
+    """Whether ``run_txn`` runs its function again after ``e``."""
+    return not (
+        e is last
+        or e.status != 412
+        or e.problem.get("field") is not None
+        or isinstance(e, ConditionFailedError)  # the condition would fail again
+        or not t._may_run_again(e)  # a version the caller gave stays stale
+    )
 
 
 class Db:
@@ -1608,12 +1968,21 @@ class Db:
         after, pinned = None, listing._as_of
         one_state = True
         if listing._after is not None:
-            of, o, version, after = listing._after._parts()
-            if (of, o) != (listing._id, order):
-                raise V2Error(f"the cursor is of another listing or order ({of} {o}), not of {listing._id} {order}")
+            found = listing._after._read(listing._identity())
+            if found is None:
+                older = listing._after._parts_0_7_0()
+                if older is None:
+                    raise InvalidCursorError(_NOT_A_CURSOR)
+                of, o = older[0], older[1]
+                if (of, o) != (listing._id, order):
+                    raise InvalidCursorError(
+                        f"the cursor is of another listing or order ({of} {o}), not of {listing._id} {order}"
+                    )
+                found = older[2], older[3]
+            version, after = found
             pinned = pinned or version or None
             if pinned is None and listing._snapshot == "required":
-                raise V2Error("the cursor carries no state: it is of a listing read without one")
+                raise InvalidCursorError("the cursor carries no state: it is of a listing read without one")
             one_state = pinned is not None
         q: dict[str, str] = {}
         for name, value in (
@@ -1642,7 +2011,7 @@ class Db:
             shown = Version.from_json(number)
         if pinned is None and (listing.state_allowed or listing._snapshot == "required"):
             pinned = str(shown)
-        cursor = None if nxt is None else Cursor._of(listing._id, order, pinned or "", nxt)
+        cursor = None if nxt is None else Cursor._of(listing._identity(), pinned or "", nxt)
         return Page(items, cursor, one_state, shown, listing)
 
     def next(self, page: Page[T]) -> Page[T] | None:
@@ -1793,8 +2162,12 @@ class Db:
 
     def send(self, txn: Txn) -> Written:
         """Commit the operations of ``txn`` as one transaction."""
+        txn._seal()
         if not txn.ops:
             raise V2Error("a transaction has no operation to send")
+        token = CallToken.current()
+        if token is not None and token.cancelled:
+            raise V2Error("the task that awaited this call was cancelled: not sent")
         body: dict[str, Any] = {"ops": txn.ops}
         if txn.idempotency_key is not None:
             body["idempotency_key"] = txn.idempotency_key
@@ -1827,7 +2200,7 @@ class Db:
         except NotFoundError:
             return None
         except InvalidRequestError as e:
-            raise _lookup_refused(e) from e
+            raise _lookup_refused(e, self._conn.features) from e
 
     def transaction(
         self, build: Callable[[Txn], Any], *, idempotency_key: str | None = None, txn_id: str | None = None
@@ -1836,7 +2209,7 @@ class Db:
         t = Txn(self)
         t.idempotency_key = idempotency_key
         t.txn_id = txn_id
-        build(t)
+        _collect(build, t)
         return self.send(t)
 
     def run_txn(
@@ -1863,18 +2236,12 @@ class Db:
             t.idempotency_key = idempotency_key
             t.attempt = attempt
             try:
-                f(t)
+                _collect(f, t)
                 if last is not None and t.ops == failed:
                     raise last  # the request that was just refused cannot succeed (OliviaDB/oliviadb#262)
                 return self.send(t)
             except OliviaDbError as e:
-                if (
-                    e is last
-                    or e.status != 412
-                    or e.problem.get("field") is not None
-                    or isinstance(e, ConditionFailedError)
-                    or not t._may_run_again(e)
-                ):
+                if not _runs_again(e, last, t):
                     raise
                 last, failed = e, t.ops
         assert last is not None
@@ -1891,6 +2258,139 @@ class Db:
         """One insert; with ``returning`` a read class the answer is a :class:`WrittenReturning`."""
         return self._one(lambda t: t.insert(draft, *keys, returning=returning), idempotency_key, txn_id)
 
+    def insert_many(
+        self,
+        rows: Sequence[tuple[Any, Unpack[tuple[Any, ...]], CanInsert]],
+        *,
+        chunk: int = 100,
+        concurrency: int = 1,
+        idempotency_key: str | None = None,
+    ) -> InsertedMany:
+        """Insert many nodes, each row a draft and the keys of its node: ``db.insert_many([(draft,
+        customer_key, account_key), ...])``. **Not one transaction**: the rows are cut into transactions of
+        at most ``chunk`` (default 100, at most 1000), each all or none, sent one after another; the first
+        that fails stops the rest. With ``concurrency`` above 1 that many are in flight, every one is sent
+        and the order is not kept. For all or nothing use :meth:`transaction`.
+
+        With ``idempotency_key`` the call can be repeated: the same key, rows and ``chunk`` replay what
+        committed and run the rest; other rows or another ``chunk`` are a 409 ``idempotency-conflict``. The
+        rows are then also cut where the root changes, and a transaction the server refuses as too large is
+        not cut again (``InsertedMany.advice``). Without it a transaction refused for its size or for
+        writing several aggregates is sent again in smaller ones (spec ``sdk-dsl.md`` 3.9)."""
+        ops = [{"op": "insert", "path": node_path(*row[1:]), "fields": row[0].to_fields()} for row in rows]
+        return self._load(ops, chunk, concurrency, idempotency_key)
+
+    def insert_many_auto(
+        self,
+        drafts: Sequence[Any],
+        key: type[CanInsert],
+        *parents: Any,
+        chunk: int = 100,
+        concurrency: int = 1,
+        idempotency_key: str | None = None,
+    ) -> InsertedMany:
+        """:meth:`insert_many` of nodes of one collection whose last key part the server assigns, ``key``
+        and ``parents`` as for :meth:`insert_auto`. Without ``idempotency_key`` a repeat after a failure
+        stores the committed rows twice."""
+        path = _child_path(key, parents, "+")
+        ops = [{"op": "insert", "path": path, "fields": d.to_fields()} for d in drafts]
+        return self._load(ops, chunk, concurrency, idempotency_key)
+
+    def _load(
+        self, ops: _List[dict[str, Any]], chunk: int, concurrency: int, idempotency_key: str | None
+    ) -> InsertedMany:
+        import threading
+
+        from .dsl import ItemOutcome, check_idempotency_key
+
+        size = max(1, min(chunk, 1000))
+        key = check_idempotency_key(idempotency_key)
+        if key is None:
+            units = [(a, min(a + size, len(ops))) for a in range(0, len(ops), size)]
+        else:
+            units = _cut_keyed(ops, size)
+            if units and len(f"{key}.{len(units) - 1}") > 255:
+                raise ValueError(f"idempotency_key is too long for {len(units)} transactions: 255 characters at most")
+        paths = [str(o["path"]) for o in ops]
+        token = CallToken.current()
+        done: _List[InsertedPart] = []
+        versions: dict[tuple[int, int], tuple[Version, bool]] = {}
+        lock = threading.Lock()
+        stop = threading.Event()
+        by_root = [False]
+        cursor = [0]
+        ordered = concurrency <= 1
+
+        def send(a: int, b: int, under: str | None = None) -> None:
+            if token is not None and token.cancelled:
+                raise V2Error("the task that awaited this call was cancelled: not sent")
+            body: dict[str, Any] = {"ops": ops[a:b]}
+            if under is not None:
+                body["idempotency_key"] = under
+            w = Written.from_wire(self._conn.txn(body))
+            versions[a, b] = (w.version, bool(w.replayed))
+
+        def part(a: int, b: int, sent: bool, err: Exception | None) -> InsertedPart:
+            if not sent:
+                return InsertedPart(a, b - 1, "not sent")
+            if err is None:
+                version, replayed = versions[a, b]
+                return InsertedPart(a, b - 1, "replayed" if replayed else "committed", version)
+            state: LoadState = "unknown" if isinstance(err, OutcomeUnknownError) else "refused"
+            return InsertedPart(a, b - 1, state, error=err)
+
+        def work() -> None:
+            while True:
+                with lock:
+                    i = cursor[0]
+                    cursor[0] += 1
+                if i >= len(units):
+                    return
+                a, b = units[i]
+                if ordered and stop.is_set():
+                    done.append(part(a, b, False, None))
+                    continue
+                if key is None:
+                    out = _send_batch(paths, a, b, send, by_root, ordered)
+                else:
+                    try:
+                        send(a, b, f"{key}.{i}")
+                        out = [(a, b, True, None)]
+                    except Exception as failure:  # the outcome of these rows, not of the call
+                        out = [(a, b, True, failure)]
+                for s, e, sent, err in out:
+                    if err is not None:
+                        stop.set()
+                    done.append(part(s, e, sent, err))
+
+        def helper() -> None:
+            # A thread of its own has no call token: its requests must end with the call's.
+            if token is not None:
+                token.install()
+            work()
+
+        threads = [threading.Thread(target=helper, daemon=True) for _ in range(min(concurrency, len(units)) - 1)]
+        for t in threads:
+            t.start()
+        work()
+        for t in threads:
+            t.join()
+        done.sort(key=lambda p: p.first)
+        items: _List[ItemOutcome] = []
+        for p in done:
+            ok = p.state in ("committed", "replayed")
+            items.extend([ItemOutcome(ok, p.state != "not sent", p.error)] * (p.last + 1 - p.first))
+        advice = None
+        for p in done:
+            if key is not None and isinstance(p.error, OliviaDbError) and p.error.status == 413:
+                advice = (
+                    f"rows {p.first} to {p.last} are more than one transaction may hold; "
+                    f"{sum(i.inserted for i in items)} rows are committed. Load the rows that are not with a new "
+                    f"call, a new idempotency key and a chunk under {p.last + 1 - p.first}."
+                )
+                break
+        return InsertedMany(items, done, advice)
+
     def insert_auto(
         self,
         draft: Any,
@@ -1906,6 +2406,7 @@ class Db:
 
     def put(
         self,
+        /,
         draft: Any,
         *keys: Unpack[tuple[Unpack[tuple[Any, ...]], CanPut]],
         idempotency_key: str | None = None,
@@ -1926,6 +2427,7 @@ class Db:
 
     def update(
         self,
+        /,
         patch: Any,
         *keys: Unpack[tuple[Unpack[tuple[Any, ...]], CanUpdate]],
         idempotency_key: str | None = None,
@@ -1944,11 +2446,15 @@ class Db:
 
     def delete(
         self,
+        /,
         *keys: Unpack[tuple[Unpack[tuple[Any, ...]], CanDelete]],
         idempotency_key: str | None = None,
         txn_id: str | None = None,
         **guards: Any,
     ) -> Written:
+        """Delete the node addressed by ``keys`` in a single-operation transaction (see
+        :meth:`Txn.delete` for guard arguments). Raises :class:`NotFoundError` unless
+        ``if_exists=True``."""
         return self.transaction(lambda t: t.delete(*keys, **guards), idempotency_key=idempotency_key, txn_id=txn_id)
 
     def outcome(self, txn_id: str) -> Any:
@@ -2017,7 +2523,7 @@ class Db:
             options["buffer"] = buffer
         if poll is not None:
             options["poll"] = poll
-        return dsl.Db(self._conn.http or self._conn.native).watch_stream(*paths, **options)
+        return dsl.Db._internal(self._conn.http or self._conn.native).watch_stream(*paths, **options)
 
     def lookup(self, read: Any, index: str, *key: str) -> _List[FindHit[Any]]:
         """Every hit of an index's key (``GET /v1/lookup/{index}``; the pages are followed to the end): ``key`` has
@@ -2070,3 +2576,176 @@ class Db:
             return f.answer(self._conn.http.request("GET", f"/v1/find/{type_path}?{query}"))
         _st, v = self._conn.native.find(f.type_path, f.by, f.key, params)
         return f.answer(v)
+
+
+# ---- asyncio ----
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _awaitable(f: Callable[Concatenate[Db, _P], _R]) -> Callable[Concatenate[AsyncDb, _P], Coroutine[Any, Any, _R]]:
+    """``Db``'s method ``f`` as a method of :class:`AsyncDb`: the same arguments and result, awaited."""
+
+    @functools.wraps(f)
+    async def call(self: AsyncDb, /, *a: _P.args, **k: _P.kwargs) -> _R:
+        from .aio import _on_thread
+
+        return await _on_thread(f, self.db, *a, **k)
+
+    return call
+
+
+class AsyncDb:
+    """:class:`Db` for ``async`` code: the same names, arguments and results, awaited; ``all`` is an
+    ``async for`` and ``changes`` the asynchronous stream. ``client`` is an ``OliviaDbClient``, a
+    ``NativeClient`` or an asyncio native client (then create the ``AsyncDb`` inside the running
+    loop). A request runs on a worker thread; over an asyncio native client its bytes travel on the
+    loop.
+
+    **Cancellation.** A cancelled call raises ``CancelledError`` and sends no further request. A
+    write already sent has an **unknown outcome**: it may be committed. Under an idempotency key
+    ``txn_result(key)`` says whether it is, and the same call again cannot write it twice. Over an
+    asyncio native client the request in flight is also cancelled on the server; over a blocking
+    client only the wait is abandoned."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+        if isinstance(client, (AsyncNativeClient, ReconnectingAsyncNativeClient)):
+            client = SyncBridge(client, asyncio.get_running_loop())
+        #: The blocking handle over the same connection.
+        self.db = Db(client)
+
+    get = _awaitable(Db.get)
+    get_versioned = _awaitable(Db.get_versioned)
+    get_tree = _awaitable(Db.get_tree)
+    get_as_of = _awaitable(Db.get_as_of)
+    list = _awaitable(Db.list)
+    next = _awaitable(Db.next)
+    count = _awaitable(Db.count)
+    sum = _awaitable(Db.sum)
+    avg = _awaitable(Db.avg)
+    min = _awaitable(Db.min)
+    max = _awaitable(Db.max)
+    group_by = _awaitable(Db.group_by)
+    send = _awaitable(Db.send)
+    txn_result = _awaitable(Db.txn_result)
+    insert = _awaitable(Db.insert)
+    insert_many = _awaitable(Db.insert_many)
+    insert_many_auto = _awaitable(Db.insert_many_auto)
+    insert_auto = _awaitable(Db.insert_auto)
+    put = _awaitable(Db.put)
+    update = _awaitable(Db.update)
+    delete = _awaitable(Db.delete)
+    outcome = _awaitable(Db.outcome)
+    get_many = _awaitable(Db.get_many)
+    include = _awaitable(Db.include)
+    lookup = _awaitable(Db.lookup)
+    search = _awaitable(Db.search)
+    vector_search = _awaitable(Db.vector_search)
+    find = _awaitable(Db.find)
+
+    def all(self, listing: Listing[T, Any, Any]) -> AsyncWalk[T]:
+        """:meth:`Db.all`, ``async for``: a page at a time, ``one_state`` as there."""
+        from .aio import AsyncWalk
+
+        async def items(walk: AsyncWalk[T]) -> AsyncIterator[T]:
+            page: Page[T] | None = await self.list(listing)
+            while page is not None:
+                walk.one_state = walk.one_state and page.one_state
+                for item in page.items:
+                    yield item
+                page = await self.next(page)
+
+        return AsyncWalk(items)
+
+    async def changes(
+        self,
+        *paths: Any,
+        from_: str = "now",
+        buffer: int | None = None,
+        poll: float | None = None,
+    ) -> AsyncWatchStream[Any]:
+        """:meth:`Db.changes`: returns when the start is fixed; ``async for change in stream``, and
+        ``await stream.aclose()`` or ``async with`` ends it."""
+        from .aio import AsyncDb as Untyped
+
+        options: dict[str, Any] = {"from_": from_}
+        if buffer is not None:
+            options["buffer"] = buffer
+        if poll is not None:
+            options["poll"] = poll
+        return await Untyped._internal(self._client).watch_started(*paths, **options)
+
+    async def transaction(
+        self, build: Callable[[Txn], Any], *, idempotency_key: str | None = None, txn_id: str | None = None
+    ) -> Written:
+        """:meth:`Db.transaction`. ``build`` is an ``async def`` taking the transaction (it reads with
+        ``await t.read_async(..)``), or a plain function, which runs on a thread."""
+        from .aio import _on_thread
+
+        if not inspect.iscoroutinefunction(build):
+            return await _on_thread(self.db.transaction, build, idempotency_key=idempotency_key, txn_id=txn_id)
+        t = self._txn()
+        t.idempotency_key = idempotency_key
+        t.txn_id = txn_id
+        try:
+            await build(t)
+        finally:
+            t._seal()
+        return await self.send(t)
+
+    async def run_txn(
+        self, f: Callable[[Txn], Any], *, retries: int | None = None, idempotency_key: str | None = None
+    ) -> Written:
+        """:meth:`Db.run_txn`: ``f`` as for :meth:`transaction`. It **may run more than once**."""
+        from .aio import _on_thread
+        from .dsl import TXN_RETRIES, _rerun_pause
+
+        if not inspect.iscoroutinefunction(f):
+            return await _on_thread(self.db.run_txn, f, retries=retries, idempotency_key=idempotency_key)
+        n = TXN_RETRIES if retries is None else retries
+        if n < 0:
+            raise ValueError("retries must not be negative")
+        last: OliviaDbError | None = None
+        failed: _List[dict[str, Any]] | None = None
+        for attempt in range(1, n + 2):
+            if attempt > 1:
+                await asyncio.sleep(_rerun_pause(attempt - 1))
+            t = self._txn()
+            t.idempotency_key = idempotency_key
+            t.attempt = attempt
+            try:
+                try:
+                    await f(t)
+                finally:
+                    t._seal()
+                if last is not None and t.ops == failed:
+                    raise last
+                return await self.send(t)
+            except OliviaDbError as e:
+                if not _runs_again(e, last, t):
+                    raise
+                last, failed = e, t.ops
+        assert last is not None
+        raise last
+
+    def _txn(self) -> Txn:
+        t = Txn(self.db)
+        t._adb = self
+        return t
+
+
+if not TYPE_CHECKING:  # a type checker would take any name for one of this module's
+
+    def __getattr__(name: str) -> Any:
+        """A name this library does not have, asked for by generated code (OliviaDB/oliviadb#1140)."""
+        if name.startswith("__"):
+            raise AttributeError(name)
+        from . import __version__
+
+        raise AttributeError(
+            f"oliviadb {__version__} has no oliviadb.v2.{name}: code made by a newer 'oliviadb codegen' "
+            "needs the library of the same version (pip install -U oliviadb), or generate the code again "
+            "with the codegen of this version"
+        )

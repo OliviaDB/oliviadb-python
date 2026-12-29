@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-ag2"
-version = "0.7.0"
+version = "0.7.1"
 description = "AG2 knowledge store and event history storage backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against ag2 1.4.4 (requirements-test.txt).
-dependencies = ["oliviadb>=0.7.0", "ag2>=1.4.4,<2"]
+dependencies = ["oliviadb>=0.7.1", "ag2>=1.4.4,<2"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

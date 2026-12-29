@@ -17,7 +17,7 @@ from typing import Any, ClassVar
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from oliviadb import InvalidRequestError, OliviaDbError, OutcomeUnknownError, v2
-from oliviadb.dsl import check_limit, compatible
+from oliviadb.dsl import Change, check_limit, compatible
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -272,6 +272,37 @@ class DbTest(unittest.TestCase):
         self.assertEqual(seen, ["GET /v1/find/Customer/Card?limit=5&by=pan&key=a%252Cb"])
 
 
+class OutcomeTest(unittest.TestCase):
+    """``sdk-dsl.md`` 3.10: one set of names in a write's result and in a change record."""
+
+    def test_the_words_of_the_server_become_the_outcomes_of_the_table(self) -> None:
+        table = {
+            "insert": "inserted",
+            "update": "updated",
+            "delete": "deleted",
+            "unchanged": "checked",
+            "check": "checked",
+            "read": "read",
+            "move": "moved",
+            "copy": "copied",
+            "frobnicate": "frobnicate",
+        }
+        written = v2.Written.from_wire({"version": "7", "results": [{"op": op} for op in table]})
+        self.assertEqual([r.outcome for r in written.results], list(table.values()))
+        for op, outcome in [("insert", "inserted"), ("replace", "updated"), ("delete", "deleted")]:
+            change = Change("k", "p", "", "T", op, 1, None, None)  # type: ignore[arg-type]
+            self.assertEqual(change.outcome, outcome)
+
+
+class NewerGeneratorTest(unittest.TestCase):
+    def test_a_name_the_library_does_not_have_says_both_and_what_to_do(self) -> None:
+        with self.assertRaisesRegex(
+            AttributeError, r"oliviadb \d+\.\d+\S* has no oliviadb\.v2\.CanFrob.*pip install -U"
+        ):
+            getattr(v2, "CanFrob")  # noqa: B009 (the type checker must not see the name)
+        self.assertFalse(hasattr(v2, "CanFrob"))
+
+
 class ImpossibleTimestampTest(unittest.TestCase):
     """RFC 3339 5.6 (hour 00-23, a full date and time with an offset): what is no such time is refused, not rolled
     over (OliviaDB/oliviadb#341). Every SDK refuses the same texts."""
@@ -457,12 +488,27 @@ class ListingTest(unittest.TestCase):
             other.after(cursor),
             accounts(True).descending().after(cursor),
             accounts(True).after(v2.Cursor("zz")),
+            accounts(True).after(v2.Cursor(str(cursor)[:-1])),
+            accounts(True).after(v2.Cursor(str(cursor) + "0")),
+            accounts(True).after(v2.Cursor("")),
         ):
             with self.assertRaises(v2.V2Error):
                 db.list(wrong)
         self.assertEqual(len(f.asked), 1)
         db.list(accounts(True).after(v2.Cursor(str(cursor))))
         self.assertEqual(f.asked[1][1], {"after": "A1", "as_of": "9"})
+
+    def test_the_text_of_a_cursor(self) -> None:
+        f = Pages((["A1"], "A1", 9))
+        cursor = v2.Db(f).list(accounts(True)).cursor
+        self.assertEqual(str(cursor), "ol1.WyI5IiwiQTEiXQ.829b4aa3bb3610d4")
+
+    def test_a_cursor_of_0_7_0_goes_on(self) -> None:
+        # What 0.7.0 gave out: the hex of ["listing","order","state","next"].
+        older = b'["Customer/C1/Account","asc","9","A1"]'.hex()
+        f = Pages((["A2"], None, 9))
+        v2.Db(f).list(accounts(True).after(v2.Cursor(older)))
+        self.assertEqual(f.asked[0][1], {"after": "A1", "as_of": "9"})
 
     def test_a_bound_names_the_leading_parts_of_a_key(self) -> None:
         self.assertEqual(v2.key_bound({"posted": "t", "seq": None}, ("posted", "seq")), "t")

@@ -19,10 +19,11 @@ Tested with pydantic-ai-slim 2.83.0.
 Python 3.11 or later. On PyPI from 0.7.0:
 
 ```sh
-pip install oliviadb-pydantic-ai
+pip install oliviadb-pydantic-ai "pydantic-ai-slim[openai]"
 ```
 
-It pulls `oliviadb` and `pydantic-ai-slim`.
+The adapter pulls `oliviadb` and `pydantic-ai-slim`; the `openai` extra is for the model of the example
+below, which reads `OPENAI_API_KEY`.
 
 ## Example
 
@@ -41,7 +42,7 @@ from pydantic_ai.conversation import Conversation
 
 client = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="oliviadb-ca.pem")
 store = OliviaDBConversationStore(client)
-agent = Agent("openai:gpt-5", capabilities=[OliviaDBMemory(client)])
+agent = Agent("openai:gpt-4o-mini", capabilities=[OliviaDBMemory(client)])
 
 
 async def main():

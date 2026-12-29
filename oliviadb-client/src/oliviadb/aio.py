@@ -38,10 +38,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import warnings
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Any, Generic, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
 
 from . import ConditionFailedError, InvalidRequestError, NotFoundError, OliviaDbError, _Batch, dsl
 from .dsl import (
@@ -49,6 +50,7 @@ from .dsl import (
     Batch,
     Change,
     Db,
+    DeclaredCondition,
     DecodeError,
     Deletable,
     Field,
@@ -60,6 +62,7 @@ from .dsl import (
     Insertable,
     InsertedMany,
     ItemOutcome,
+    KeyBound,
     Listable,
     LookupHit,
     M,
@@ -70,6 +73,7 @@ from .dsl import (
     P,
     Page,
     Path,
+    Position,
     Puttable,
     R,
     Ref,
@@ -90,6 +94,10 @@ from .dsl import (
     change_of,
 )
 from .native import DEFAULT_CHANGE_CREDIT
+
+if TYPE_CHECKING:
+    from . import OliviaDbClient
+    from .native import NativeClient, ReconnectingNativeClient
 from .native_async import AsyncNativeClient, CallToken, ReconnectingAsyncNativeClient, SyncBridge
 
 __all__ = ["AsyncDb", "AsyncWatchStream"]
@@ -103,7 +111,9 @@ class AsyncWatchStream(Generic[_T]):
     change in stream``; ``await stream.aclose()`` ends it, and so does leaving ``async with``. It behaves
     as :class:`~oliviadb.dsl.WatchStream` (flow control, ``position``, resumption, ``PositionExpired``)."""
 
-    def __init__(self, sync: Any = None, native: Any = None, types: Any = None, layouts: Any = None) -> None:
+    def __init__(
+        self, sync: Any = None, native: Any = None, types: Any = None, layouts: Any = None, renews: bool = False
+    ) -> None:
         #: A blocking stream read on a thread, or an asyncio native source (``_AsyncNativeSource``).
         self._sync = sync
         self._native = native
@@ -111,11 +121,12 @@ class AsyncWatchStream(Generic[_T]):
         self._layouts = layouts
         self.start_position: str | None = (sync if sync is not None else native).start_position
         #: The resumption of the native source (a blocking stream keeps its own).
-        self._state = dsl._Resume(self.start_position)
+        self._state = dsl._Resume(self.start_position, renews)
         self._closed = False
 
     @property
     def start_confirmed(self) -> bool:
+        """``True`` when the server confirmed the stream's start position before returning."""
         return self.start_position is not None
 
     @property
@@ -147,7 +158,10 @@ class AsyncWatchStream(Generic[_T]):
             return cast("Change[_T]", c)
         while not self._closed:
             try:
-                record = await self._native.next_record(cast(str, self._state.position))
+                if self._native.ended:
+                    await self._native.open(cast(str, self._state.position))
+                    self._state.reauthed = False
+                record = await self._native.next_record()
             except asyncio.CancelledError:
                 await self.aclose()
                 raise
@@ -167,6 +181,7 @@ class AsyncWatchStream(Generic[_T]):
         raise StopAsyncIteration
 
     async def aclose(self) -> None:
+        """Close the underlying stream and release its connection or worker thread."""
         self._closed = True
         if self._sync is not None:
             self._sync.close()
@@ -190,9 +205,12 @@ class _AsyncNativeSource:
             raise dsl._named(e, start) from e
         self._changes = changes
 
-    async def next_record(self, position: str) -> Any:
-        if self._changes is None:
-            await self.open(position)
+    @property
+    def ended(self) -> bool:
+        """Whether the stream has to be opened (again)."""
+        return self._changes is None
+
+    async def next_record(self) -> Any:
         return (await self._changes.__anext__()).to_json()
 
     async def drop(self) -> None:
@@ -225,41 +243,117 @@ class AsyncWalk(Generic[M]):
         return await self._items.__anext__()
 
 
+async def _on_thread(f: Callable[..., _T], /, *a: Any, **k: Any) -> _T:
+    """``f`` on a worker thread, as both ``AsyncDb`` classes run blocking code."""
+    token = CallToken()
+
+    def call() -> _T:
+        token.install()
+        try:
+            return f(*a, **k)
+        finally:
+            CallToken.uninstall()
+
+    try:
+        return await asyncio.to_thread(call)
+    except asyncio.CancelledError:
+        # The requests this call has in flight over an asyncio client are cancelled on the server;
+        # over a blocking client the wait is only abandoned (the module's text). Either way a call of
+        # several requests sends no further one.
+        token.cancel()
+        raise
+
+
 class AsyncDb:
     """The ``Db`` for ``async`` code; see the module's text. Create it over a ``Db`` (or give it a
-    client: ``AsyncDb(OliviaDbClient(...))``, ``AsyncDb.native(async_client)``)."""
+    client: ``AsyncDb(OliviaDbClient(...))``, ``AsyncDb.native(async_client)``).
 
-    def __init__(self, db: Db | Any) -> None:
+    .. deprecated:: 0.7.1
+        API 1 is deprecated (keeps working through 0.7); use your classes as the model
+        (``oliviadb.model.AsyncEntityDb``) or generate with ``oliviadb codegen --api 2``
+        (``oliviadb.v2.AsyncDb``).
+
+    >>> import asyncio, os
+    >>> from oliviadb import OliviaDbClient
+    >>> from oliviadb.dsl import Path
+    >>> async def _demo():
+    ...     with OliviaDbClient(os.environ["OLIVIADB_SERVER_URL"], api_key=os.environ["OLIVIADB_API_KEY"]) as c:
+    ...         adb = AsyncDb(c)
+    ...         page = await adb.list_untyped(Path("Shelf"), limit=1)
+    ...         return isinstance(page.nodes, list)
+    >>> asyncio.run(_demo())
+    True
+    """
+
+    def _init_from(
+        self,
+        db: Db
+        | OliviaDbClient
+        | NativeClient
+        | ReconnectingNativeClient
+        | SyncBridge
+        | AsyncNativeClient
+        | ReconnectingAsyncNativeClient,
+    ) -> None:
         self._aconn: _AConn | None = None
         if isinstance(db, (AsyncNativeClient, ReconnectingAsyncNativeClient)):
             # Typed requests are awaited on the asyncio client itself (no thread); the bridge is for
             # blocking code that wants the same connection (``self.db``, ``run_txn`` with a plain function).
             self._aconn = _AConn(db)
             db = SyncBridge(db, asyncio.get_running_loop())
-        self.db: Db = db if isinstance(db, Db) else Db(db)
+        self.db: Db = db if isinstance(db, Db) else Db._internal(db)
+
+    def __init__(
+        self,
+        db: Db
+        | OliviaDbClient
+        | NativeClient
+        | ReconnectingNativeClient
+        | SyncBridge
+        | AsyncNativeClient
+        | ReconnectingAsyncNativeClient,
+    ) -> None:
+        warnings.warn(
+            "oliviadb.aio.AsyncDb (API 1) is deprecated (keeps working through 0.7): use your classes "
+            "as the model (oliviadb.model.AsyncEntityDb) or oliviadb codegen --api 2 "
+            "(oliviadb.v2.AsyncDb)",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        self._init_from(db)
+
+    @classmethod
+    def _internal(
+        cls,
+        db: Db
+        | OliviaDbClient
+        | NativeClient
+        | ReconnectingNativeClient
+        | SyncBridge
+        | AsyncNativeClient
+        | ReconnectingAsyncNativeClient,
+    ) -> AsyncDb:
+        """Internal constructor used by v2 change streams without emitting an API 1 deprecation warning."""
+        inst = cls.__new__(cls)
+        inst._init_from(db)
+        return inst
 
     @classmethod
     def native(cls, client: AsyncNativeClient | ReconnectingAsyncNativeClient) -> AsyncDb:
         """A typed database over an asyncio native client (create it inside the running loop)."""
-        return cls(client)
+        warnings.warn(
+            "oliviadb.aio.AsyncDb (API 1) is deprecated (keeps working through 0.7): use your classes "
+            "as the model (oliviadb.model.AsyncEntityDb) or oliviadb codegen --api 2 "
+            "(oliviadb.v2.AsyncDb)",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        inst = cls.__new__(cls)
+        inst._init_from(client)
+        return inst
 
     async def _run(self, f: Callable[..., _T], *a: Any, **k: Any) -> _T:
-        token = CallToken()
-
-        def call() -> _T:
-            token.install()
-            try:
-                return f(*a, **k)
-            finally:
-                CallToken.uninstall()
-
-        try:
-            return await asyncio.to_thread(call)
-        except asyncio.CancelledError:
-            # The requests this call has in flight over an asyncio client are cancelled on the
-            # server; over a blocking client the wait is only abandoned (the module's text).
-            token.cancel()
-            raise
+        return await _on_thread(f, *a, **k)
 
     async def _call(self, name: str, *a: Any, **k: Any) -> Any:
         """The typed method ``name``: awaited on the asyncio client, or on a worker thread."""
@@ -276,6 +370,11 @@ class AsyncDb:
     @overload
     async def get(self, p: Gettable[M], *, tree: Literal[False] = False, as_of: AsOf | None = None) -> M: ...
     async def get(self, p: Gettable[M], **kw: Any) -> M:
+        """Read one typed node (or its subtree with ``tree=True``); async equivalent of :meth:`Db.get`.
+
+        Raises :class:`NotFoundError` (404) when the node does not exist and
+        :class:`ForbiddenError` (403) when the access profile refuses the path.
+        """
         return cast(M, await self._call("get", p, **kw))
 
     @overload
@@ -287,14 +386,18 @@ class AsyncDb:
         self, p: Gettable[M], *, tree: Literal[False] = False, as_of: AsOf | None = None
     ) -> tuple[M, int]: ...
     async def get_versioned(self, p: Gettable[M], **kw: Any) -> tuple[M, int]:
+        """Read one typed node and its commit version as ``(node, version)``; async equivalent of
+        :meth:`Db.get_versioned`."""
         return cast("tuple[M, int]", await self._call("get_versioned", p, **kw))
 
     async def get_many(
         self, paths: Iterable[Gettable[M]], *, tree: bool = False, each: int | None = None, as_of: AsOf | None = None
     ) -> Batch[M]:
+        """Read several typed paths in one batch; async equivalent of :meth:`Db.get_many`."""
         return cast("Batch[M]", await self._call("get_many", list(paths), tree=tree, each=each, as_of=as_of))
 
     async def get_cuts(self, p: Any, **kw: Any) -> Any:
+        """Read a subtree and report any truncated child lists; async equivalent of :meth:`Db.get_cuts`."""
         return await self._call("get_cuts", p, **kw)
 
     @overload
@@ -302,9 +405,9 @@ class AsyncDb:
         self,
         c: Filterable[M, Any, W],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: W | None = None,
@@ -317,9 +420,9 @@ class AsyncDb:
         self,
         c: Listable[M, Any],
         *,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
         where: None = None,
@@ -328,6 +431,12 @@ class AsyncDb:
         snapshot: Snapshot | None = None,
     ) -> Page[M]: ...
     async def list(self, c: Listable[M, Any], **kw: Any) -> Page[M]:
+        """Read one page of a typed listing; async equivalent of :meth:`Db.list`.
+
+        Pass ``after=page.next`` to read subsequent pages, or use :meth:`list_all` to stream every
+        node. Calling ``page.following()`` on a page read over an asyncio client raises
+        ``RuntimeError``.
+        """
         page = cast("Page[M]", await self._call("list", c, **kw))
         if self._aconn is not None and page._more is not None:
             # The page's own continuation is blocking code; this is not.
@@ -341,6 +450,8 @@ class AsyncDb:
         of: Callable[[Ref[T]], Gettable[T]],
         **kw: Any,
     ) -> Included[M, T]:
+        """List nodes and batch-fetch the targets referenced by ``field``; async equivalent of
+        :meth:`Db.list_include`."""
         return cast("Included[M, T]", await self._call("list_include", c, field, of, **kw))
 
     @overload
@@ -348,6 +459,10 @@ class AsyncDb:
     @overload
     async def lookup(self, k: Many[R]) -> _List[LookupHit[R]]: ...
     async def lookup(self, k: Unique[R] | Many[R]) -> LookupHit[R] | _List[LookupHit[R]] | None:
+        """Look up a secondary index key; async equivalent of :meth:`Db.lookup`.
+
+        Returns ``LookupHit | None`` for a unique index and a list of hits for a non-unique index.
+        """
         return cast("LookupHit[R] | _List[LookupHit[R]] | None", await self._call("lookup", k))
 
     @overload
@@ -358,9 +473,9 @@ class AsyncDb:
         where: W | None = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> int: ...
     @overload
@@ -371,12 +486,13 @@ class AsyncDb:
         where: None = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> int: ...
     async def count(self, c: Listable[M, Any], **kw: Any) -> int:
+        """Count nodes in a listing; async equivalent of :meth:`Db.count`."""
         return cast(int, await self._call("count", c, **kw))
 
     async def group_by(
@@ -388,9 +504,9 @@ class AsyncDb:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> _List[Group]:
         """``Db.group_by`` as a coroutine."""
@@ -419,11 +535,13 @@ class AsyncDb:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> T | None:
+        """Sum ``field`` over matching nodes; async equivalent of :meth:`Db.sum`. Returns ``None``
+        when no nodes match."""
         return cast(
             "T | None",
             await self._call(
@@ -448,11 +566,13 @@ class AsyncDb:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> T | None:
+        """Minimum of ``field`` over matching nodes; async equivalent of :meth:`Db.min`. Returns
+        ``None`` when no nodes match."""
         return cast(
             "T | None",
             await self._call(
@@ -477,11 +597,13 @@ class AsyncDb:
         where: Any = None,
         limit: int | None = None,
         as_of: AsOf | None = None,
-        after: Any = None,
-        to: Any = None,
-        prefix: Any = None,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
         snapshot: Snapshot | None = None,
     ) -> T | None:
+        """Maximum of ``field`` over matching nodes; async equivalent of :meth:`Db.max`. Returns
+        ``None`` when no nodes match."""
         return cast(
             "T | None",
             await self._call(
@@ -503,34 +625,71 @@ class AsyncDb:
         k: Many[R],
         *,
         from_: Any = None,
-        to: Any = None,
+        to: KeyBound = None,
         prefix: str | None = None,
-        after: Any = None,
+        after: KeyBound = None,
         limit: int | None = None,
     ) -> Page[LookupHit[R]]:
+        """Read one page of hits from a non-unique secondary index; async equivalent of
+        :meth:`Db.lookup_page`."""
         return cast(
             "Page[LookupHit[R]]",
             await self._call("lookup_page", k, from_=from_, to=to, prefix=prefix, after=after, limit=limit),
         )
 
     async def lookup_count(
-        self, k: Many[R], *, from_: Any = None, to: Any = None, prefix: str | None = None, limit: int | None = None
+        self, k: Many[R], *, from_: Any = None, to: KeyBound = None, prefix: str | None = None, limit: int | None = None
     ) -> int:
+        """Count hits of a non-unique secondary index query; async equivalent of
+        :meth:`Db.lookup_count`."""
         return cast(int, await self._call("lookup_count", k, from_=from_, to=to, prefix=prefix, limit=limit))
 
     async def search(
         self, s: Searchable[H], text: str, *, budget: int | None = None, limit: int | None = None
     ) -> _List[Scored[H]]:
+        """Full-text search an aggregate; async equivalent of :meth:`Db.search`."""
         return cast("_List[Scored[H]]", await self._call("search", s, text, budget=budget, limit=limit))
 
-    async def get_untyped(self, p: Path, **kw: Any) -> Node:
-        return cast(Node, await self._call("get_untyped", p, **kw))
+    async def get_untyped(self, p: Path, *, tree: bool = False, as_of: AsOf | None = None) -> Node:
+        """Read one raw :class:`Node` without a generated model; async equivalent of
+        :meth:`Db.get_untyped`."""
+        return cast(Node, await self._call("get_untyped", p, tree=tree, as_of=as_of))
 
-    async def list_untyped(self, p: Path, **kw: Any) -> Page[Node]:
-        return cast("Page[Node]", await self._call("list_untyped", p, **kw))
+    async def list_untyped(
+        self, p: Path, *, after: KeyBound = None, limit: int | None = None, as_of: AsOf | None = None
+    ) -> Page[Node]:
+        """List raw :class:`Node` records without a generated model; async equivalent of
+        :meth:`Db.list_untyped`."""
+        return cast("Page[Node]", await self._call("list_untyped", p, after=after, limit=limit, as_of=as_of))
 
-    def list_all(self, c: Listable[M, Any], **kw: Any) -> AsyncWalk[M]:
+    def list_all(
+        self,
+        c: Listable[M, Any],
+        *,
+        after: KeyBound = None,
+        to: KeyBound = None,
+        prefix: KeyBound = None,
+        limit: int | None = None,
+        as_of: AsOf | None = None,
+        snapshot: bool | Snapshot = True,
+        order: Order | None = None,
+        from_: Any = None,
+        where: Any = None,
+    ) -> AsyncWalk[M]:
         """``async for node in adb.list_all(path)``; ``one_state`` as ``Db.list_all``."""
+        given = {
+            "after": after,
+            "to": to,
+            "prefix": prefix,
+            "limit": limit,
+            "as_of": as_of,
+            "order": order,
+            "from_": from_,
+            "where": where,
+        }
+        kw: dict[str, Any] = {k: v for k, v in given.items() if v is not None}
+        if snapshot is not True:
+            kw["snapshot"] = snapshot
         return AsyncWalk(lambda walk: self._walk(walk, c, kw))
 
     async def _walk(self, walk: AsyncWalk[M], c: Listable[M, Any], kw: dict[str, Any]) -> AsyncIterator[M]:
@@ -597,7 +756,8 @@ class AsyncDb:
             types = {k: m for p in paths for k, m in p.watch_types().items()}
             source = _AsyncNativeSource(self._aconn.client, [p.path.text for p in paths], buffer)
             await source.open(from_)
-            return AsyncWatchStream(native=source, types=types, layouts=self.db._layout_fields)
+            renews = getattr(self._aconn.client, "_renews_token", False)
+            return AsyncWatchStream(native=source, types=types, layouts=self.db._layout_fields, renews=renews)
         stream = await asyncio.to_thread(self.db.watch_started, *paths, from_=from_, buffer=buffer, poll=poll)
         return AsyncWatchStream(sync=stream)
 
@@ -617,8 +777,23 @@ class AsyncDb:
         finally:
             await stream.aclose()
 
-    async def insert(self, c: Insertable[M, N], new: N, **kw: Any) -> Written:
-        return cast(Written, await self._call("insert", c, new, **kw))
+    async def insert(
+        self,
+        c: Insertable[M, N],
+        new: N,
+        *,
+        position: Position | None = None,
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> Written:
+        """Insert a new node under collection ``c``; async equivalent of :meth:`Db.insert`.
+
+        Raises :class:`DuplicateKeyError` (409) when the key already exists.
+        """
+        return cast(
+            Written,
+            await self._call("insert", c, new, position=position, idempotency_key=idempotency_key, txn_id=txn_id),
+        )
 
     async def insert_many(
         self, c: Any, items: Iterable[Any], *, chunk: int = 100, concurrency: int = 1
@@ -669,15 +844,75 @@ class AsyncDb:
         await asyncio.gather(*(work() for _ in range(max(1, min(concurrency, len(starts))))))
         return InsertedMany([o or ItemOutcome(False, False, None) for o in results])
 
-    async def put(self, c: Puttable[M, N], new: N, **kw: Any) -> Written:
-        return cast(Written, await self._call("put", c, new, **kw))
+    async def put(
+        self, c: Puttable[M, N], new: N, *, idempotency_key: str | None = None, txn_id: str | None = None
+    ) -> Written:
+        """Insert or replace a node under collection ``c``; async equivalent of :meth:`Db.put`."""
+        return cast(Written, await self._call("put", c, new, idempotency_key=idempotency_key, txn_id=txn_id))
 
-    async def update(self, p: Updatable[M, P], patch: P, **kw: Any) -> Written:
-        """As ``Db.update``, with ``where``, ``after``, ``if_version``, ``scope`` and ``returning``."""
-        return cast(Written, await self._call("update", p, patch, **kw))
+    async def update(
+        self,
+        p: Updatable[M, P],
+        patch: P,
+        *,
+        where: Any = None,
+        after: Any = None,
+        if_version: Any = None,
+        scope: str | None = None,
+        returning: Any = None,
+        require: Sequence[DeclaredCondition] | None = None,
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> Written:
+        """As ``Db.update``."""
+        return cast(
+            Written,
+            await self._call(
+                "update",
+                p,
+                patch,
+                where=where,
+                after=after,
+                if_version=if_version,
+                scope=scope,
+                returning=returning,
+                require=require,
+                idempotency_key=idempotency_key,
+                txn_id=txn_id,
+            ),
+        )
 
-    async def delete(self, p: Deletable[M], **kw: Any) -> Written:
-        return cast(Written, await self._call("delete", p, **kw))
+    async def delete(
+        self,
+        p: Deletable[M],
+        *,
+        if_exists: bool = False,
+        where: Any = None,
+        if_version: Any = None,
+        scope: str | None = None,
+        require: Sequence[DeclaredCondition] | None = None,
+        idempotency_key: str | None = None,
+        txn_id: str | None = None,
+    ) -> Written:
+        """Delete the node at ``p`` (and its children); async equivalent of :meth:`Db.delete`.
+
+        Raises :class:`NotFoundError` (404) unless ``if_exists=True``, and
+        :class:`PreconditionFailedError` (412) when ``where`` or ``if_version`` does not hold.
+        """
+        return cast(
+            Written,
+            await self._call(
+                "delete",
+                p,
+                if_exists=if_exists,
+                where=where,
+                if_version=if_version,
+                scope=scope,
+                require=require,
+                idempotency_key=idempotency_key,
+                txn_id=txn_id,
+            ),
+        )
 
     async def run_txn(
         self, f: Callable[[Txn], Any], *, retries: int | None = None, idempotency_key: str | None = None
@@ -737,7 +972,11 @@ class AsyncDb:
         except NotFoundError:
             return None
         except InvalidRequestError as e:
-            raise dsl._lookup_refused(e) from e
+            try:
+                names = await self._aconn.features()
+            except OliviaDbError:
+                raise e from None
+            raise dsl._not_supported_lookup(e, names) from e
 
     async def outcome(self, txn_id: str) -> Any:
         """``Db.outcome``, awaited."""

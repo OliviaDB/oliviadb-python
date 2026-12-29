@@ -4,7 +4,7 @@ command only (no dependency is added to the client).
 
     from oliviadb.testing import OliviaDbContainer
 
-    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", schema="ledger.olv") as db:
+    with OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.1", schema="ledger.olv") as db:
         db.add_key("teller")
         db.add_key("support", attrs={"branch": "B1"})
         http = db.http("teller")             # OliviaDbClient
@@ -54,6 +54,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -196,6 +197,13 @@ def _free_port(low: int = 20000, high: int = 30000, *, other: int = 0) -> int:
 
 
 class OliviaDbContainer:
+    """An OliviaDB server running in a Docker container for integration tests.
+
+    Add at least one API key with :meth:`add_key` (or ``keys=``) before calling :meth:`start` or
+    entering a ``with`` block. Exposes :meth:`http`, :meth:`connect`, :meth:`connect_async`,
+    :meth:`fresh_tenant`, :meth:`restart_with`, and :meth:`cli`.
+    """
+
     def __init__(
         self,
         image: str,
@@ -269,6 +277,8 @@ class OliviaDbContainer:
         ``profiles`` is the deprecated name of the same argument (0.5 and older servers)."""
         if self._id is not None:
             raise RuntimeError("add_key: the container is started; keys are configuration")
+        if profiles is not None:
+            warnings.warn("add_key(profiles=) is deprecated: use scopes=", DeprecationWarning, stacklevel=2)
         t = tenant or self.tenant
         if any(k["tenant"] == t and k["principal"] == principal for k in self._keys):
             raise ValueError(f"key for {t}/{principal} given twice")
@@ -295,6 +305,7 @@ class OliviaDbContainer:
                 self._jwt_attr_claims.append(n)
 
     def key(self, principal: str) -> str:
+        """Return the generated API key secret for ``principal``. Raises ``KeyError`` if unknown."""
         for k in self._keys:
             if k["principal"] == principal:
                 return str(k["secret"])
@@ -362,6 +373,8 @@ class OliviaDbContainer:
         ]
 
     def start(self) -> OliviaDbContainer:
+        """Create and start the container, wait until ``/readyz`` responds 200, and copy out the
+        generated TLS certificate. Raises ``RuntimeError`` if no keys were added or startup fails."""
         if not self._keys:
             raise RuntimeError("OliviaDbContainer: give at least one key with add_key")
         r = _docker(*self._create_args())
@@ -435,6 +448,8 @@ class OliviaDbContainer:
         return self
 
     def stop(self) -> None:
+        """Remove the container, its anonymous volumes, and the temporary certificate directory.
+        Safe to call more than once."""
         if self._id is not None:
             _docker("rm", "-f", "-v", self._id, check=False)
             self._id = None
@@ -461,16 +476,21 @@ class OliviaDbContainer:
 
     @property
     def http_url(self) -> str:
+        """Base HTTPS URL of the container's network API (``https://localhost:<port>``)."""
         return f"https://localhost:{self._http_port}"
 
     @property
     def native_port(self) -> int:
+        """Host TCP port mapped to the container's native TLS listener."""
         return self._native_port
 
     def http(self, principal: str, **options: Any) -> OliviaDbClient:
+        """Create an :class:`OliviaDbClient` authenticated as ``principal`` and trusting the
+        container's TLS certificate."""
         return OliviaDbClient(self.http_url, api_key=self.key(principal), ca_file=self.ca_file, **options)
 
     def connect(self, principal: str) -> NativeClient:
+        """Open a TLS :class:`NativeClient` authenticated as ``principal``."""
         return NativeClient.connect_tls(
             "localhost", self._native_port, "token", self.key(principal), ca_file=self.ca_file
         )
@@ -548,6 +568,7 @@ class OliviaDbContainer:
         )
 
     def logs(self) -> str:
+        """Return the last 50 lines of container stdout and stderr, or ``""`` when not started."""
         if self._id is None:
             return ""
         r = _docker("logs", "--tail", "50", self._id, check=False)
@@ -564,9 +585,11 @@ class TenantSession:
         self.token = token
 
     def http(self, **options: Any) -> OliviaDbClient:
+        """Create an :class:`OliviaDbClient` authenticated with this tenant session's bearer JWT."""
         return OliviaDbClient(self.container.http_url, token=self.token, ca_file=self.container.ca_file, **options)
 
     def connect(self) -> NativeClient:
+        """Open a TLS :class:`NativeClient` authenticated with this tenant session's bearer JWT."""
         return NativeClient.connect_tls(
             "localhost", self.container.native_port, "bearer", self.token, ca_file=self.container.ca_file
         )
@@ -594,10 +617,12 @@ class OliviaDbServer:
     included (a range of two ports is enough; the container's range is ``[from, to)``). The binary is the
     ``binary=`` file or the environment variable ``OLIVIADB_SERVER_BIN``; ``openssl`` on the path makes the
     test certificate. ``scopes=`` are the key's scopes (default ``read``, ``write``); ``ready_timeout=`` (seconds,
-    default 20) is how long ``start()`` waits for the ports::
+    default 20) is how long ``start()`` waits for the ports.
 
-        with OliviaDbServer(name="ledger-it-1", port_range=(21100, 21200), schema="bank.olv") as srv:
-            http = srv.http()
+    >>> # Start an ephemeral local server process for integration tests:
+    >>> srv = OliviaDbServer(port_range=(21100, 21200))
+    >>> isinstance(srv, OliviaDbServer)
+    True
     """
 
     def __init__(
@@ -628,6 +653,8 @@ class OliviaDbServer:
         self._name = name
         self._range = port_range
         self._principal = principal
+        if profiles is not None:
+            warnings.warn("OliviaDbServer(profiles=) is deprecated: use scopes=", DeprecationWarning, stacklevel=2)
         self._scopes = list(profiles if profiles is not None else scopes)
         self._ready_timeout = ready_timeout
         self._dir: str | None = None
@@ -658,8 +685,33 @@ class OliviaDbServer:
         return json.dumps(cfg).encode()
 
     def start(self) -> OliviaDbServer:
+        """Generate a self-signed TLS certificate, start the ephemeral server subprocess, and wait
+        until both HTTP and native ports accept connections. Raises ``RuntimeError`` on failure."""
         if self._proc is not None:
             return self
+        low, high = self._range
+        # A port can be taken between its choice here and the server's bind: then other ports, three
+        # times in all. A range of two ports leaves no other choice.
+        for attempt in range(1, 4):
+            try:
+                self._launch()
+                return self
+            except RuntimeError as e:
+                self.stop()
+                if "Address already in use" not in str(e):
+                    raise
+                if high - low == 1:
+                    raise RuntimeError(
+                        f"OliviaDbServer: a port of the range {low}-{high} you gave is in use: {e}"
+                    ) from e
+                if attempt == 3:
+                    raise
+            except BaseException:
+                self.stop()
+                raise
+        raise AssertionError("unreachable")
+
+    def _launch(self) -> None:
         try:
             self._dir = tempfile.mkdtemp(prefix=self._name + "-")
             # _free_port takes a half-open range; this one includes its upper bound (#571)
@@ -704,7 +756,6 @@ class OliviaDbServer:
         except BaseException:
             self.stop()
             raise
-        return self
 
     def _log(self) -> str:
         try:
@@ -726,7 +777,9 @@ class OliviaDbServer:
         while time.monotonic() < end:
             if self._proc.poll() is not None:
                 raise RuntimeError(f"OliviaDbServer: the server ended with {self._proc.returncode}:\n{self._log()}")
-            if self._open(self._http_port) and self._open(self._native_port):
+            # The server's own line too: an open port may be another process's, ours not yet ended.
+            listening = f"listening on 127.0.0.1:{self._http_port} " in self._log()
+            if listening and self._open(self._http_port) and self._open(self._native_port):
                 if "EPHEMERAL mode" not in self._log():
                     raise RuntimeError(
                         "OliviaDbServer: the server did not start in its ephemeral mode "
@@ -772,16 +825,20 @@ class OliviaDbServer:
 
     @property
     def http_url(self) -> str:
+        """Base HTTPS URL of the server's network API (``https://localhost:<port>``)."""
         return f"https://localhost:{self._http_port}"
 
     @property
     def native_port(self) -> int:
+        """TCP port of the server's native TLS listener."""
         return self._native_port
 
     def http(self, **options: Any) -> OliviaDbClient:
+        """Create an :class:`OliviaDbClient` connected to this server and trusting its certificate."""
         return OliviaDbClient(self.http_url, api_key=self._key, ca_file=self.ca_file, **options)
 
     def connect(self) -> NativeClient:
+        """Open a TLS :class:`NativeClient` connected to this server."""
         return NativeClient.connect_tls("localhost", self._native_port, "token", self._key, ca_file=self.ca_file)
 
     async def connect_async(self) -> AsyncNativeClient:

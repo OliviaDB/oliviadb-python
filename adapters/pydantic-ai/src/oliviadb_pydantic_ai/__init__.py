@@ -90,9 +90,14 @@ class OliviaDBConversationStore(ConversationStore):
         return _RECORD.validate_python(d["value"]), int(d["version"])
 
     async def read_record(self, conversation_id: str) -> ConversationRecord | None:
+        """Read the ``ConversationRecord`` for ``conversation_id``, or return ``None`` if absent or
+        deleted."""
         return (await asyncio.to_thread(self._doc, conversation_id))[0]
 
     async def read_records(self, *, scope: str | None = None, limit: int | None = None) -> Sequence[ConversationRecord]:
+        """List non-deleted conversation records, newest ``updated_at`` first, optionally filtered by
+        ``scope`` and sliced to ``limit``."""
+
         def go() -> list[ConversationRecord]:
             out = [
                 r
@@ -115,6 +120,9 @@ class OliviaDBConversationStore(ConversationStore):
         new_entries: Sequence[ConversationEntry] = (),
         expected_revision: str | None,
     ) -> None:
+        """Write ``new_entries`` and update ``record`` with compare-and-set on ``expected_revision``.
+        Raises ``ConversationConflict`` on revision mismatch or missing head entry."""
+
         def go() -> None:
             rec = record
             cid = rec.conversation_id
@@ -165,6 +173,9 @@ class OliviaDBConversationStore(ConversationStore):
         expected_revision: str,
         expected: ConversationDetails | None = None,
     ) -> ConversationRecord:
+        """Update ``title`` and ``metadata`` of ``conversation_id`` guarded by ``expected_revision``
+        and optional ``expected`` values. Raises ``ConversationConflict`` on mismatch."""
+
         def go() -> ConversationRecord:
             stored, version = self._doc(conversation_id)
             if stored is None or stored.revision != expected_revision:
@@ -189,6 +200,9 @@ class OliviaDBConversationStore(ConversationStore):
         return await asyncio.to_thread(go)
 
     async def delete_record(self, conversation_id: str, *, expected_revision: str) -> None:
+        """Delete ``conversation_id`` guarded by ``expected_revision`` via tombstone compare-and-set.
+        Raises ``ConversationConflict`` if absent or modified concurrently."""
+
         def go() -> None:
             stored, version = self._doc(conversation_id)
             if stored is None or stored.revision != expected_revision:
@@ -213,6 +227,7 @@ class OliviaDBConversationStore(ConversationStore):
         return None if d is None else _entry_of(entry_id, d["value"])
 
     async def read_entry(self, entry_id: str) -> ConversationEntry:
+        """Read one ``ConversationEntry`` by ``entry_id``. Raises ``LookupError`` if absent."""
         e = await asyncio.to_thread(self._entry, entry_id)
         if e is None:
             raise LookupError(entry_id)  # the interface: `_history_of` takes a LookupError for a released entry
@@ -326,6 +341,7 @@ class OliviaDBMemory(AbstractCapability[Any]):
         return request_context
 
     async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        """Remember the run's prompt and output as an idempotent episode and return ``result``."""
         prompt = ctx.prompt if isinstance(ctx.prompt, str) else ""
         text = "\n".join(t for t in (f"user: {prompt}" if prompt else "", f"assistant: {result.output}") if t)
         thread = self._thread(ctx)

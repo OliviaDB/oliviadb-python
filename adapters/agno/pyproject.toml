@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-agno"
-version = "0.7.0"
+version = "0.7.1"
 description = "Agno database (sessions, runs, memories, metrics, knowledge) backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,7 +22,12 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against agno 3.3.5 (requirements-test.txt).
-dependencies = ["oliviadb>=0.7.0", "agno>=3.3.5,<3.4"]
+dependencies = ["oliviadb>=0.7.1", "agno>=3.3.5,<3.4"]
+
+# For the tests, where the framework's newest release does not bring it (the nightly run on the
+# newest releases; the pinned run takes requirements-test.in): agno's trace scenarios import OpenTelemetry.
+[project.optional-dependencies]
+test = ["opentelemetry-sdk"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

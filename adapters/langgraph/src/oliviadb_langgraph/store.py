@@ -177,7 +177,7 @@ class OliviaDBStore(BaseStore):
                 ttl_ms=ttl_ms,
                 index=index,
                 vector=vector,
-                expected_version=it["version"],
+                expected_revision=it["revision"] if "revision" in it else it["version"],
             )
         except OliviaDbError as e:
             if e.status not in (409, 412):
@@ -291,6 +291,7 @@ class OliviaDBStore(BaseStore):
         return out
 
     def batch(self, ops: Iterable[Op]) -> list[Result]:
+        """Execute a batch of LangGraph store operations synchronously."""
         emb = self.embeddings
 
         async def embed(texts: list[str]) -> list[list[float]]:
@@ -304,6 +305,7 @@ class OliviaDBStore(BaseStore):
         return drive(self._batch(self._sync, ops, embed, embed_query))
 
     async def abatch(self, ops: Iterable[Op]) -> list[Result]:
+        """Execute a batch of LangGraph store operations asynchronously."""
         emb = self.embeddings
 
         async def embed(texts: list[str]) -> list[list[float]]:

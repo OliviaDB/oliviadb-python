@@ -174,6 +174,10 @@ class OliviaDBSessionStore:
         raise RuntimeError(f"session {key['session_id']}: the summary is busy (too many concurrent appends)")
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+        """Append ``entries`` to the session identified by ``key`` and update its summary metadata.
+
+        Raises ``RuntimeError`` if concurrent metadata updates exhaust retries.
+        """
         await asyncio.to_thread(self._append, key, entries)
 
     # -- load
@@ -204,6 +208,7 @@ class OliviaDBSessionStore:
         return out if found else None
 
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+        """Load and deduplicate all stored entries for ``key``, or return ``None`` if absent."""
         return await asyncio.to_thread(self._load, key)
 
     # -- optional
@@ -223,10 +228,12 @@ class OliviaDBSessionStore:
         return out
 
     async def list_sessions(self, project_key: str) -> list[SessionStoreListEntry]:
+        """List session ids and modification timestamps (milliseconds) under ``project_key``."""
         got = await asyncio.to_thread(self._sessions, project_key)
         return [{"session_id": sid, "mtime": int(m["mtime"])} for sid, m in got]
 
     async def list_session_summaries(self, project_key: str) -> list[SessionSummaryEntry]:
+        """List session ids, modification timestamps, and decoded summaries under ``project_key``."""
         got = await asyncio.to_thread(self._sessions, project_key)
         return [{"session_id": sid, "mtime": int(m["mtime"]), "data": json.loads(m["summary"])} for sid, m in got]
 
@@ -240,6 +247,7 @@ class OliviaDBSessionStore:
             self.c.state_clear(ns)
 
     async def delete(self, key: SessionKey) -> None:
+        """Delete one subpath or an entire session (including all subkeys and summary metadata)."""
         await asyncio.to_thread(self._delete, key)
 
     def _subkeys(self, key: SessionListSubkeysKey) -> list[str]:
@@ -249,4 +257,5 @@ class OliviaDBSessionStore:
         ]
 
     async def list_subkeys(self, key: SessionListSubkeysKey) -> list[str]:
+        """List stored subkey names under the session identified by ``key``."""
         return await asyncio.to_thread(self._subkeys, key)

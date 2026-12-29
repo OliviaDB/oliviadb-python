@@ -91,7 +91,7 @@ def test_decimals_are_exact_whatever_the_ambient_context() -> None:
 def test_key_text_vectors() -> None:
     vectors = [
         ("C1", "C1"), ("a/b", "a%2Fb"), ("%2F", "%252F"), ("a,b", "a%2Cb"), ("a b", "a%20b"), ("*", "%2A"),
-        ("~x", "%7Ex"), ("$s", "%24s"), ("é", "%C3%A9"), ("a-b_c.d", "a-b_c.d"),
+        ("~x", "%7Ex"), ("$s", "%24s"), ("é", "%C3%A9"), ("a-b_c.d", "a-b_c.d"), ("a:b", "a:b"),
     ]  # fmt: skip
     for raw, enc in vectors:
         assert v2.encode_key_part(raw) == enc
@@ -218,9 +218,27 @@ def test_find_reads_hits_with_and_without_a_root() -> None:
         v2.Find("T", ("a", "b"), ("1",), lambda n: n)
 
 
+def test_find_reads_canonical_v2_shape() -> None:
+    # OliviaDB/oliviadb#565, server shape.rs (GET /v1/find/<type>?shape=v2): items[] with node.
+    f = v2.Find("Customer/Card", ("pan",), ("4111",), lambda n: n["key"]["id"])
+    a = f.answer(
+        {
+            "index": "card_by_pan",
+            "next": "ab",
+            "items": [
+                {"path": "Customer/C1/Card/1", "record": "Customer/C1", "node": {"key": {"id": "C1"}, "fields": {}}},
+                {"path": "Customer/C2/Card/1", "record": "Customer/C2"},
+            ],
+        }
+    )
+    assert (a.index, a.next) == ("card_by_pan", "ab")
+    assert (a.hits[0].root, a.hits[1].root, a.hits[1].path) == ("C1", None, "Customer/C2/Card/1")
+
+
 class V2Tests(unittest.TestCase):
     def test_find(self) -> None:
         test_find_reads_hits_with_and_without_a_root()
+        test_find_reads_canonical_v2_shape()
 
     def test_version(self) -> None:
         test_version_is_canonical_unsigned_and_lossless()

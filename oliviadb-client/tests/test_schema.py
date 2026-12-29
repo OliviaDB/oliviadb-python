@@ -21,6 +21,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional
@@ -194,6 +195,39 @@ class Emit(unittest.TestCase):
 
         with self.assertRaisesRegex(olv.SchemaError, "Bad.x"):
             olv.Schema("bad", 1, Bad).olv()
+
+
+class TwinsSaid(unittest.TestCase):
+    """A keyed child that says neither ``unique`` nor ``duplicate`` is named when the schema is emitted."""
+
+    def schema(self, **mark: bool) -> olv.Schema:
+        @olv.aggregate()
+        @dataclass
+        class Shop:
+            id: str = olv.key("string(8)")
+
+        @olv.child(Shop, **mark)
+        @dataclass
+        class Order:
+            number: str = olv.key("string(8)")
+
+        return olv.Schema("twins", 1, Shop, Order)
+
+    def test_neither_is_warned_and_still_emits_duplicate(self) -> None:
+        with self.assertWarns(FutureWarning) as w:
+            text = self.schema().olv()
+        self.assertIn("child Order [number: string(8)] duplicate {", text)
+        self.assertEqual(
+            str(w.warning),
+            "Shop/Order: says neither unique nor duplicate; 0.7 emits duplicate, 0.8 will emit unique; "
+            "write the one you mean",
+        )
+
+    def test_the_word_silences_it(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertIn("] unique {", self.schema(unique=True).olv())
+            self.assertIn("] duplicate {", self.schema(duplicate=True).olv())
 
 
 class WithCli(unittest.TestCase):
@@ -456,6 +490,21 @@ class ConformanceAndValidation923(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r3.returncode, 0, r3.stderr)
+
+    def test_refuses_orphan_child_whose_parent_is_missing(self) -> None:
+        # OliviaDB/oliviadb#627: a child class listed without its parent must fail, not emit an empty schema.
+        @olv.aggregate()
+        @dataclass
+        class MissingParent:
+            id: str = olv.key("string(4)")
+
+        @olv.child(MissingParent, unique=True)
+        @dataclass
+        class OrphanChild:
+            seq: int = olv.key("int64")
+
+        with self.assertRaisesRegex(olv.SchemaError, "MissingParent"):
+            olv.Schema("orphan", 1, OrphanChild).olv()
 
 
 if __name__ == "__main__":

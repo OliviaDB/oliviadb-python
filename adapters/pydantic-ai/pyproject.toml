@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-pydantic-ai"
-version = "0.7.0"
+version = "0.7.1"
 description = "Pydantic AI conversation store and memory capability backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against pydantic-ai-slim 2.83.0 (requirements-test.txt).
-dependencies = ["oliviadb>=0.7.0", "pydantic-ai-slim>=2.83,<3"]
+dependencies = ["oliviadb>=0.7.1", "pydantic-ai-slim>=2.83,<3"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"

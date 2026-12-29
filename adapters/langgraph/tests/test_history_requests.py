@@ -49,7 +49,7 @@ class FakeServer:
                 raise problem(409)
             self.docs[key] = body["value"]
             self.version[key] = self.version.get(key, 0) + 1
-            return {"version": self.version[key]}
+            return {"revision": self.version[key], "version": self.version[key]}
         if path == "/v1/state/get":
             if (ns, body["key"]) not in self.docs:
                 raise problem(404)

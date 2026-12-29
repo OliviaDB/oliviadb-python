@@ -35,6 +35,7 @@ _LOGIC = {"$and", "$or", "$not"}
 
 
 def np_array(v: Sequence[float]) -> Any:
+    """Internal: convert a sequence of floats to a NumPy array for MMR selection."""
     import numpy as np  # langchain-core's maximal_marginal_relevance works on numpy arrays
 
     return np.array(v, dtype=float)
@@ -106,6 +107,7 @@ class OliviaDBVectorStore(VectorStore):
 
     @property
     def embeddings(self) -> Embeddings:
+        """The ``Embeddings`` instance used to embed stored documents and queries."""
         return self._embedding
 
     # ---- shared coroutines (io: SyncState or AsyncStateClient) ---------------------------------
@@ -197,6 +199,11 @@ class OliviaDBVectorStore(VectorStore):
         ids: list[str] | None = None,
         **kwargs: Any,
     ) -> list[str]:
+        """Embed ``texts`` and store them with optional ``metadatas`` and ``ids``.
+
+        Returns the stored document ids. Raises ``ValueError`` on mismatched lengths, non-JSON
+        metadata, control characters in ids, or non-finite embeddings.
+        """
         ts = list(texts)
         _check_inputs(ts, metadatas, ids)
         if not ts:
@@ -206,21 +213,27 @@ class OliviaDBVectorStore(VectorStore):
     def similarity_search_with_score(
         self, query: str, k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[tuple[Document, float]]:
+        """Return up to ``k`` (default ``4``) documents closest to ``query`` with cosine similarity
+        scores in ``[-1, 1]``."""
         return drive(self._search(self._sync, self._embedding.embed_query(query), k, filter))
 
     def similarity_search_with_score_by_vector(
         self, embedding: list[float], k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[tuple[Document, float]]:
+        """Return up to ``k`` (default ``4``) documents closest to ``embedding`` with cosine
+        similarity scores in ``[-1, 1]``."""
         return drive(self._search(self._sync, embedding, k, filter))
 
     def similarity_search(
         self, query: str, k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[Document]:
+        """Return up to ``k`` (default ``4``) documents closest to ``query``."""
         return [d for d, _ in self.similarity_search_with_score(query, k, filter)]
 
     def similarity_search_by_vector(
         self, embedding: list[float], k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[Document]:
+        """Return up to ``k`` (default ``4``) documents closest to ``embedding``."""
         return [d for d, _ in self.similarity_search_with_score_by_vector(embedding, k, filter)]
 
     def delete(self, ids: list[str] | None = None, **kwargs: Any) -> bool | None:
@@ -229,6 +242,7 @@ class OliviaDBVectorStore(VectorStore):
         return drive(self._delete(self._sync, ids))
 
     def get_by_ids(self, ids: Sequence[str], /) -> list[Document]:
+        """Fetch stored documents matching ``ids`` (missing ids are omitted)."""
         return drive(self._get(self._sync, ids))
 
     def _select_relevance_score_fn(self) -> Any:
@@ -257,6 +271,8 @@ class OliviaDBVectorStore(VectorStore):
         filter: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> list[Document]:
+        """Select ``k`` (default ``4``) diverse documents from ``fetch_k`` (default ``20``) nearest
+        neighbors of ``embedding`` using maximal marginal relevance (``lambda_mult``, default ``0.5``)."""
         hits = self.similarity_search_with_score_by_vector(embedding, max(k, fetch_k), filter)
         if not hits:
             return []
@@ -272,6 +288,7 @@ class OliviaDBVectorStore(VectorStore):
         filter: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> list[Document]:
+        """Embed ``query`` and run :meth:`max_marginal_relevance_search_by_vector`."""
         return self.max_marginal_relevance_search_by_vector(
             self._embedding.embed_query(query), k, fetch_k, lambda_mult, filter
         )
@@ -285,6 +302,7 @@ class OliviaDBVectorStore(VectorStore):
         filter: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> list[Document]:
+        """Async equivalent of :meth:`max_marginal_relevance_search_by_vector`."""
         hits = await self.asimilarity_search_with_score_by_vector(embedding, max(k, fetch_k), filter)
         if not hits:
             return []
@@ -300,6 +318,7 @@ class OliviaDBVectorStore(VectorStore):
         filter: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> list[Document]:
+        """Async equivalent of :meth:`max_marginal_relevance_search`."""
         return await self.amax_marginal_relevance_search_by_vector(
             await self._embedding.aembed_query(query), k, fetch_k, lambda_mult, filter
         )
@@ -328,6 +347,8 @@ class OliviaDBVectorStore(VectorStore):
         namespace: Sequence[str] = ("langchain", "vectors"),
         **kwargs: Any,
     ) -> OliviaDBVectorStore:
+        """Create a store for ``client`` and immediately add ``texts``. Raises ``ValueError`` if
+        ``client`` is ``None``."""
         if client is None:
             raise ValueError("from_texts needs client=OliviaDbClient(...)")
         store = cls(client, embedding, namespace=namespace)
@@ -344,6 +365,7 @@ class OliviaDBVectorStore(VectorStore):
         ids: list[str] | None = None,
         **kwargs: Any,
     ) -> list[str]:
+        """Async equivalent of :meth:`add_texts`."""
         ts = list(texts)
         _check_inputs(ts, metadatas, ids)
         if not ts:
@@ -353,27 +375,33 @@ class OliviaDBVectorStore(VectorStore):
     async def asimilarity_search_with_score(
         self, query: str, k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[tuple[Document, float]]:
+        """Async equivalent of :meth:`similarity_search_with_score`."""
         return await self._search(self._async.get(), await self._embedding.aembed_query(query), k, filter)
 
     async def asimilarity_search_with_score_by_vector(
         self, embedding: list[float], k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[tuple[Document, float]]:
+        """Async equivalent of :meth:`similarity_search_with_score_by_vector`."""
         return await self._search(self._async.get(), embedding, k, filter)
 
     async def asimilarity_search(
         self, query: str, k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[Document]:
+        """Async equivalent of :meth:`similarity_search`."""
         return [d for d, _ in await self.asimilarity_search_with_score(query, k, filter)]
 
     async def asimilarity_search_by_vector(
         self, embedding: list[float], k: int = 4, filter: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[Document]:
+        """Async equivalent of :meth:`similarity_search_by_vector`."""
         return [d for d, _ in await self.asimilarity_search_with_score_by_vector(embedding, k, filter)]
 
     async def adelete(self, ids: list[str] | None = None, **kwargs: Any) -> bool | None:
+        """Async equivalent of :meth:`delete`."""
         return await self._delete(self._async.get(), ids)
 
     async def aget_by_ids(self, ids: Sequence[str], /) -> list[Document]:
+        """Async equivalent of :meth:`get_by_ids`."""
         return await self._get(self._async.get(), ids)
 
     @classmethod
@@ -388,6 +416,7 @@ class OliviaDBVectorStore(VectorStore):
         namespace: Sequence[str] = ("langchain", "vectors"),
         **kwargs: Any,
     ) -> OliviaDBVectorStore:
+        """Async equivalent of :meth:`from_texts`. Raises ``ValueError`` if ``client`` is ``None``."""
         if client is None:
             raise ValueError("afrom_texts needs client=OliviaDbClient(...)")
         store = cls(client, embedding, namespace=namespace)

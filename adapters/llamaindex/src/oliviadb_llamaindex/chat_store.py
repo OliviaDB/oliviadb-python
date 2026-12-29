@@ -57,6 +57,9 @@ def _uncomponent(c: str) -> str:
 
 
 class OliviaDBChatStore(AsyncDBChatStore):
+    """LlamaIndex ``AsyncDBChatStore`` storing active and archived chat messages per key in
+    OliviaDB agent state under ``root`` (default ``("llamaindex", "chat")``)."""
+
     _c: Any = PrivateAttr()
     _root: list = PrivateAttr()
     _adopted: set = PrivateAttr(default_factory=set)
@@ -68,6 +71,7 @@ class OliviaDBChatStore(AsyncDBChatStore):
 
     @classmethod
     def class_name(cls) -> str:
+        """Return the LlamaIndex serialization class name (``"OliviaDBChatStore"``)."""
         return "OliviaDBChatStore"
 
     def _ns(self, key: str) -> list[str]:
@@ -93,6 +97,8 @@ class OliviaDBChatStore(AsyncDBChatStore):
         limit: int | None = None,
         offset: int | None = None,
     ) -> list[ChatMessage]:
+        """Return messages for ``key`` filtered by ``status`` (default ``ACTIVE``), sliced by
+        ``offset`` and ``limit``."""
         items = await asyncio.to_thread(self._sel, key, status)
         items = items[offset or 0 :]
         if limit is not None:
@@ -100,6 +106,7 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return [self._msg(i) for i in items]
 
     async def count_messages(self, key: str, status: MessageStatus | None = MessageStatus.ACTIVE) -> int:
+        """Return the number of messages stored for ``key`` with ``status`` (default ``ACTIVE``)."""
         return len(await asyncio.to_thread(self._sel, key, status))
 
     def _add(self, key: str, messages: list[ChatMessage], status: MessageStatus) -> None:
@@ -107,16 +114,20 @@ class OliviaDBChatStore(AsyncDBChatStore):
             self._c.state_append(self._ns(key), {"status": status.value, "message": m.model_dump(mode="json")})
 
     async def add_message(self, key: str, message: ChatMessage, status: MessageStatus = MessageStatus.ACTIVE) -> None:
+        """Append one ``ChatMessage`` to ``key`` with ``status`` (default ``ACTIVE``)."""
         await asyncio.to_thread(self._add, key, [message], status)
 
     async def add_messages(
         self, key: str, messages: list[ChatMessage], status: MessageStatus = MessageStatus.ACTIVE
     ) -> None:
+        """Append multiple ``ChatMessage`` objects to ``key`` with ``status`` (default ``ACTIVE``)."""
         await asyncio.to_thread(self._add, key, messages, status)
 
     async def set_messages(
         self, key: str, messages: list[ChatMessage], status: MessageStatus = MessageStatus.ACTIVE
     ) -> None:
+        """Clear all existing messages for ``key`` and store ``messages`` in their place."""
+
         def go():
             self._c.state_clear(self._ns(key))
             self._add(key, messages, status)
@@ -124,6 +135,9 @@ class OliviaDBChatStore(AsyncDBChatStore):
         await asyncio.to_thread(go)
 
     async def delete_message(self, key: str, idx: int) -> ChatMessage | None:
+        """Delete and return the message at zero-based index ``idx`` under ``key``, or ``None`` if
+        out of range."""
+
         def go():
             items = self._all(key)
             if not 0 <= idx < len(items):
@@ -134,6 +148,9 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return await asyncio.to_thread(go)
 
     async def delete_messages(self, key: str, status: MessageStatus | None = None) -> None:
+        """Delete messages under ``key`` matching ``status`` (or all messages when ``status`` is
+        ``None``)."""
+
         def go():
             if status is None:
                 self._c.state_clear(self._ns(key))
@@ -144,6 +161,8 @@ class OliviaDBChatStore(AsyncDBChatStore):
         await asyncio.to_thread(go)
 
     async def delete_oldest_messages(self, key: str, n: int) -> list[ChatMessage]:
+        """Delete and return the oldest ``n`` active messages under ``key``."""
+
         def go():
             old = self._sel(key, MessageStatus.ACTIVE)[:n]
             for i in old:
@@ -153,6 +172,8 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return await asyncio.to_thread(go)
 
     async def archive_oldest_messages(self, key: str, n: int) -> list[ChatMessage]:
+        """Mark the oldest ``n`` active messages under ``key`` as ``ARCHIVED`` and return them."""
+
         def go():
             old = self._sel(key, MessageStatus.ACTIVE)[:n]
             for i in old:
@@ -167,6 +188,8 @@ class OliviaDBChatStore(AsyncDBChatStore):
         return await asyncio.to_thread(go)
 
     async def get_keys(self) -> list[str]:
+        """Return all stored chat keys under ``root``."""
+
         def go() -> list[str]:
             names = [n[-1] for n in self._c.iter_state_namespaces(prefix=self._root) if len(n) == len(self._root) + 1]
             for legacy in (c for c in names if _legacy_shaped(c)):

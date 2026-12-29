@@ -76,19 +76,25 @@ class OliviaDBChatMessageHistory(BaseChatMessageHistory):
 
     @property
     def messages(self) -> list[BaseMessage]:  # type: ignore[override]
+        """All stored messages in this session in insertion order."""
         return drive(self._read(self._sync))
 
     def add_messages(self, messages: Sequence[BaseMessage]) -> None:
+        """Append ``messages`` to the session atomically (on servers 0.6.4+)."""
         drive(self._add(self._sync, messages))
 
     def clear(self) -> None:
+        """Delete all stored messages in this session."""
         drive(self._clear(self._sync))
 
     async def aget_messages(self) -> list[BaseMessage]:
+        """Asynchronously return all stored messages in this session in insertion order."""
         return await self._read(self._async.get())
 
     async def aadd_messages(self, messages: Sequence[BaseMessage]) -> None:
+        """Asynchronously append ``messages`` to the session."""
         await self._add(self._async.get(), messages)
 
     async def aclear(self) -> None:
+        """Asynchronously delete all stored messages in this session."""
         await self._clear(self._async.get())

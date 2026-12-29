@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oliviadb-claude-agent-sdk"
-version = "0.7.0"
+version = "0.7.1"
 description = "Claude Agent SDK SessionStore (session transcripts) backed by OliviaDB"
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,7 +22,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 # Built and tested against claude-agent-sdk 0.2.200 (requirements-test.txt).
-dependencies = ["oliviadb>=0.7.0", "claude-agent-sdk>=0.2.200,<1"]
+dependencies = ["oliviadb>=0.7.1", "claude-agent-sdk>=0.2.200,<1"]
 
 [project.urls]
 Homepage = "https://olivia-db.com/"
