@@ -44,6 +44,7 @@ from . import (
     OutcomeUnknownError,
     StaleRecordError,
     UnavailableError,
+    _committed_unreadable,
 )
 from . import schema as olv
 from .dsl import KEYED_RESENDS, TXN_RETRIES, TxnClosedError, _rerun_pause, _ts_parse, as_of_text
@@ -652,6 +653,7 @@ class Receipt(Generic[T]):
         self._outcome = Outcome("")
         self._replayed = False
         self._value: T | None = None
+        self._unreadable: Exception | None = None  # the write is committed; ``value`` raises this
 
     def _filled(self) -> None:
         if not self._done:
@@ -686,8 +688,11 @@ class Receipt(Generic[T]):
 
     @property
     def value(self) -> T | None:
-        """The node as the write left it, when the server returned it whole."""
+        """The node as the write left it, when the server returned it whole. A node that was returned
+        and cannot be read raises here, not from the commit: the write is done."""
         self._filled()
+        if self._unreadable is not None:
+            raise _committed_unreadable(self._unreadable, self._version)
         return self._value
 
 
@@ -1808,7 +1813,14 @@ class EntityDb:
                 if old is not None:
                     old.stale = True
             if w.wire["op"] not in ("delete", "check"):
-                r._value = self._refresh(w, result.get("values"), version)
+                # The write is committed: nothing raised here may look like its failure.
+                try:
+                    r._value = self._refresh(w, result.get("values"), version)
+                except Exception as e:
+                    r._unreadable = e
+                    state = None if w.obj is None else _state(w.obj)
+                    if state is not None:
+                        state.stale, state.txn = True, None
 
     def _refresh(self, write: _Write, values: Mapping[str, Any] | None, version: str) -> Any:
         """The written object with every field as the node now is, or stale (3.1)."""
@@ -1898,12 +1910,15 @@ class EntityDb:
             address = self._parse(result["path"])
             r: Receipt[Any] = Receipt(address)
             info = address._info
-            if info.cases and values is not None and info.disc in values:
-                info = self._concrete(info, values, address.path)
             r._done, r._version, r._replayed = True, version, True
             r._outcome = _OUTCOMES.get(op, Outcome(op))
-            if values is not None and all(f.key or f.optional or f.name in values for f in info.fields.values()):
-                r._value = self._build(info, address, {"fields": values}, text, None)
+            try:
+                if info.cases and values is not None and info.disc in values:
+                    info = self._concrete(info, values, address.path)
+                if values is not None and all(f.key or f.optional or f.name in values for f in info.fields.values()):
+                    r._value = self._build(info, address, {"fields": values}, text, None)
+            except Exception as e:  # committed: the receipt's ``value`` says so
+                r._unreadable = e
             receipts.append(r)
         return TxnResult(version, receipts)
 

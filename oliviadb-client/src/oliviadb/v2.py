@@ -34,7 +34,14 @@ from typing import (
     cast,
 )
 
-from . import ConditionFailedError, InvalidRequestError, OliviaDbError, OutcomeUnknownError, _send_batch
+from . import (
+    ConditionFailedError,
+    InvalidRequestError,
+    OliviaDbError,
+    OutcomeUnknownError,
+    _committed_unreadable,
+    _send_batch,
+)
 from .dsl import TxnClosedError as TxnClosedError  # what a kept ``Txn`` raises, as in ``oliviadb.dsl``
 from .native_async import AsyncNativeClient, CallToken, ReconnectingAsyncNativeClient, SyncBridge
 
@@ -1005,7 +1012,10 @@ class Written:
 
     def get(self, h: Handle[T]) -> T:
         """The node an operation answered (``returning``), as the generated read class the handle names."""
-        return cast("T", _read_returned(self, h.index, h.read, h.keys))
+        try:
+            return cast("T", _read_returned(self, h.index, h.read, h.keys))
+        except Exception as e:
+            raise _committed_unreadable(e, self.version) from e
 
 
 @dataclass(frozen=True)
@@ -1085,7 +1095,30 @@ class WrittenReturning(Generic[T]):
 
     def __init__(self, written: Written, value: T) -> None:
         self.written = written
+        self._unreadable: Exception | None = None
         self.value = value
+
+    @property
+    def value(self) -> T:
+        """The node as typed read. One that cannot be read raises here: the write is done."""
+        if self._unreadable is not None:
+            raise self._unreadable.with_traceback(None)
+        return self._value
+
+    @value.setter
+    def value(self, value: T) -> None:
+        self._value = value
+
+
+def _returning(w: Written, h: Handle[Any]) -> WrittenReturning[Any]:
+    """The answer of one write with ``returning``. The write is committed: a node that cannot be read
+    raises from ``value``, not from the write."""
+    try:
+        return WrittenReturning(w, w.get(h))
+    except Exception as e:
+        out: WrittenReturning[Any] = WrittenReturning(w, None)
+        out._unreadable = e
+        return out
 
 
 def _read_returned(w: Written, index: int, read: Any, keys: tuple[Any, ...]) -> Any:
@@ -2422,7 +2455,7 @@ class Db:
         h: _List[Handle[Any] | None] = []
         w = self.transaction(lambda t: h.append(op(t)), idempotency_key=idempotency_key, txn_id=txn_id)
         if h[0] is not None:
-            return WrittenReturning(w, w.get(h[0]))
+            return _returning(w, h[0])
         return w
 
     def update(
@@ -2441,7 +2474,7 @@ class Db:
             lambda t: h.append(t.update(patch, *keys, **guards)), idempotency_key=idempotency_key, txn_id=txn_id
         )
         if h[0] is not None:
-            return WrittenReturning(w, w.get(h[0]))
+            return _returning(w, h[0])
         return w
 
     def delete(

@@ -71,6 +71,7 @@ from . import (
     OutcomeUnknownError,
     PositionExpired,
     UnavailableError,
+    _committed_unreadable,
     _outcome_unknown,
     _send_batch,
 )
@@ -2006,7 +2007,10 @@ class Written:
             # `returning` shows the node as the transaction wrote it: in the layout of the generated code.
             "layout": h.type.layout,
         }
-        return decode(h.type, node)
+        try:
+            return decode(h.type, node)
+        except Exception as e:  # committed: say so
+            raise _committed_unreadable(e, self.version) from e
 
     @property
     def op(self) -> WriteOp | str | None:

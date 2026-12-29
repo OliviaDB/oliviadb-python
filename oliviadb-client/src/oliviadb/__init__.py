@@ -694,6 +694,19 @@ def _root_of(path: str) -> str:
     return "/".join(path.lstrip("/").split("/")[:2])
 
 
+def _committed_unreadable(error: Exception, version: object) -> Exception:
+    """What the value of a committed write raises when it cannot be read: the decode error's type,
+    with a text that says the write is done."""
+    at = f" at version {version}" if version else ""
+    text = f"the change is committed{at} and must not be repeated; its returned value cannot be read: {error}"
+    try:
+        told = type(error)(text)
+    except Exception:  # a type that is not made from a message
+        told = RuntimeError(text)
+    told.__cause__ = error
+    return told
+
+
 class _Batch:
     """The transactions of one batch of operations (``a`` to ``b``), one after another. The default
     profile's ``txn scope aggregate`` refuses a transaction that writes two aggregate records (403,
@@ -1555,7 +1568,15 @@ class OliviaDbClient:
                 if stream and 200 <= status < 300:
                     return cast(_Stream, raw)
                 if 200 <= status < 300:
-                    return status, _object(cast(bytes, raw))
+                    try:
+                        return status, _object(cast(bytes, raw))
+                    except ValueError as e:
+                        if read:
+                            raise
+                        # The server took the write; what it did cannot be told from this answer.
+                        raise _outcome_unknown(
+                            f"{method} {path_template(path)}: the answer cannot be read ({e})"
+                        ) from e
                 body_bytes = cast(bytes, raw) if not stream else b""
                 if stream:
                     body_bytes = cast(_Stream, raw).read()

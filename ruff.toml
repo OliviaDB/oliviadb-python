@@ -12,3 +12,4 @@ select = ["E", "F", "W", "I", "B", "UP", "RUF", "SIM", "C4", "PIE"]
 # olv.key() and olv.field() return dataclasses.field(...) (a marker, not a shared default).
 "oliviadb-client/tests/test_schema.py" = ["RUF009"]
 "oliviadb-client/tests/test_model_twins*.py" = ["RUF009"]
+"oliviadb-client/tests/test_model_committed.py" = ["RUF009"]

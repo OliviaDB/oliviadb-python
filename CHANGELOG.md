@@ -16,6 +16,13 @@ and [upgrading to 0.7.1](https://docs.olivia-db.com/latest/upgrade-0.7.1/).
 
 ### Fixed
 
+- A write answered 2xx with a body that cannot be read is an `OutcomeUnknownError`, not a
+  `ValueError`.
+- A write the server committed is no longer reported as failed when a value it returned cannot be
+  read (an enum value this build does not know): `run_txn`, `save`, `update`, `insert` and `delete`
+  return normally, every receipt is filled, `receipt.value` raises the decode error and says that the
+  change is committed and must not be repeated, and the object is stale. A repeat under your own
+  `key` answers `AlreadyCommitted` as usual. Before, a caller who tried again made the change twice.
 - Every read of a reference to a node whose key holds `:` (`urn:isbn:1`, a time) failed with
   "key text has the raw character ':'", and so did the replay of a keyed `run_txn` that wrote such
   a key. Key text now keeps `:` as the server writes it; `%3A`, which earlier clients wrote, is
