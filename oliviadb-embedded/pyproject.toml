@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "oliviadb-embedded"
 version = "0.7.1"
-description = "The OliviaDB aggregate engine in the Python process, for tests and tools: the native library of oliviadb.embedded"
+description = "OliviaDB inside the Python process, with its data on disk or in memory: the native library of oliviadb.embedded"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "*-native.*"]

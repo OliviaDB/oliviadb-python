@@ -1,11 +1,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # oliviadb
 
-The Python client of [OliviaDB](https://olivia-db.com/)'s network API: agent memory
-(remember, recall), agent state, paths, layer-1 reads and writes of aggregates, change
-streams, and the native protocol (`oliviadb.native`: one connection, many requests from
-several threads, rows decoded only when a field is read). Standard library only. A list of
-node URLs follows the primary of a high-availability pair.
+The Python client of [OliviaDB](https://olivia-db.com/), the next-generation database for the agentic
+enterprise, where business applications and AI agents operate on the same transactional data. Your own
+classes are business records, saved and read as a whole, changed in ACID transactions, queried, with
+history and change streams; the same server keeps memory and state for AI agents. Standard library
+only. The native protocol is `oliviadb.native` (one connection, many requests from several threads). A
+list of node URLs follows the primary of a high-availability pair.
 
 ## Install
 
@@ -17,34 +18,17 @@ Python 3.10 or later.
 
 ## Example
 
-A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
-ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certificate in
-`oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`):
+You write two classes and a program that saves an account, withdraws money in a transaction and is
+refused when the balance would go below zero. You need Python 3.10 or later and Docker.
 
-```python
-import os
-
-from oliviadb import OliviaDbClient
-
-db = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="oliviadb-ca.pem")
-db.remember(
-    thread="t1",
-    step_id="ann-1",
-    text="Ann works at Acme.",
-    facts=[{"entity": "Ann", "attr": "employer", "value": "Acme"}],
-)
-print(db.recall("Where does Ann work?", budget=300)["text"])
-print(db.path("ENTITY=Ann")["facts"][0]["value"])  # Acme
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+pip install "oliviadb>=0.7.1"
 ```
 
-A wildcard below the root is a pattern of the generated code
-(`Customer.any().accounts().any().postings()`): only `db.watch` and `db.watch_stream` take one;
-`get`, `update` and `delete` refuse it (`TypeError`, and a type checker).
-
-## Your classes as the model
-
-`oliviadb.model` reads and writes objects of your own dataclasses, with no generated code. The
-classes (`bank.py`):
+`bank.py`. An aggregate is a root object with its key; a child belongs to one parent and is stored with
+it. `funds` is a condition the server checks on every write that asks for it. The profile says what the
+program may do.
 
 ```python
 from __future__ import annotations
@@ -97,7 +81,7 @@ SCHEMA = olv.Schema(
 )
 ```
 
-The program, against a server that has the schema of these classes:
+`app.py`:
 
 ```python
 import os
@@ -107,7 +91,7 @@ from bank import SCHEMA, Account, InsufficientFunds, Posting
 from oliviadb import OliviaDbClient
 from oliviadb.model import EntityDb, Tx
 
-client = OliviaDbClient(os.environ.get("OLIVIADB_URL", "http://127.0.0.1:8443"), api_key=os.environ["OLIVIADB_API_KEY"])
+client = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="server.pem")
 db = EntityDb.open(client, SCHEMA)  # fails here if the classes and the server's schema differ
 accounts = db.repository(Account)
 ann = db.ref(Account, "A-1")  # an address: nothing is read yet
@@ -135,7 +119,36 @@ account = accounts.get(ann, fetch=lambda a: [a.postings])
 print(account.owner, account.balance, [(p.ref, str(p.amount)) for p in account.postings])
 ```
 
-[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/python/start/) shows the server and every step.
+Write the schema from the classes, start a server that has it (with a new key for the principal `dev`),
+take the certificate it made and run the program. `docker rm -f oliviadb` removes the server with its data.
+
+```sh
+python3 -m oliviadb.schema bank:SCHEMA --out schema.olv
+export OLIVIADB_API_KEY=$(openssl rand -hex 24)
+docker run -d --name oliviadb -p 127.0.0.1:8443:8443 \
+  -e OLIVIADB_API_KEY -e OLIVIADB_PRINCIPAL=dev -e OLIVIADB_DEMO=0 \
+  -e OLIVIADB_SCHEMA=/schema.olv -v "$PWD/schema.olv:/schema.olv:ro" \
+  ghcr.io/oliviadb/oliviadb:0.7.1
+until docker cp oliviadb:/data/tls/server.pem server.pem 2>/dev/null &&
+  curl -fs --cacert server.pem -o /dev/null https://localhost:8443/readyz; do sleep 0.5; done
+python3 app.py
+```
+
+It prints:
+
+```text
+refused: insufficient funds
+Ann Baker 70.00 [('p-1', '-30.00')]
+```
+
+The classes of your model go over HTTPS (`OliviaDbClient`).
+[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/python/start/) explains every
+step and shows the server without Docker (`oliviadb dev`).
+
+## Your classes as the model
+
+`oliviadb.model` reads and writes objects of your own dataclasses, with no generated code, as in the
+[example](#example) above.
 
 ### What the key may read and write
 
@@ -296,6 +309,10 @@ the stream and nothing is dropped. `position` is where to open it again with `fr
 after the server's `stream-paused`, a lost connection and a busy or stopping server; `PositionExpired` says the
 changes after the position are gone (read the data again, then open from `now`).
 
+A wildcard below the root is a pattern of the generated code
+(`Customer.any().accounts().any().postings()`): only `db.watch` and `db.watch_stream` take one;
+`get`, `update` and `delete` refuse it (`TypeError`, and a type checker).
+
 ```python
 with db.watch_stream(Customer.any().accounts(), from_=stored or "now") as stream:
     for change in stream:
@@ -365,6 +382,33 @@ caller from the last position or event id.
 `NativeClient` sends a request again while the server answers 503 `busy` (no worker was free, so the request
 was not run and a write is safe to send again), for at most 10 s, pausing 50 ms growing to 1 s.
 `NativeClient.busy_retry(seconds)` changes the wait; 0 turns it off.
+
+## Memory and state for agents
+
+The same server and client keep what an agent learns, beside the business data. It needs no schema;
+this program uses the key and the certificate of the server above (or of any server).
+
+```python
+import os
+
+from oliviadb import OliviaDbClient
+
+db = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="server.pem")
+db.remember(
+    thread="t1",
+    step_id="ann-1",
+    text="Ann works at Acme.",
+    facts=[{"entity": "Ann", "attr": "employer", "value": "Acme"}],
+)
+print(db.recall("Where does Ann work?", budget=300)["text"])  # the memory pack, Ann's fact first
+print(db.path("ENTITY=Ann")["facts"][0]["value"])  # Acme
+```
+
+## Failures, retries and certificates
+
+`OliviaDbClient([url_a, url_b], ...)` takes every node of a high-availability pair and
+follows the primary. Errors are `OliviaDbError` (an RFC 9457 problem document); retryable
+ones are retried. Give `ca_file` the certificate of a server that signed its own.
 
 ## Links
 

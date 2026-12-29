@@ -20,29 +20,151 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-The Python client of OliviaDB's network API and the adapters that connect agent frameworks
-to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
+[OliviaDB](https://olivia-db.com) is the next-generation database for the agentic enterprise, where business
+applications and AI agents operate on the same transactional data. This is its Python client: your own classes
+as business records, ACID transactions, queries, history and change streams, together with memory and
+state for AI agents and adapters for the agent frameworks. Apache-2.0 (`LICENSE`).
 
 ## Quick start
 
-A server from the core image, its generated API key and certificate, and the client
-(standard library only) from PyPI:
+You write two classes and a program that saves an account, withdraws money in a transaction and is
+refused when the balance would go below zero. You need Python 3.10 or later and Docker.
 
 ```sh
-docker run -d --name oliviadb-quickstart -p 8443:8443 -v oliviadb-quickstart-data:/data ghcr.io/oliviadb/oliviadb:0.7.1
-until curl -fsk https://localhost:8443/readyz; do sleep 1; done
-docker cp oliviadb-quickstart:/data/tls/server.pem oliviadb-ca.pem
-export OLIVIADB_API_KEY=$(docker exec oliviadb-quickstart cat /data/api-key)
 python3 -m venv .venv && . .venv/bin/activate
-pip install oliviadb
+pip install "oliviadb>=0.7.1"
 ```
+
+`bank.py`. An aggregate is a root object with its key; a child belongs to one parent and is stored with
+it. `funds` is a condition the server checks on every write that asks for it. The profile says what the
+program may do.
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from oliviadb import schema as olv
+from oliviadb.model import Children, Refusal
+
+
+class InsufficientFunds(Exception):
+    """What the condition `funds` raises when it refuses a write."""
+
+    def __init__(self, refusal: Refusal) -> None:
+        super().__init__("insufficient funds")
+
+
+@olv.aggregate()
+@dataclass
+class Account:
+    number: str = olv.key("string(12)")
+    owner: str = olv.field("string(80)")
+    balance: Decimal = olv.field("decimal(12,2)")
+    postings: Children[Posting] = olv.children()
+
+    funds = olv.condition("funds", "after balance >= 0", raises=InsufficientFunds)
+
+
+@olv.child(Account, unique=True)
+@dataclass
+class Posting:
+    ref: str = olv.key("string(36)")
+    amount: Decimal = olv.field("decimal(12,2)")
+
+
+SCHEMA = olv.Schema(
+    "bank",
+    1,
+    Account,
+    Posting,
+    profiles=[
+        olv.Profile(
+            "app",
+            ["get Account/{id}/**", "insert Account", "update Account/{id}", "insert Account/{id}/Posting"],
+            service="dev",
+            settings=["consistency strong", "idempotency keep 1d"],
+        )
+    ],
+)
+```
+
+`app.py`:
+
+```python
+import os
+from decimal import Decimal
+
+from bank import SCHEMA, Account, InsufficientFunds, Posting
+from oliviadb import OliviaDbClient
+from oliviadb.model import EntityDb, Tx
+
+client = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="server.pem")
+db = EntityDb.open(client, SCHEMA)  # fails here if the classes and the server's schema differ
+accounts = db.repository(Account)
+ann = db.ref(Account, "A-1")  # an address: nothing is read yet
+
+db.insert(Account("A-1", "Ann", Decimal("100.00")))
+
+account = accounts.get(ann)
+account.owner = "Ann Baker"
+db.save(account)  # refused if somebody else changed the account since it was read
+
+
+def withdraw(tx: Tx, amount: Decimal, ref: str) -> None:
+    tx.increment(ann, lambda a: a.balance, -amount)
+    tx.require(ann, lambda a: a.funds)  # balance >= 0 after the transaction, or nothing is written
+    tx.insert_under(ann, Posting(ref, -amount))
+
+
+db.run_txn(lambda tx: withdraw(tx, Decimal("30.00"), "p-1"))
+try:
+    db.run_txn(lambda tx: withdraw(tx, Decimal("500.00"), "p-2"))
+except InsufficientFunds as refused:
+    print("refused:", refused)
+
+account = accounts.get(ann, fetch=lambda a: [a.postings])
+print(account.owner, account.balance, [(p.ref, str(p.amount)) for p in account.postings])
+```
+
+Write the schema from the classes, start a server that has it (with a new key for the principal `dev`),
+take the certificate it made and run the program. `docker rm -f oliviadb` removes the server with its data.
+
+```sh
+python3 -m oliviadb.schema bank:SCHEMA --out schema.olv
+export OLIVIADB_API_KEY=$(openssl rand -hex 24)
+docker run -d --name oliviadb -p 127.0.0.1:8443:8443 \
+  -e OLIVIADB_API_KEY -e OLIVIADB_PRINCIPAL=dev -e OLIVIADB_DEMO=0 \
+  -e OLIVIADB_SCHEMA=/schema.olv -v "$PWD/schema.olv:/schema.olv:ro" \
+  ghcr.io/oliviadb/oliviadb:0.7.1
+until docker cp oliviadb:/data/tls/server.pem server.pem 2>/dev/null &&
+  curl -fs --cacert server.pem -o /dev/null https://localhost:8443/readyz; do sleep 0.5; done
+python3 app.py
+```
+
+It prints:
+
+```text
+refused: insufficient funds
+Ann Baker 70.00 [('p-1', '-30.00')]
+```
+
+The classes of your model go over HTTPS (`OliviaDbClient`).
+[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/python/start/) explains every
+step and shows the server without Docker (`oliviadb dev`).
+
+## Memory and state for agents
+
+The same server and client keep what an agent learns, beside the business data. It needs no schema;
+this program uses the key and the certificate of the server above (or of any server).
 
 ```python
 import os
 
 from oliviadb import OliviaDbClient
 
-db = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="oliviadb-ca.pem")
+db = OliviaDbClient("https://localhost:8443", api_key=os.environ["OLIVIADB_API_KEY"], ca_file="server.pem")
 db.remember(
     thread="t1",
     step_id="ann-1",
@@ -53,9 +175,11 @@ print(db.recall("Where does Ann work?", budget=300)["text"])  # the memory pack,
 print(db.path("ENTITY=Ann")["facts"][0]["value"])  # Acme
 ```
 
+## Failures, retries and certificates
+
 `OliviaDbClient([url_a, url_b], ...)` takes every node of a high-availability pair and
 follows the primary. Errors are `OliviaDbError` (an RFC 9457 problem document); retryable
-ones are retried as the network API defines.
+ones are retried. Give `ca_file` the certificate of a server that signed its own.
 
 ## Native protocol
 
